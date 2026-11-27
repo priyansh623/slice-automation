@@ -30,7 +30,7 @@ The 76px sidebar is in the build and not in the prototype, so everything sits sl
 ## Added after the first comparison
 - A compact notification bar (not in the design) above the screen.
 - After export, changed choices are named: "Changes made since then are not in it."
-- "Generate Character B-roll" opens a reference chooser with a cost confirmation when a provider is configured.
+- Add/Replace pop-up (owner's change): tabs Recommended, Generic, Character; the Character tab is the reference repository. No "All" tab and no "Generate Character B-roll" button.
 - Custom upload also accepts pictures, as the design says.
 
 ## Still incomplete (not visual)

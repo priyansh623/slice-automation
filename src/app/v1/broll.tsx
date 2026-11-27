@@ -73,8 +73,11 @@ export function useBroll(id: string, v1: V1, state: V1State) {
   return { comp, segs, error, edits, remember, actions, use, useCharacter };
 }
 
-const FILTERS = ['Recommended', 'All', 'Character', 'Generic'] as const;
+/** Recommended: what suits this script and scene. Generic: the whole library. Character: the whole reference repository. */
+const FILTERS = ['Recommended', 'Generic', 'Character'] as const;
 export type Filter = (typeof FILTERS)[number];
+type Reference = { id: number; thumbUrl?: string | null; originalFilename?: string };
+const hint = { font: '400 14px/1.5 Satoshi', color: '#71717A' } as const;
 
 export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }: { id: string; v1: V1; picking: Picking; scene: Scene; onClose: () => void; onUse: (clip: LibraryClip, scene: Scene) => void; onCharacter: (takeId: number, scene: Scene) => void }) {
   const [filter, setFilter] = useState<Filter>('Recommended');
@@ -84,9 +87,9 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [recs, setRecs] = useState<Recommendation[]>([]);
   const [available, setAvailable] = useState(false);
   const [referencePage, setReferencePage] = useState(0);   // 0 = no more to load
-  const [references, setReferences] = useState<Array<{ id: number; thumbUrl?: string | null; originalFilename?: string }> | null>(null);
+  const [references, setReferences] = useState<Reference[] | null>(null);
   const [takeUrls, setTakeUrls] = useState<Record<number, string>>({});
-  const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | null>(null);
+  const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | { reference: Reference } | null>(null);
   const [message, setMessage] = useState('');
   const [uploading, setUploading] = useState(false);
   const file = useRef<HTMLInputElement>(null);
@@ -97,8 +100,11 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   useEffect(() => { api.library(id, scene.screenId, '', page).then((r) => { setClips((c) => (page === 1 ? r.clips : [...c, ...r.clips])); setMore(r.hasMore); }).catch((e) => setMessage(e.message)); }, [id, scene.screenId, page]);
   useEffect(() => { api.recommendations(id).then((r) => { setRecs(r.recommendations); setAvailable(r.characterAvailable); }).catch(() => {}); }, [id]);
 
+  const mine = recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId);
+  // Character takes made for this script fill a place of their own; they cannot replace another clip.
+  const character = filter !== 'Recommended' || picking.replace ? [] : mine.flatMap((r) => r.takes.filter((t) => t.status === 'completed'));
+  const making = filter === 'Recommended' && mine.some((r) => r.takes.some((t) => ['queued', 'submitting', 'pending'].includes(t.status)) || r.status === 'generating');
   const generic = filter === 'Character' ? [] : filter === 'Recommended' ? clips.filter((c) => c.note) : clips;
-  const character = filter === 'Generic' || picking.replace ? [] : recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId).flatMap((r) => r.takes.filter((t) => t.status === 'completed'));
   const choose = (f: File | undefined) => {
     if (!f) return;
     setPending(f); setMessage('');
@@ -112,46 +118,37 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const upload = async () => {
     if (!pending || !category) return;
     setUploading(true); setMessage('');
-    try { const clip = await uploadBroll(pending, Number(category)); setClips((c) => [clip, ...c.filter((x) => x.id !== clip.id)]); setChosen({ clip }); setFilter('All'); setPending(null); }
+    try { const clip = await uploadBroll(pending, Number(category)); setClips((c) => [clip, ...c.filter((x) => x.id !== clip.id)]); setChosen({ clip }); setFilter('Generic'); setPending(null); }
     catch (e) { setMessage(e instanceof Error ? e.message : 'The video could not be uploaded.'); }
     finally { setUploading(false); }
   };
-  const generate = () => {
-    if (!available) { setMessage('Character B-roll generation is not connected yet. Nothing was generated or charged.'); return; }
-    setMessage('');
-    loadReferences(1);
-  };
   const loadReferences = (n: number) => api.characterLibrary(id, n).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); }).catch((e) => setMessage(e.message));
+  useEffect(() => { if (filter === 'Character' && !references) void loadReferences(1); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
+  const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
+  const credits = 3 * (seconds <= 10 ? seconds * 3 : seconds * 6);
   const create = (assetId: number) => {
-    const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
-    if (!window.confirm(`This is paid: one character image, then three ${seconds}-second videos. Start?`)) return;
-    void v1.run(() => api.addCharacterBroll(id, { sceneNumber: scene.sceneNumber, assetId, startMs: picking.startMs, durationMs: picking.durationMs })).then((ok) => { if (ok) { setReferences(null); setMessage('Started. The takes appear here under Character when they are ready.'); } });
+    if (!window.confirm(`This is paid: one character image, then three ${seconds}-second videos (about ${credits} credits). Start?`)) return;
+    void v1.run(() => api.addCharacterBroll(id, { sceneNumber: scene.sceneNumber, assetId, startMs: picking.startMs, durationMs: picking.durationMs })).then((ok) => {
+      if (!ok) return;
+      setChosen(null); setFilter('Recommended'); setMessage('Started. The takes appear under Recommended when they are ready.');
+      void api.recommendations(id).then((r) => setRecs(r.recommendations)).catch(() => {});
+    });
   };
   const outline = (on: boolean) => ({ outline: on ? '3px solid #5B3DF5' : 'none', outlineOffset: 2 });
   const small = { height: 36, padding: '0 10px', whiteSpace: 'nowrap', borderRadius: 10, font: '500 13px/1 Satoshi' } as const;
-  const preview = chosen && ('clip' in chosen ? chosen.clip.signedUrl : chosen.url);
+  const reference = chosen && 'reference' in chosen ? chosen.reference : null;
+  const preview = chosen && ('clip' in chosen ? chosen.clip.signedUrl : 'url' in chosen ? chosen.url : null);
 
   return (
     <Dialog title={`${picking.replace ? 'Replace' : 'Add'} B-roll · Scene ${scene.sceneNumber}`} width={960} onClose={onClose}
       head={<>
         <div style={{ display: 'flex', background: '#ECECE8', borderRadius: 10, padding: 3, gap: 2 }}>
-          {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
+          {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => { setFilter(f); setChosen(null); setMessage(''); }} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
         </div>
-        <button className="secondary" onClick={generate} style={{ ...small, marginLeft: 'auto' }}>Generate Character B-roll</button>
         <input ref={file} type="file" accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,image/jpeg,image/png,image/webp" hidden onChange={(e) => { choose(e.target.files?.[0]); e.target.value = ''; }} />
-        <button className="secondary" disabled={uploading} onClick={() => file.current?.click()} style={small}>Upload your own</button>
+        <button className="secondary" disabled={uploading} onClick={() => file.current?.click()} style={{ ...small, marginLeft: 'auto' }}>Upload your own</button>
       </>}>
       {(message || v1.error) && <div role="status" style={{ font: '400 13px/1.5 Satoshi', color: '#B42318', marginBottom: 10 }}>{message || v1.error}</div>}
-      {references && (
-        <div style={{ border: '1px solid #ECECE8', borderRadius: 12, padding: 12, marginBottom: 12 }}>
-          <div style={{ font: '500 13.5px/1.4 Satoshi', marginBottom: 8, display: 'flex', justifyContent: 'space-between' }}>Choose a reference scene for your character<button className="secondary" onClick={() => setReferences(null)} style={{ ...small, height: 28 }}>Cancel</button></div>
-          <div style={{ display: 'flex', gap: 10, overflowX: 'auto' }}>
-            {references.length === 0 && <span style={{ font: '400 13px/1.4 Satoshi', color: '#71717A' }}>The reference repository is empty.</span>}
-            {references.map((a) => <button key={a.id} aria-label={a.originalFilename ?? `Reference ${a.id}`} disabled={v1.busy} onClick={() => create(a.id)} style={{ width: 72, height: 128, flexShrink: 0, border: 'none', padding: 0, background: a.thumbUrl ? `#ECECE8 url('${a.thumbUrl}') center/cover` : '#ECECE8' }} />)}
-            {referencePage > 0 && <button className="secondary" onClick={() => void loadReferences(referencePage)} style={{ ...small, height: 128 }}>More</button>}
-          </div>
-        </div>
-      )}
       {pending && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', border: '1px solid #ECECE8', borderRadius: 12, padding: '10px 14px', marginBottom: 12, font: '400 13.5px/1.4 Satoshi' }}>
           <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pending.name}</span>
@@ -171,23 +168,34 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8 }}>Take {t.number}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: '#71717A' }}>Character</div>
             </button>
           ))}
+          {filter === 'Character' && (references ?? []).map((a) => (
+            <button key={`r${a.id}`} aria-label={a.originalFilename ?? `Reference ${a.id}`} onClick={() => setChosen({ reference: a })} style={{ border: 'none', background: 'none', padding: 0, ...outline(reference?.id === a.id) }}>
+              <div style={{ aspectRatio: '9 / 16', borderTop: `4px solid ${COLOR.character}`, background: a.thumbUrl ? `#ECECE8 url('${a.thumbUrl}') center/cover` : '#ECECE8' }} />
+            </button>
+          ))}
+          {filter === 'Character' && referencePage > 0 && <button className="secondary" onClick={() => void loadReferences(referencePage)} style={{ ...small, gridColumn: '1 / -1' }}>Load more</button>}
+          {filter === 'Character' && references?.length === 0 && <div style={{ gridColumn: '1 / -1', ...hint }}>The reference repository is empty.</div>}
+          {making && <div style={{ gridColumn: '1 / -1', ...hint }}>Character B-roll for this scene is being made. Reopen this window to see it.</div>}
           {generic.map((c) => (
             <button key={c.id} onClick={() => setChosen({ clip: c })} style={{ border: 'none', background: 'none', padding: 0, textAlign: 'left', minWidth: 0, ...outline(!!chosen && 'clip' in chosen && chosen.clip.id === c.id) }}>
               <div style={{ aspectRatio: '9 / 16', background: '#ECECE8', borderTop: `4px solid ${COLOR.generic}`, overflow: 'hidden' }}>{c.signedUrl && <video src={c.signedUrl} muted preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}</div>
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: c.note ? '#5B3DF5' : '#71717A' }}>{c.note ? 'Generic · Recommended' : 'Generic'}</div>
             </button>
           ))}
-          {!character.length && !generic.length && <div style={{ gridColumn: '1 / -1', font: '400 14px/1.5 Satoshi', color: '#71717A' }}>{filter === 'Character' ? picking.replace ? 'Character takes cannot replace a clip. Use Add another or Add B-roll here.' : 'No Character B-roll for this scene yet. Each take is listed under the scene it was made for.' : filter === 'Recommended' ? 'No recommendations for this scene. Look under All.' : 'No clips yet. Upload your own.'}</div>}
+          {filter !== 'Character' && !character.length && !generic.length && !making && <div style={{ gridColumn: '1 / -1', ...hint }}>{filter === 'Recommended' ? 'Nothing recommended for this scene. Look under Generic or Character.' : 'No clips yet. Upload your own.'}</div>}
           {more && filter !== 'Character' && <button className="secondary" onClick={() => setPage((p) => p + 1)} style={{ ...small, gridColumn: '1 / -1' }}>Load more</button>}
         </div>
         <div style={{ width: 230, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {preview ? <Video key={preview} width={230} height={330} url={preview} /> : <div style={{ width: 230, height: 330, background: '#F4F4F1', display: 'grid', placeItems: 'center', padding: 20, boxSizing: 'border-box', textAlign: 'center', font: '400 13px/1.5 Satoshi', color: '#71717A' }}>Pick a clip to preview it in the scene.</div>}
+          {reference?.thumbUrl ? <div style={{ width: 230, height: 330, background: `#ECECE8 url('${reference.thumbUrl}') center/contain no-repeat` }} /> : preview ? <Video key={preview} width={230} height={330} url={preview} /> : <div style={{ width: 230, height: 330, background: '#F4F4F1', display: 'grid', placeItems: 'center', padding: 20, boxSizing: 'border-box', textAlign: 'center', font: '400 13px/1.5 Satoshi', color: '#71717A' }}>Pick a clip to preview it in the scene.</div>}
           <div style={{ display: 'flex', height: 20, gap: 2, font: '500 11px/20px Satoshi', textAlign: 'center' }}>
             {picking.startMs > 0 && <span style={{ flex: Math.max(picking.startMs, 900), background: '#E4E4DE', overflow: 'hidden' }}>Original</span>}
-            <span style={{ flex: picking.durationMs, background: chosen && 'takeId' in chosen ? COLOR.character : COLOR.generic, color: '#fff', overflow: 'hidden' }}>B-roll</span>
+            <span style={{ flex: picking.durationMs, background: filter === 'Character' || (chosen && 'takeId' in chosen) ? COLOR.character : COLOR.generic, color: '#fff', overflow: 'hidden' }}>B-roll</span>
             {scene.durationMs > picking.startMs + picking.durationMs && <span style={{ flex: Math.max(scene.durationMs - picking.startMs - picking.durationMs, 900), background: '#E4E4DE', overflow: 'hidden' }}>Original</span>}
           </div>
-          <button className="primary" disabled={v1.busy || !chosen} onClick={() => { if (!chosen) return; if ('clip' in chosen) onUse(chosen.clip, scene); else onCharacter(chosen.takeId, scene); }} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>{picking.replace ? 'Use this B-roll' : 'Add this B-roll'}</button>
+          {filter === 'Character' ? <>
+            <button className="primary" disabled={v1.busy || !reference || !available || !!picking.replace} onClick={() => create(reference!.id)} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>Make with my character</button>
+            <div style={{ ...hint, fontSize: 12.5, textAlign: 'center' }}>{picking.replace ? 'To add Character B-roll, use Add another or Add B-roll here.' : !available ? 'Character B-roll generation is not connected.' : `Three videos of your character in this scene, about ${credits} credits.`}</div>
+          </> : <button className="primary" disabled={v1.busy || !chosen} onClick={() => { if (!chosen || 'reference' in chosen) return; if ('clip' in chosen) onUse(chosen.clip, scene); else onCharacter(chosen.takeId, scene); }} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>{picking.replace ? 'Use this B-roll' : 'Add this B-roll'}</button>}
         </div>
       </div>
     </Dialog>
