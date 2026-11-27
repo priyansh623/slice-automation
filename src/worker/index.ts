@@ -11,97 +11,165 @@ import { validateEnv } from '../lib/startup-checks';
 import { db } from '../db';
 import {
   videoGenerations,
-  promptGenerationTasks,
+  promptGenerationTasks, videoProjects,
   videoScreens,
   screenPromptVersions,
   adminSettings,
 } from '../db/schema.pg';
 import { eq, inArray, isNull, lt, and } from 'drizzle-orm';
-import { useapiProvider } from '../providers/useapi/provider';
-import { PermanentDownloadError, OutputExpiredError, AuthenticationError } from '../providers/useapi/errors';
 import {
   extractAndStoreCreativeBrief,
   generateInitialScreenPrompt,
-  submitQueuedGeneration,
+  queueSceneVideoOnce,
 } from '../services/video-workflow';
-import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
+import { runScriptAnalysis, runScriptReanalysis } from '../services/script-analysis';
+import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
+import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
+import { onUpscaleCompleted, productionSweep } from '../services/production-pipeline';
 import { startStudioWorker, stopStudioWorker, withTimeout } from './studio';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
 
+import { registerIdentityProvider, type ImageProvider } from '../lib/broll-v1/nano-banana';
+import { videoWorkDisabled } from '../lib/local-safety';
+import { useapiProvider } from '../providers/useapi/provider';
+import { defaultBrollDeps, recommendBroll, runCharacterTakePass } from '../services/broll-v1';
+import { applyScriptChange } from '../services/script-change';
+import { planRemaining, retrySweep, runScene1Candidates, startScene1AfterAnalysis } from '../services/scene-production';
+import { applySweep, settleExports, v1Sweep } from '../services/first-cut';
+import { isVideoProjectDeleted, PROJECT_DELETED_MESSAGE } from '../lib/project-deletion';
 const POLL_INTERVAL_MS = 5_000;
 const PROMPT_TASK_LEASE_MS = 10 * 60 * 1000;   // 10 min — enough for a Claude call
-const VIDEO_GEN_LEASE_MS  = 2 * 60 * 60 * 1000; // 2 hr  — enough for a slow generation
+const LOCK_RETRY_MS = 5_000;
+const LOCK_WAIT_MS = 10 * 60 * 1000;
+const SHUTDOWN_DRAIN_MS = 25_000;      // the host allows 30 s after SIGTERM
 const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
 
+/**
+ * WORKER_ROLES (comma list of: prompts, video, upscale, compile, broll, studio; default: all) lets processes split the work. Compilation runs FFmpeg
+ * synchronously, which blocks its whole process while it runs, so a deployment that makes many videos should run a second process with
+ * WORKER_ROLES=compile and give the first one WORKER_ROLES=prompts,video,broll,studio. Without the variable this is one process doing everything.
+ */
+const ALL_ROLES = ['prompts', 'video', 'upscale', 'compile', 'broll', 'studio'] as const;
+type Role = (typeof ALL_ROLES)[number];
+const requestedRoles = (env: NodeJS.ProcessEnv = process.env): Role[] | 'all' => {
+  const raw = (env.WORKER_ROLES ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (raw.length === 0 || raw.includes('all')) return 'all';
+  return raw.filter((r): r is Role => (ALL_ROLES as readonly string[]).includes(r));
+};
+
 export async function main(): Promise<void> {
+  if (registerIdentityProvider(useapiProvider as unknown as ImageProvider)) console.log('[worker] character replacement: Nano Banana Pro (output not yet validated).');
   validateEnv();
 
-  const acquired = await acquireLock();
-  if (!acquired) {
-    console.log('[worker] Another worker holds the advisory lock. Exiting.');
-    process.exit(0);
+  const wanted = requestedRoles();
+  let roles: Role[];
+  if (wanted === 'all') {
+    // During a deploy the old worker still holds the lock, and the host only stops it once this one stays up: wait, do not exit.
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    while (!(await acquireLock())) {
+      if (Date.now() > deadline) { console.log('[worker] Another worker still holds the advisory lock. Exiting.'); process.exit(0); }
+      console.log('[worker] Another worker holds the advisory lock. Waiting for it to stop.');
+      await sleep(LOCK_RETRY_MS);
+    }
+    roles = [...ALL_ROLES];
+  } else {
+    roles = [];
+    for (const r of wanted) if (await acquireLock(BigInt(100 + ALL_ROLES.indexOf(r)))) roles.push(r); else console.log(`[worker] Role "${r}" is already running elsewhere; skipping it.`);
+    if (roles.length === 0) { console.log('[worker] Every requested role is already running. Exiting.'); process.exit(0); }
   }
 
-  console.log('[worker] Lock acquired.');
+  console.log(`[worker] Lock acquired. Roles: ${roles.join(', ')}.`);
   safely(() => logStartupMemory()); // measurement only
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT',  () => shutdown('SIGINT'));
 
-  await recoverStaleTasks();
-  await recoverStaleCompilations();
-  // Character B-roll Studio's own loops: independent of the video loop below (they never run inside tick()).
-  startStudioWorker();
-  // B-roll's own loop too: a Flow step that stops answering must never hold up library clips or Character videos.
-  void runBrollLoop();
-  await runLoop();
+  if (roles.includes('prompts')) await recoverStalePromptTasks();
+  if (roles.includes('video')) { const r = await recoverVideoJobs(Date.now(), { staleSubmittingMs: 0 }); console.log(`[worker] Video job recovery: ${r.unknown} unconfirmed, ${r.redownload} to download again, ${r.expired} expired (none resubmitted).`); }
+  if (roles.includes('upscale')) { const r = await recoverUpscaleJobs(Date.now(), { staleSubmittingMs: 0 }); console.log(`[worker] Upscale job recovery: ${r.unknown} unconfirmed, ${r.redownload} to download again, ${r.expired} expired (none resubmitted).`); }
+  if (roles.includes('compile')) await recoverStaleCompilations();
+  // Each kind of work has its own loop: a slow model call, a provider status check or an encode never holds up the others
+  // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
+  if (roles.includes('studio')) startStudioWorker();
+  if (roles.includes('broll')) void runBrollLoop();
+  if (roles.includes('video')) void runVideoLoop();
+  if (roles.includes('upscale')) void runUpscaleLoop();
+  if (roles.includes('prompts')) void runPromptLoop();
+  if (roles.includes('compile')) void runCompileLoop();
+  setInterval(() => { void reportStuckWork().catch(() => {}); }, 5 * 60_000).unref();
+  await new Promise<void>(() => {});   // the loops run for the life of the process
 }
 
-async function recoverStaleTasks(): Promise<void> {
+async function recoverStalePromptTasks(): Promise<void> {
   const now = Date.now();
-
-  // Prompt generation tasks claimed but not progressed past their lease
-  const stalePromptThreshold = now - PROMPT_TASK_LEASE_MS;
-  await db
-    .update(promptGenerationTasks)
-    .set({ status: 'pending', claimedAt: null, updatedAt: now })
-    .where(
-      and(
-        eq(promptGenerationTasks.status, 'processing'),
-        lt(promptGenerationTasks.claimedAt, stalePromptThreshold),
-      ),
-    );
-
-  // Video generations stuck in processing past lease
-  const staleVideoThreshold = now - VIDEO_GEN_LEASE_MS;
-  await db
-    .update(videoGenerations)
-    .set({ status: 'queued', updatedAt: now })
-    .where(
-      and(
-        eq(videoGenerations.status, 'processing'),
-        lt(videoGenerations.claimedAt, staleVideoThreshold),
-      ),
-    );
-
-  console.log('[worker] Stale task recovery complete.');
+  // Prompt generation tasks claimed but not progressed past their lease go back to pending (a model call is safe to repeat; no provider job exists).
+  await db.update(promptGenerationTasks).set({ status: 'pending', claimedAt: null, updatedAt: now })
+    .where(and(eq(promptGenerationTasks.status, 'processing'), lt(promptGenerationTasks.claimedAt, now - PROMPT_TASK_LEASE_MS)));
+  // Video generations are NOT recovered here: they are never put back in the queue (that could submit a paid job twice). See recoverVideoJobs.
+  console.log('[worker] Stale prompt task recovery complete.');
 }
 
-let tickStep = 'idle';
-const inStep = async <T,>(name: string, fn: () => Promise<T>): Promise<T> => { tickStep = name; return fn(); };
+let stopping = false;
+/** Passes running right now. A shutdown waits for them (bounded), so an answer already on its way from a provider is saved. */
+const activePasses = new Set<Promise<unknown>>();
+export async function drainPasses(limitMs = SHUTDOWN_DRAIN_MS): Promise<number> {
+  stopping = true;
+  await Promise.race([Promise.allSettled([...activePasses]), new Promise((r) => setTimeout(r, limitMs).unref?.())]);
+  return activePasses.size;
+}
+export const resumePassesForTests = () => { stopping = false; };
 
-async function runLoop(): Promise<void> {
-  console.log('[worker] Polling loop started.');
-  while (true) {
-    // Say which step a slow pass is on, so a step that stops answering is named in the log instead of freezing the loop silently.
-    const watchdog = setInterval(() => console.warn(`[worker] tick still running after 20 s, at step: ${tickStep}`), 20_000);
-    try { await tick(); }
-    catch (err) { console.error('[worker] tick error (continuing):', (err as Error).message); }
-    finally { clearInterval(watchdog); tickStep = 'idle'; }
-    await sleep(POLL_INTERVAL_MS);
+/** Work that has waited or run far longer than normal, said out loud. Reads only. */
+export async function reportStuckWork(now = Date.now()): Promise<{ queued: number[]; unfinished: number[] }> {
+  const rows = await db.select({ id: videoGenerations.id, status: videoGenerations.status, createdAt: videoGenerations.createdAt }).from(videoGenerations)
+    .where(inArray(videoGenerations.status, ['queued', 'submitting', 'pending', 'processing', 'downloading']));
+  const queued = rows.filter((r) => r.status === 'queued' && now - r.createdAt > 15 * 60_000).map((r) => r.id);
+  const unfinished = rows.filter((r) => r.status !== 'queued' && now - r.createdAt > 30 * 60_000).map((r) => r.id);
+  if (queued.length || unfinished.length) console.warn(`[worker] STUCK_WORK queued>15m: [${queued.join(',')}] unfinished>30m: [${unfinished.join(',')}]`);
+  return { queued, unfinished };
+}
+
+const guardedLoop = async (name: string, everyMs: () => number, work: () => Promise<unknown>): Promise<void> => {
+  console.log(`[worker] ${name} loop started.`);
+  while (!stopping) {
+    const watchdog = setInterval(() => console.warn(`[worker] ${name}: pass still running after 20 s`), 20_000);
+    const pass = work();
+    activePasses.add(pass);
+    try { await pass; }
+    catch (err) { console.error(`[worker] ${name} error (continuing):`, (err as Error).message); }
+    finally { clearInterval(watchdog); activePasses.delete(pass); }
+    await sleep(everyMs());
   }
-}
+};
+
+/** Prompt tasks (script breakdown, brief, scene prompts): model calls, a few at a time. */
+const runPromptLoop = () => guardedLoop('prompt', () => 2_000, () => processPromptTasks());
+/** Scene videos: submit, check and download run side by side within the provider limits (services/video-jobs.ts). Quiet passes sleep longer. */
+let videoBusy = false;
+const runVideoLoop = () => guardedLoop('video', () => (videoBusy ? 1_500 : POLL_INTERVAL_MS), async () => {
+  if (videoWorkDisabled()) { videoBusy = false; return; }
+  const r = await runVideoPass(defaultJobDeps(), flowLimits());
+  videoBusy = r.submitted + r.polled > 0;
+  if (videoBusy) { const c = await jobCounts(); console.log(`[worker] video pass: submitted ${r.submitted}, checked ${r.polled}; queued ${c.queued ?? 0}, at provider ${(c.submitting ?? 0) + (c.pending ?? 0) + (c.processing ?? 0)}, downloading ${c.downloading ?? 0}`); }
+});
+/** 1080p upscaling of the selected clips: its own loop and role, so it never holds a generation, status check or compile. */
+let upscaleBusy = false;
+const runUpscaleLoop = () => guardedLoop('upscale', () => (upscaleBusy ? 1_500 : POLL_INTERVAL_MS), async () => {
+  if (videoWorkDisabled()) { upscaleBusy = false; return; }
+  const r = await runUpscalePass(defaultUpscaleDeps(), upscaleLimits(), onUpscaleCompleted);
+  upscaleBusy = r.submitted + r.polled > 0;
+});
+/** Final compilations. First the sweep (a started project whose clips are all ready and upscaled gets its ONE automatic compilation), then the oldest waiting one. */
+const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, async () => {
+  if (videoWorkDisabled()) return;
+  await productionSweep();
+  await retrySweep();
+  await v1Sweep();
+  await applySweep();
+  await settleExports();
+  await processPendingCompilation();
+});
 
 /**
  * Library clips (prepared for the timeline) and Character B-roll videos (sent to the video model, polled, stored). They run on their own loop,
@@ -112,10 +180,11 @@ async function runBrollLoop(): Promise<void> {
   let lastLogged: string | undefined; let lastLoggedAt = 0;
   while (true) {
     let reason = 'idle (nothing to do)';
-    if (process.env.MOCK_USEAPI === 'true') { await sleep(POLL_INTERVAL_MS * 6); continue; }
+    if (videoWorkDisabled()) { await sleep(POLL_INTERVAL_MS * 6); continue; }
     try {
       const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
+      await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the V1 character take pass', 120_000);
       if (prepared || handled) reason = 'handled work';
     } catch (err) {
       reason = `error: ${(err as Error).message}`;
@@ -123,20 +192,12 @@ async function runBrollLoop(): Promise<void> {
     }
     const t = Date.now();
     if (reason !== lastLogged || t - lastLoggedAt >= 60_000) { console.log(`[worker] B-roll loop: ${reason}`); lastLogged = reason; lastLoggedAt = t; }
-    await sleep(POLL_INTERVAL_MS);
+    // When a pass did something the next one starts almost at once (a queue of Character clips is drained one per pass, not one per 5 s); idle passes wait.
+    await sleep(reason === 'handled work' ? 500 : POLL_INTERVAL_MS);
   }
 }
 
-async function tick(): Promise<void> {
-  await inStep('prompt tasks', () => processPromptTasks());
-  await inStep('queued generations', () => processQueuedGenerations());
-
-  if (process.env.MOCK_USEAPI === 'true') return;
-
-  await inStep('in-flight generations', () => pollInFlightGenerations());
-  // Library clips and Character videos run on their own loop (runBrollLoop), not here.
-  await inStep('pending compilations', () => processPendingCompilation());
-}
+const PROMPT_CONCURRENCY = Math.max(1, parseInt(process.env.PROMPT_CONCURRENCY ?? '3', 10) || 3);
 
 export async function processPromptTasks(): Promise<void> {
   const allPending = await db
@@ -166,210 +227,113 @@ export async function processPromptTasks(): Promise<void> {
     i++;
   }
 
+  // Prompt tasks run a few at a time (each is a model call), so "Generate all" writes the prompts of a whole project in parallel instead of one per tick.
+  // A scene's prompt waits for the project's creative brief while one is being extracted.
+  const isPrompt = (t: string) => t === 'generate_prompt' || t === 'generate_prompt_video';
+  const runnable: typeof tasks = [];
   for (const task of tasks) {
-    if (task.taskType === 'generate_prompt') {
+    if (runnable.length >= PROMPT_CONCURRENCY) break;
+    if (isPrompt(task.taskType)) {
       const blockedByExtract = await db
         .select()
         .from(promptGenerationTasks)
-        .where(
-          and(
-            eq(promptGenerationTasks.videoProjectId, task.videoProjectId),
-            eq(promptGenerationTasks.taskType, 'extract_brief'),
-          ),
-        )
+        .where(and(eq(promptGenerationTasks.videoProjectId, task.videoProjectId), eq(promptGenerationTasks.taskType, 'extract_brief')))
         .then((rows) => rows.some((t) => t.status !== 'completed' && t.status !== 'failed'));
       if (blockedByExtract) continue;
     }
-
+    // claim it atomically: only the tick that flips pending -> processing runs it
     const now = Date.now();
-    await db
-      .update(promptGenerationTasks)
-      .set({ status: 'processing', claimedAt: now, updatedAt: now })
-      .where(eq(promptGenerationTasks.id, task.id));
+    const claimed = await db.update(promptGenerationTasks).set({ status: 'processing', claimedAt: now, updatedAt: now })
+      .where(and(eq(promptGenerationTasks.id, task.id), eq(promptGenerationTasks.status, 'pending'))).returning({ id: promptGenerationTasks.id });
+    if (claimed.length) runnable.push(task);
+  }
+  await Promise.all(runnable.map((task) => runPromptTask(task)));
+}
 
-    // Heartbeat interval: renew claimedAt while Claude is running
-    const heartbeat = setInterval(async () => {
-      await db
-        .update(promptGenerationTasks)
-        .set({ claimedAt: Date.now(), updatedAt: Date.now() })
-        .where(eq(promptGenerationTasks.id, task.id));
-    }, HEARTBEAT_MS);
+async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): Promise<void> {
+  // Heartbeat interval: renew claimedAt while Claude is running
+  const heartbeat = setInterval(async () => {
+    await db.update(promptGenerationTasks).set({ claimedAt: Date.now(), updatedAt: Date.now() }).where(eq(promptGenerationTasks.id, task.id));
+  }, HEARTBEAT_MS);
+  try {
+    // Never spend a model call on a deleted project (a request already on its way can queue a task just after the delete).
+    if (await isVideoProjectDeleted(task.videoProjectId)) throw new Error(PROJECT_DELETED_MESSAGE);
+    let result: string | null = null;
+    if (task.taskType === 'extract_brief') {
+      const screen1Rows = task.videoScreenId
+        ? await db.select().from(videoScreens).where(eq(videoScreens.id, task.videoScreenId)).limit(1)
+        : [];
+      const screen1 = screen1Rows[0];
+      const approvedGenId = screen1?.approvedGenerationId;
 
-    try {
-      if (task.taskType === 'extract_brief') {
-        const screen1Rows = task.videoScreenId
-          ? await db.select().from(videoScreens).where(eq(videoScreens.id, task.videoScreenId)).limit(1)
-          : [];
-        const screen1 = screen1Rows[0];
-        const approvedGenId = screen1?.approvedGenerationId;
-
-        let approvedPromptText: string | null = null;
-        if (approvedGenId) {
-          const genRows = await db.select().from(videoGenerations).where(eq(videoGenerations.id, approvedGenId)).limit(1);
-          const gen = genRows[0];
-          if (gen) {
-            const pvRows = await db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, gen.promptVersionId)).limit(1);
-            approvedPromptText = pvRows[0]?.promptText ?? null;
-          }
+      let approvedPromptText: string | null = null;
+      if (approvedGenId) {
+        const genRows = await db.select().from(videoGenerations).where(eq(videoGenerations.id, approvedGenId)).limit(1);
+        const gen = genRows[0];
+        if (gen) {
+          const pvRows = await db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, gen.promptVersionId)).limit(1);
+          approvedPromptText = pvRows[0]?.promptText ?? null;
         }
-
-        if (!approvedPromptText) {
-          throw new Error('No approved prompt found for Screen 1 — cannot extract creative brief');
-        }
-
-        await extractAndStoreCreativeBrief(task.videoProjectId, approvedPromptText, task.videoScreenId ?? undefined);
-        console.log(`[worker] extract_brief task ${task.id} completed for project ${task.videoProjectId}`);
-
-      } else if (task.taskType === 'generate_prompt') {
-        if (!task.videoScreenId) throw new Error('generate_prompt task missing videoScreenId');
-        await generateInitialScreenPrompt(task.videoProjectId, task.videoScreenId);
-        console.log(`[worker] generate_prompt task ${task.id} completed for screen ${task.videoScreenId}`);
-
-        // Generating a prompt never queues a video. Video generation (and its provider credits) starts only when a
-        // user clicks Generate Video / Generate all scenes, which queue it through the API.
       }
-
-      clearInterval(heartbeat);
-      await db
-        .update(promptGenerationTasks)
-        .set({ status: 'completed', updatedAt: Date.now() })
-        .where(eq(promptGenerationTasks.id, task.id));
-
-    } catch (err: unknown) {
-      clearInterval(heartbeat);
-      await db
-        .update(promptGenerationTasks)
-        .set({
-          status: 'failed',
-          claimedAt: null,
-          errorMessage: (err instanceof Error ? err.message : String(err)),
-          updatedAt: Date.now(),
-        })
-        .where(eq(promptGenerationTasks.id, task.id));
-      console.error(`[worker] prompt task ${task.id} (${task.taskType}) failed:`, err);
+      if (!approvedPromptText) throw new Error('No approved prompt found for Screen 1 — cannot extract creative brief');
+      await extractAndStoreCreativeBrief(task.videoProjectId, approvedPromptText, task.videoScreenId ?? undefined);
+      console.log(`[worker] extract_brief task ${task.id} completed for project ${task.videoProjectId}`);
+    } else if (task.taskType === 'analyze_script') {
+      // The script breakdown, started by Create Project: the scenes appear when this finishes. The scenes and the typos it found are persisted on the project (video_projects.analysis).
+      const analysed = await runScriptAnalysis(task.videoProjectId);
+      await startScene1AfterAnalysis(task.videoProjectId);
+      console.log(`[worker] analyze_script task ${task.id} completed for project ${task.videoProjectId} (${analysed.screens.length} scenes)`);
+    } else if (task.taskType === 'scene1_candidates') {
+      const r = await runScene1Candidates(task.videoProjectId);
+      console.log(`[worker] scene1_candidates task ${task.id} queued takes ${r.generationIds.join(', ')} for project ${task.videoProjectId}`);
+    } else if (task.taskType === 'plan_remaining') {
+      const r = await planRemaining(task.videoProjectId);
+      // B-roll is optional and recommended by the skill once the scenes are known; with no skill registered this does nothing.
+      const [owner] = await db.select({ userId: videoProjects.userId }).from(videoProjects).where(eq(videoProjects.id, task.videoProjectId)).limit(1);
+      await recommendBroll(task.videoProjectId, owner.userId).catch((err) => console.warn(`[worker] B-roll recommendation failed for project ${task.videoProjectId}:`, (err as Error).message));
+      console.log(`[worker] plan_remaining task ${task.id}: ${r.scenes} scenes, ${r.queued} takes queued for project ${task.videoProjectId}`);
+    } else if (task.taskType === 'script_change') {
+      const r = await applyScriptChange(task.videoProjectId);
+      console.log(`[worker] script_change task ${task.id} for project ${task.videoProjectId}: ${r.unchanged} unchanged, ${r.rewritten} rewritten, ${r.added} added, ${r.setAside} set aside`);
+    } else if (task.taskType === 'reanalyse_script') {
+      // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
+      const r = await runScriptReanalysis(task.videoProjectId);
+      console.log(`[worker] reanalyse_script task ${task.id} completed for project ${task.videoProjectId} (${r.scenes} scenes in the new analysis)`);
+    } else if (task.taskType === 'generate_prompt' || task.taskType === 'generate_prompt_video') {
+      if (!task.videoScreenId) throw new Error(`${task.taskType} task missing videoScreenId`);
+      await generateInitialScreenPrompt(task.videoProjectId, task.videoScreenId);
+      console.log(`[worker] ${task.taskType} task ${task.id} completed for screen ${task.videoScreenId}`);
+      // A plain prompt task never queues a video (that is the person's Generate Video). A "generate_prompt_video" task is what Generate all queues: its
+      // scene's V1 video is queued ONCE (see queueSceneVideoOnce), without waiting for the prompt to be approved.
+      if (task.taskType === 'generate_prompt_video') {
+        const screenId = task.videoScreenId;
+        const q = await db.transaction((tx) => queueSceneVideoOnce(tx as never, screenId));   // under the scene lock: never queued twice
+        console.log(`[worker] V1 video for screen ${task.videoScreenId}: ${q.queued ? `queued (gen ${q.generationId})` : `not queued (${q.reason})`}`);
+      }
     }
-
-    break; // one task per tick
+    clearInterval(heartbeat);
+    await db.update(promptGenerationTasks).set({ status: 'completed', updatedAt: Date.now(), ...(result ? { errorMessage: result } : {}) }).where(eq(promptGenerationTasks.id, task.id));
+  } catch (err: unknown) {
+    clearInterval(heartbeat);
+    await db.update(promptGenerationTasks).set({ status: 'failed', claimedAt: null, errorMessage: (err instanceof Error ? err.message : String(err)), updatedAt: Date.now() }).where(eq(promptGenerationTasks.id, task.id));
+    console.error(`[worker] prompt task ${task.id} (${task.taskType}) failed:`, err);
   }
 }
 
-export async function processQueuedGenerations(): Promise<void> {
-  const queued = await db
-    .select()
-    .from(videoGenerations)
-    .where(eq(videoGenerations.status, 'queued'));
-
-  if (queued.length === 0) return;
-  console.log(`[worker] Submitting ${queued.length} queued generation(s)…`);
-
-  for (const gen of queued) {
-    try {
-      await submitQueuedGeneration(gen.id, useapiProvider);
-      console.log(`[worker] Queued gen ${gen.id} submitted`);
-    } catch (err: unknown) {
-      console.error(`[worker] Error submitting queued gen ${gen.id}:`, err);
-    }
-  }
-}
-
-async function pollInFlightGenerations(): Promise<void> {
-  const pending = await db
-    .select()
-    .from(videoGenerations)
-    .where(inArray(videoGenerations.status, ['pending', 'processing']));
-
-  if (pending.length === 0) return;
-  console.log(`[worker] Polling ${pending.length} job(s)…`);
-
-  for (const gen of pending) {
-    if (!gen.jobId) continue;
-    try {
-      const result = await useapiProvider.pollJob(gen.jobId);
-      const now = Date.now();
-
-      if (typeof result.remainingCredits === 'number') {
-        db.update(adminSettings)
-          .set({ lastSeenCredits: result.remainingCredits, lastSeenCreditsAt: now })
-          .where(eq(adminSettings.id, 1))
-          .catch(() => {});
-      }
-
-      if (result.status === 'completed' && result.videoUrl) {
-        try {
-          const downloaded = await useapiProvider.downloadVideo({
-            jobId: gen.jobId,
-            signedUrl: result.videoUrl,
-            outputMediaGenerationId: result.outputMediaGenerationId ?? null,
-            jobCompletedAt: now,
-          });
-          let storagePath: string;
-          try {
-            storagePath = await uploadVideoToStorage(downloaded.tempPath, gen.videoScreenId, gen.id);
-          } catch (uploadErr: unknown) {
-            const fsP = await import('node:fs/promises');
-            await fsP.unlink(downloaded.tempPath).catch(() => {});
-            throw uploadErr;
-          }
-          await db
-            .update(videoGenerations)
-            .set({ status: 'completed', videoStoragePath: storagePath, mediaGenerationId: result.outputMediaGenerationId ?? null, claimedAt: null, updatedAt: now })
-            .where(eq(videoGenerations.id, gen.id));
-          console.log(`[worker] Gen ${gen.id} completed → ${storagePath}`);
-        } catch (dlErr: unknown) {
-          if (
-            dlErr instanceof PermanentDownloadError ||
-            dlErr instanceof OutputExpiredError ||
-            dlErr instanceof AuthenticationError
-          ) {
-            await db
-              .update(videoGenerations)
-              .set({ status: 'failed', errorMessage: (dlErr as Error).message, claimedAt: null, updatedAt: now })
-              .where(eq(videoGenerations.id, gen.id));
-            console.error(`[worker] Gen ${gen.id} download permanently failed: ${(dlErr as Error).message}`);
-          } else {
-            console.error(`[worker] Gen ${gen.id} download transient error (will retry):`, dlErr);
-          }
-        }
-      } else if (result.status === 'completed' && !result.videoUrl) {
-        if (gen.videoStoragePath) {
-          // The synchronous submit path already downloaded and stored the video.
-          // The poll saw 'completed' but no URL because the signed URL expired.
-          // Trust the stored path and mark it done.
-          await db
-            .update(videoGenerations)
-            .set({ status: 'completed', errorMessage: null, claimedAt: null, updatedAt: now })
-            .where(eq(videoGenerations.id, gen.id));
-          console.log(`[worker] Gen ${gen.id} already stored at ${gen.videoStoragePath}, marking completed`);
-        } else {
-          await db
-            .update(videoGenerations)
-            .set({ status: 'failed', errorMessage: 'Video completed but URL was not returned by provider', claimedAt: null, updatedAt: now })
-            .where(eq(videoGenerations.id, gen.id));
-        }
-      } else if (result.status === 'failed') {
-        await db
-          .update(videoGenerations)
-          .set({ status: 'failed', errorMessage: result.errorMessage ?? 'Provider reported failure', claimedAt: null, updatedAt: now })
-          .where(eq(videoGenerations.id, gen.id));
-        console.log(`[worker] Gen ${gen.id} failed: ${result.errorMessage}`);
-      } else if (result.status === 'started' && gen.status === 'pending') {
-        await db
-          .update(videoGenerations)
-          .set({ status: 'processing', claimedAt: now, updatedAt: now })
-          .where(eq(videoGenerations.id, gen.id));
-      }
-    } catch (err: unknown) {
-      console.error(`[worker] Error polling gen ${gen.id}:`, err);
-    }
-  }
-}
+/** One pass of the video jobs (tests drive the worker through this). */
+export const processVideoJobs = (deps?: JobDeps) => runVideoPass(deps ?? defaultJobDeps(), flowLimits());
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
-  console.log(`[worker] ${signal} received. Releasing lock and exiting.`);
+  if (shuttingDown) return;                                  // a second signal must not cut the wait short
+  shuttingDown = true;
+  console.log(`[worker] ${signal} received. Finishing the running passes, then exiting.`);
+  const left = await drainPasses();
+  if (left > 0) console.warn(`[worker] ${left} pass(es) still running at shutdown. Any submission without an answer will be marked unconfirmed and not re-sent.`);
   // Hand back claimed Studio images before the process ends, but never let that hold up the shutdown (at most 5 s).
   await Promise.race([stopStudioWorker().catch(() => {}), sleep(5_000)]);
   await releaseLock();

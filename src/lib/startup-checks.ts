@@ -1,4 +1,10 @@
+import { assertSafeRuntime, installNetworkGuard } from './local-safety';
+
 export function validateEnv(): void {
+  // The worker refuses to start against anything but the explicitly configured development database.
+  installNetworkGuard();
+  assertSafeRuntime();
+
   if (!process.env.ANTHROPIC_API_KEY) {
     throw new Error('ANTHROPIC_API_KEY is required.');
   }

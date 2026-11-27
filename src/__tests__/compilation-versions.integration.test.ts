@@ -84,7 +84,7 @@ beforeEach(async () => {
   holder.failFfmpeg = false;
   holder.ffmpegInputs = [];
   holder.fetchCalls = [];
-  holder.concatenateFails = false;
+  holder.concatenateFails = false; holder.failFfmpeg = false;
   holder.onPut = null;
   holder.onConcatenate = null;
   holder.onFfmpeg = null;
@@ -207,17 +207,90 @@ describe('versions', () => {
   });
 });
 
+describe('Flow concatenation is primary, FFmpeg is the fallback', () => {
+  it('uses Google Flow when it works and records no fallback reason', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const row = (await list(projectId)).find((r) => r.id === done.id)!;
+    expect(row).toMatchObject({ status: 'completed', method: 'useapi' });
+    expect(holder.ffmpegInputs).toHaveLength(0);
+  });
+
+  it('falls back to FFmpeg when Flow fails, completes the job and stores why', async () => {
+    const { projectId, scenes } = await makeProject();
+    holder.concatenateFails = true;
+    const done = await compile(projectId, allNew(scenes));
+    const [row] = await db.select().from(schema.videoCompilations).where(eq(schema.videoCompilations.id, done.id!));
+    expect(row).toMatchObject({ status: 'completed', method: 'ffmpeg', version: 1 });
+    expect(String(row.fallbackReason)).toMatch(/Google Flow could not join the clips/);
+    expect(holder.ffmpegInputs).toHaveLength(1);
+  });
+});
+
+describe('the join uses the 1080p upscales, in script order, and says honestly which resolution it produced', () => {
+  const addUpscale = async (generationId: number, mediaId: string) => db.insert(schema.generationUpscales).values({ videoGenerationId: generationId, resolution: '1080p', status: 'completed', mediaGenerationId: mediaId, storagePath: `up/${mediaId}.mp4`, createdAt: Date.now(), updatedAt: Date.now() });
+  const rowFor = async (id: number) => (await db.select().from(schema.videoCompilations).where(eq(schema.videoCompilations.id, id)))[0];
+
+  it('joins the selected clips in script order and records 720p when no upscale exists (original files untouched)', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const joined = Buffer.from(String((await (await getDownload(getReq(), ctxC(projectId, done.id!)) as Response).arrayBuffer().then((b) => Buffer.from(b).toString())))).toString();
+    expect(joined).toBe(`useapi-joined:${scenes.map((s) => `media-${s.screenId}`).join('+')}`);
+    expect(await rowFor(done.id!)).toMatchObject({ status: 'completed', sourceResolution: '720p' });
+  });
+
+  it('uses the upscaled media of every scene that has one, and records 1080p only when ALL clips were upscaled', async () => {
+    const { projectId, scenes } = await makeProject();
+    for (const sc of scenes) await addUpscale(sc.generations[0].id, `hd-${sc.screenId}`);
+    const done = await compile(projectId, allNew(scenes));
+    const dl = await getDownload(getReq(), ctxC(projectId, done.id!));
+    expect(Buffer.from(await (dl as Response).arrayBuffer()).toString()).toBe(`useapi-joined:${scenes.map((s) => `hd-${s.screenId}`).join('+')}`);
+    const row = await rowFor(done.id!);
+    expect(row).toMatchObject({ status: 'completed', method: 'useapi', sourceResolution: '1080p' });
+    expect((row.metrics as Record<string, number>).upscaledClips).toBe(3);
+    // the 720p originals are still there
+    const gens = await db.select().from(schema.videoGenerations);
+    expect(gens.every((g) => g.videoStoragePath && !g.videoStoragePath.startsWith('up/'))).toBe(true);
+  });
+
+  it('a mix of upscaled and original clips is honest: sourceResolution is 720p', async () => {
+    const { projectId, scenes } = await makeProject();
+    await addUpscale(scenes[0].generations[0].id, `hd-${scenes[0].screenId}`);
+    const done = await compile(projectId, allNew(scenes));
+    const row = await rowFor(done.id!);
+    expect(row.sourceResolution).toBe('720p');
+    expect((row.metrics as Record<string, number>).upscaledClips).toBe(1);
+  });
+
+  it('a failed (not completed) upscale is ignored: the original clip is used and the compile does not break', async () => {
+    const { projectId, scenes } = await makeProject();
+    await db.insert(schema.generationUpscales).values({ videoGenerationId: scenes[0].generations[0].id, resolution: '1080p', status: 'failed', createdAt: Date.now(), updatedAt: Date.now() });
+    const done = await compile(projectId, allNew(scenes));
+    expect(await rowFor(done.id!)).toMatchObject({ status: 'completed', sourceResolution: '720p' });
+  });
+
+  it('stores timings for the join', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const m = (await rowFor(done.id!)).metrics as Record<string, number>;
+    expect(m.clips).toBe(3);
+    expect(typeof m.totalMs).toBe('number'); expect(typeof m.concatMs).toBe('number');
+  });
+});
+
 describe('failure handling', () => {
   it('a failed recompilation leaves the previous version current, playable and downloadable, and uses no version number', async () => {
     const { projectId, scenes } = await makeProject();
     const first = await compile(projectId, allNew(scenes));
-    holder.concatenateFails = true;
+    holder.concatenateFails = true; holder.failFfmpeg = true;
     const failed = await compile(projectId, allNew(scenes));
 
     let rows = await list(projectId);
     const failedRow = rows.find((r) => r.id === failed.id)!;
     expect(failedRow).toMatchObject({ status: 'failed', version: null, isCurrent: false, outputStoragePath: null });
-    expect(failedRow.errorMessage).toMatch(/Concatenate API error 500/);
+    // The person gets a plain message; the technical detail stays in the worker log.
+    expect(failedRow.errorMessage).toMatch(/could not be compiled/);
+    expect(failedRow.errorMessage).not.toMatch(/FFmpeg exited/);
     expect(rows.find((r) => r.id === first.id)).toMatchObject({ status: 'completed', version: 1, isCurrent: true });
 
     expect((await getVideo(getReq(), ctxC(projectId, first.id!))).status).toBe(200);
@@ -226,7 +299,7 @@ describe('failure handling', () => {
     expect(Buffer.from(await (dl as Response).arrayBuffer()).toString()).toMatch(/^useapi-joined:/);
 
     // The next success is Version 2: the failure did not consume a number.
-    holder.concatenateFails = false;
+    holder.concatenateFails = false; holder.failFfmpeg = false;
     await compile(projectId, allNew(scenes));
     rows = await list(projectId);
     expect(rows.filter((r) => r.status === 'completed').map((r) => r.version)).toEqual([2, 1]);
@@ -245,9 +318,9 @@ describe('failure handling', () => {
 
   it('after a failure the project can be compiled again straight away', async () => {
     const { projectId, scenes } = await makeProject();
-    holder.concatenateFails = true;
+    holder.concatenateFails = true; holder.failFfmpeg = true;
     await compile(projectId, allNew(scenes));
-    holder.concatenateFails = false;
+    holder.concatenateFails = false; holder.failFfmpeg = false;
     const retry = await compile(projectId, allNew(scenes));
     expect(retry.status).toBe(201);
     expect((await list(projectId)).find((r) => r.id === retry.id)).toMatchObject({ status: 'completed', version: 1, isCurrent: true });
@@ -413,7 +486,7 @@ describe('completion guard: a finished or failed job can never be overwritten', 
 
   it('markCompleted cannot overwrite a failed job either, and the failed row keeps its error and has no version', async () => {
     const { projectId, scenes } = await makeProject();
-    holder.concatenateFails = true;
+    holder.concatenateFails = true; holder.failFfmpeg = true;
     const failed = await compile(projectId, allNew(scenes));
     const before = await rowOf(failed.id!);
     expect(before).toMatchObject({ status: 'failed', version: null, outputStoragePath: null });
@@ -425,9 +498,9 @@ describe('completion guard: a finished or failed job can never be overwritten', 
   it('failed, rejected and interrupted attempts never consume a version number', async () => {
     const { projectId, scenes } = await makeProject();
     const v1 = await compile(projectId, allNew(scenes));                                   // Version 1
-    holder.concatenateFails = true;
+    holder.concatenateFails = true; holder.failFfmpeg = true;
     const failed = await compile(projectId, allNew(scenes));                               // a failed attempt
-    holder.concatenateFails = false;
+    holder.concatenateFails = false; holder.failFfmpeg = false;
     const stuck = await compile(projectId, allNew(scenes), false);                         // an interrupted attempt
     await db.update(schema.videoCompilations).set({ status: 'processing', claimedAt: Date.now() }).where(eq(schema.videoCompilations.id, stuck.id!));
     await recoverStaleCompilations();
@@ -453,7 +526,7 @@ describe('completion guard: a finished or failed job can never be overwritten', 
   it('an old run that FAILS after startup recovery cannot overwrite the recovery message or the row', async () => {
     const { projectId, scenes } = await makeProject();
     const job = await compile(projectId, allNew(scenes), false);
-    holder.onConcatenate = async () => { holder.onConcatenate = null; await recoverStaleCompilations(); holder.concatenateFails = true; };
+    holder.onConcatenate = async () => { holder.onConcatenate = null; await recoverStaleCompilations(); holder.concatenateFails = true; holder.failFfmpeg = true; };
     await processPendingCompilation();
     expect(await rowOf(job.id!)).toMatchObject({ status: 'failed', version: null, errorMessage: INTERRUPTED_COMPILATION_MESSAGE, outputStoragePath: null });
   });
@@ -465,9 +538,9 @@ describe('memory measurement does not change what a compilation does', () => {
     const { projectId, scenes } = await makeProject();
     const done = await compile(projectId, allLegacy(scenes));
     const ok = (await list(projectId))[0];
-    holder.concatenateFails = true;
+    holder.concatenateFails = true; holder.failFfmpeg = true;
     await compile(projectId, allNew(scenes));
-    holder.concatenateFails = false;
+    holder.concatenateFails = false; holder.failFfmpeg = false;
     const bad = (await list(projectId))[0];
     return { done: done.status, ok: { status: ok.status, version: ok.version, method: ok.method, isCurrent: ok.isCurrent }, bad: { status: bad.status, version: bad.version } };
   };
@@ -758,5 +831,21 @@ describe('migration 0024 on existing data', () => {
     } finally {
       await old.close();
     }
+  });
+});
+
+describe('exporting an approved video', () => {
+  it('downloads the stored file unchanged, and a failed download can simply be asked for again', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const download = () => getDownload(getReq(), ctxC(projectId, done.id!)) as Promise<Response>;
+    const first = Buffer.from(await (await download()).arrayBuffer());
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
+    expect((await download()).status).toBe(502);
+    spy.mockRestore();
+    const again = await download();
+    expect(again.headers.get('Content-Disposition')).toContain('attachment');
+    expect(Buffer.from(await again.arrayBuffer()).equals(first)).toBe(true);
+    expect((await list(projectId)).filter((r) => r.status === 'completed')).toHaveLength(1);
   });
 });

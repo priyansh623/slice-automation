@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isDeletedProject } from '@/lib/project-deletion';
 import { db } from '@/db';
 import { videoProjects, videoScreens } from '@/db/schema.pg';
 import { createClient } from '@/lib/supabase/server';
 import { and, eq } from 'drizzle-orm';
+import { invalidateSceneApproval } from '@/services/scene-management';
 
 export async function POST(
   _req: NextRequest,
@@ -21,7 +23,7 @@ export async function POST(
 
   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   const project = projectRows[0];
-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
   const screenRows = await db
     .select()
@@ -34,10 +36,8 @@ export async function POST(
     return NextResponse.json({ error: 'Screen is not approved' }, { status: 400 });
   }
 
-  await db
-    .update(videoScreens)
-    .set({ approvedGenerationId: null, updatedAt: Date.now() })
-    .where(eq(videoScreens.id, screen.id));
+  // Withdraws THIS scene's selection only (other scenes keep theirs). The project returns to review and its unsent 1080p upscale of this clip is cancelled.
+  await invalidateSceneApproval([screen.id]);
 
   return NextResponse.json({ success: true });
 }

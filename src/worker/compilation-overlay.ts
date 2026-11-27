@@ -175,5 +175,14 @@ export async function normaliseOverlayClipSync(inputPath: string, outputPath: st
   return { width: info.width, height: info.height, fps: info.fps, durationMs: Math.round(info.durationSec * 1000), bytes: stat.size };
 }
 
+/** A still picture as a silent 9:16 video (fills the frame, cropping what does not fit). Used for picture B-roll. */
+export async function stillToClip(imagePath: string, outputPath: string, seconds: number, timeoutMs = 45_000): Promise<void> {
+  if (!ffmpegStaticPath) throw new Error('ffmpeg-static binary not found');
+  const run = runWithKillTimeout(ffmpegStaticPath, ['-y', '-nostdin', '-loglevel', 'error', '-loop', '1', '-i', imagePath, '-t', String(seconds), '-an',
+    '-vf', `scale=${NORMALISED_WIDTH}:${NORMALISED_HEIGHT}:force_original_aspect_ratio=increase,crop=${NORMALISED_WIDTH}:${NORMALISED_HEIGHT},setsar=1,fps=${NORMALISED_FPS},format=yuv420p`,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-movflags', '+faststart', outputPath], timeoutMs);
+  if (run.timedOut || run.spawnError || run.status !== 0) throw new Error(`FFmpeg could not read the image: ${(run.spawnError ?? run.stderr ?? 'timed out').toString().slice(-300)}`);
+}
+
 /** A scratch directory under the OS temp dir. The caller removes it. */
 export const makeWorkDir = (label: string): Promise<string> => fs.mkdtemp(path.join(os.tmpdir(), `soma-${label}-`));

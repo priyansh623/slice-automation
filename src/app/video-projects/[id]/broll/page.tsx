@@ -1,14 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import AppShell from '@/components/AppShell';
 import ProjectHeader from '@/components/ProjectHeader';
 import CharacterSelect from '@/components/broll/CharacterSelect';
 import GenericSelect from '@/components/broll/GenericSelect';
 import { useBrollSelection } from '@/components/broll/useBrollSelection';
-import { api, C } from '@/components/composition/types';
-import { api as studioApi, type StudioAsset, type StudioPack } from '@/lib/studio/client';
+import { C } from '@/components/composition/types';
 import { workflowSteps } from '@/lib/steps';
 import { ArrowLeft, Check, ChevronRight, Film, Plus, UserRound } from 'lucide-react';
 
@@ -23,18 +21,7 @@ export default function BrollPage() {
   const params = useSearchParams();
   const view = params.get('view');
   const b = useBrollSelection(id);
-  const [clipUrls, setClipUrls] = useState<Record<number, string | null>>({}); const [clipThumbs, setClipThumbs] = useState<string[]>([]); const [packThumbs, setPackThumbs] = useState<string[]>([]);
-
-  // A few real items for the two cards' pictures (no choice is made by showing them).
-  useEffect(() => {
-    api<Array<{ id: number; signedUrl: string | null }>>('/api/v1/broll').then((r) => { if (!r.ok) return; const list = r.data as unknown as Array<{ id: number; signedUrl: string | null }>; setClipThumbs(list.map((c) => c.signedUrl).filter((u): u is string => !!u).slice(0, 4)); setClipUrls(Object.fromEntries(list.map((c) => [c.id, c.signedUrl]))); });
-    void (async () => { try {
-      const packs = (await studioApi<{ packs: StudioPack[] }>('/api/v1/studio/packs')).packs.filter((p) => !p.archivedAt && p.assetCount > 0);
-      const first = packs[0]; if (!first) return;
-      const r = await studioApi<{ assets: StudioAsset[] }>(`/api/v1/studio/packs/${first.id}/assets?limit=4`);
-      setPackThumbs(r.assets.map((a) => a.thumbUrl).filter((u): u is string => !!u).slice(0, 4));
-    } catch { /* the cards still work without pictures */ } })();
-  }, []);
+  // The landing page reads only the saved picks (one request). The libraries load when a picker is opened, never here.
 
   const steps = workflowSteps('B-roll');
   const go = (v: string | null) => router.push(v ? `/video-projects/${id}/broll?view=${v}` : `/video-projects/${id}/broll`);
@@ -59,7 +46,7 @@ export default function BrollPage() {
 
   const sceneNo = (sid: number) => b.scenes.find((x) => x.screenId === sid)?.sceneNumber ?? '?';
   const picks = {
-    generic: b.sel.generic.map((g) => ({ key: `g${g.clipId}:${g.screenId}`, url: clipUrls[g.clipId] ?? null, scene: sceneNo(g.screenId), screenId: g.screenId })),
+    generic: b.sel.generic.map((g) => ({ key: `g${g.clipId}:${g.screenId}`, url: b.clipPreviews[g.clipId] ?? null, scene: sceneNo(g.screenId), screenId: g.screenId })),
     character: b.sel.character.map((c) => ({ key: `c${c.assetId}:${c.screenId}`, url: b.previews[c.assetId] ?? null, scene: sceneNo(c.screenId), screenId: c.screenId })),
   };
   const sceneTotal = new Set([...picks.generic, ...picks.character].map((p) => p.screenId)).size;
@@ -105,8 +92,8 @@ export default function BrollPage() {
           </div>
           <div role="status" style={{ margin: '0 0 22px', font: '600 15px/1.4 Satoshi', color: nGen + nChar ? '#6C47FF' : C.muted }}>{nGen + nChar === 0 ? 'No B-roll chosen yet. You can skip this step.' : `${nGen + nChar} B-roll chosen across ${sceneTotal} scene${sceneTotal === 1 ? '' : 's'}. Nothing is generated or charged yet.`}</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 28 }}>
-            {card('generic', 'Add Generic B-roll', 'Ready-to-use clips from the Generic B-roll library.', clipThumbs, <Film size={22} />)}
-            {card('character', 'Add Character B-roll', 'Pick scenes from the Scene Pack. Your character takes the place of the person in them.', packThumbs, <UserRound size={22} color="#6C47FF" />)}
+            {card('generic', 'Add Generic B-roll', 'Ready-to-use clips from the Generic B-roll library.', [], <Film size={22} />)}
+            {card('character', 'Add Character B-roll', 'Pick scenes from the Scene Pack. Your character takes the place of the person in them.', [], <UserRound size={22} color="#6C47FF" />)}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 14, marginTop: 32 }}>
             <span style={{ font: '400 13px/1.4 Satoshi', color: C.muted }}>{nGen + nChar === 0 ? 'You can skip B-roll and add it later.' : 'Nothing is generated or charged until you start it on the next screen.'}</span>

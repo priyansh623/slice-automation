@@ -37,3 +37,7 @@ export class UnexpectedProviderError extends DownloadError {
     super(message);
   }
 }
+
+// The request may or may not have reached the provider (the connection dropped, or no answer came in time). A paid job MAY exist: it must never be
+// resubmitted automatically. The generation waits as 'submit_unknown' for a person (see services/video-jobs.ts).
+export class SubmissionOutcomeUnknownError extends DownloadError {}

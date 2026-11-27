@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isVideoProjectDeleted } from '@/lib/project-deletion';
 import { db } from '@/db';
 import {
   videoCompilations,
@@ -7,9 +8,12 @@ import {
   videoScreens,
   videoGenerations,
   videoCompilationOverlayCounts,
+  generationUpscales,
 } from '@/db/schema.pg';
 import { and, eq, gt, inArray } from 'drizzle-orm';
 import { requireUser, requireProject } from '@/lib/api-auth';
+import { finalUpscaleEnabled } from '@/services/upscale-jobs';
+import { buildSnapshot } from '@/services/compilation-snapshot';
 import { overlaysEnabled, snapshotOverlaysForCompilation } from '@/lib/overlays/service';
 import { annotateVersions, ffmpegClipLimitMessage, MAX_COMPILATION_CLIPS, MAX_FFMPEG_COMPILATION_CLIPS, MIN_COMPILATION_CLIPS } from '@/lib/compilation-versions';
 
@@ -156,6 +160,24 @@ export async function POST(
     }
   }
 
+  // The V1 approval-gated flow (production started by approving Scene 1): a final video is made ONLY from explicitly approved clips, every one of them
+  // upscaled to 1080p (when upscaling is on). A person cannot compile around the gate. Older projects (production never started) keep the free choice.
+  if (projectResult.project.productionStartedAt) {
+    const active = await db.select({ id: videoScreens.id, n: videoScreens.screenNumber, approved: videoScreens.approvedGenerationId }).from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0)));
+    const chosen = new Map(scenes.map((sc) => [sc.videoScreenId, sc.videoGenerationId]));
+    const notApproved = active.filter((a) => !a.approved).map((a) => a.n).sort((x, y) => x - y);
+    if (notApproved.length) return NextResponse.json({ error: `Approve every scene before compiling (still to approve: Scene ${notApproved.join(', Scene ')}).`, code: 'approvals_required', unapprovedSceneNumbers: notApproved }, { status: 409 });
+    if (active.some((a) => !chosen.has(a.id)) || active.some((a) => chosen.get(a.id) !== a.approved)) {
+      return NextResponse.json({ error: 'A final video uses every scene\'s approved clip. Reload the page and compile again.', code: 'selection_not_approved' }, { status: 409 });
+    }
+    if (finalUpscaleEnabled()) {
+      const done = await db.select({ g: generationUpscales.videoGenerationId }).from(generationUpscales).where(and(inArray(generationUpscales.videoGenerationId, active.map((a) => a.approved as number)), eq(generationUpscales.status, 'completed')));
+      const have = new Set(done.map((d) => d.g));
+      const waiting = active.filter((a) => !have.has(a.approved as number)).map((a) => a.n).sort((x, y) => x - y);
+      if (waiting.length) return NextResponse.json({ error: `The 1080p version of Scene ${waiting.join(', Scene ')} is not ready yet.`, code: 'upscale_required', waitingSceneNumbers: waiting }, { status: 409 });
+    }
+  }
+
   // Any clip without a media ID means the whole set is joined on the server with FFmpeg, which is limited by the worker's
   // memory. Refuse a larger set now, with a clear message, instead of creating a job that could exhaust the worker.
   const needsServerJoin = scenes.some((scene) => !genById.get(scene.videoGenerationId)?.mediaGenerationId);
@@ -175,6 +197,8 @@ export async function POST(
     // (one waiting/running compilation per project) backs this up.
     const compilation = await db.transaction(async (tx) => {
       await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
+      // Deleted while this request was on its way (delete takes the same lock).
+      if (await isVideoProjectDeleted(projectId, tx)) return { stale: 'This project was deleted.' } as const;
 
       // The same lock is taken when a scene is added or deleted, so this is the sequence as it is right now.
       // A scene that has been deleted can never be compiled. Compiling a chosen subset of scenes stays supported (the
@@ -204,9 +228,10 @@ export async function POST(
         .limit(1);
       if (active[0]) return { activeId: active[0].id } as const;
 
+      const snapshot = await buildSnapshot(projectId, scenes.map((sc) => ({ screenId: sc.videoScreenId, generationId: sc.videoGenerationId })), tx);
       const [created] = await tx
         .insert(videoCompilations)
-        .values({ videoProjectId: projectId, status: 'pending', createdAt: now, updatedAt: now })
+        .values({ videoProjectId: projectId, status: 'pending', selectionKey: snapshot.selectionKey, snapshot, createdAt: now, updatedAt: now })
         .returning();
 
       await tx.insert(compilationSceneSelections).values(

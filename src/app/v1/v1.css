@@ -1,0 +1,19 @@
+/* V1 screens only (everything is under .v1). Tokens from the approved design; the app's sidebar and globals.css are untouched. */
+.v1{color:#111113;background:#F6F6F4;font-family:'Satoshi',-apple-system,sans-serif;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;height:100%;min-height:0;flex:1;position:relative;overflow:auto;display:flex;align-items:safe center;justify-content:safe center}
+.v1 button,.v1 input,.v1 textarea,.v1 select{font-family:inherit}
+.v1 button{white-space:nowrap;flex-shrink:0;cursor:pointer;color:#111113}
+.v1 button:disabled{cursor:not-allowed;opacity:.45}
+.v1 button:focus-visible,.v1 a:focus-visible{outline:2px solid #5B3DF5;outline-offset:2px}
+.v1 textarea:focus,.v1 input:focus,.v1 select:focus{outline:none;border-color:#5B3DF5 !important}
+.v1 .primary{border:none;background:#5B3DF5;color:#fff}
+.v1 .primary:hover:not(:disabled){background:#4A2FD6}
+.v1 .secondary{border:1px solid #E2E2DD;background:#fff;color:#111113}
+.v1 a.primary,.v1 a.secondary{display:flex;align-items:center;justify-content:center;text-decoration:none}
+.v1 a.primary{color:#fff}
+.v1 ::-webkit-scrollbar{width:8px;height:8px}
+.v1 ::-webkit-scrollbar-thumb{background:#D9D9D4;border-radius:4px}
+.v1 .sw{position:absolute;inset:0;pointer-events:none;background:linear-gradient(110deg,rgba(255,255,255,0) 30%,rgba(255,255,255,.55) 50%,rgba(255,255,255,0) 70%);background-size:250% 100%;animation:v1sw 1.8s linear infinite}
+@keyframes v1sw{0%{background-position:150% 0}100%{background-position:-150% 0}}
+.v1 .spin{animation:v1spin 1s linear infinite}
+@keyframes v1spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.v1 .sw,.v1 .spin{animation:none}}

@@ -10,6 +10,7 @@
  * brand associations inserted in one transaction. Resumable: a clip that is already imported is skipped.
  * Metadata follows the existing import: broll-classification/v1 notes, review_status unreviewed, no clearance decisions.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';

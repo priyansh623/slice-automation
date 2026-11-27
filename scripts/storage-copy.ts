@@ -33,6 +33,7 @@
  *
  * Run with tsx (not ts-node): it uses the project's '@/' import aliases.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as path from 'node:path';
 import dotenv from 'dotenv';
 dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });

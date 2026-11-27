@@ -13,6 +13,7 @@
  * State log: broll-import/imported.json  (clipId → { dbId, storagePath, importedAt })
  * Manifest:  broll-import/manifest.json
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';

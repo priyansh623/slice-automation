@@ -3,7 +3,7 @@
  *
  * Every successful compilation of a project is kept as its own numbered version (1, 2, 3, ...). Version numbers are
  * stored on completed compilations only, so failed attempts never use one up. The CURRENT compilation is, by
- * definition, the completed compilation with the highest version: it is derived here, never stored.
+ * definition, the completed, NOT STALE compilation with the highest version (a stale one is history, see services/compilation-snapshot.ts): it is derived here, never stored.
  */
 
 export type CompilationStatus = 'pending' | 'processing' | 'completed' | 'failed';
@@ -13,6 +13,8 @@ export interface CompilationRowLike {
   status: string;
   version: number | null;
   createdAt: number;
+  /** Set when the project's approved clips changed after this compilation was queued: it is history, never the current final video. */
+  staleAt?: number | null;
 }
 
 export type WithVersionInfo<T> = T & {
@@ -20,6 +22,7 @@ export type WithVersionInfo<T> = T & {
   version: number | null;
   /** True for exactly one completed compilation per project: the newest successful one. */
   isCurrent: boolean;
+  isStale: boolean;
 };
 
 const newestFirst = (a: CompilationRowLike, b: CompilationRowLike) => b.createdAt - a.createdAt || b.id - a.id;
@@ -38,14 +41,14 @@ export function annotateVersions<T extends CompilationRowLike>(rows: readonly T[
   const versionOf = (r: T): number | null => (r.status === 'completed' ? (r.version ?? derived.get(r.id) ?? null) : null);
 
   let current: T | null = null;
-  for (const r of completed) {
+  for (const r of completed.filter((c) => !c.staleAt)) {
     if (!current) { current = r; continue; }
     const a = versionOf(r)!;
     const b = versionOf(current)!;
     if (a > b || (a === b && newestFirst(r, current) < 0)) current = r;
   }
 
-  return [...rows].sort(newestFirst).map((r) => ({ ...r, version: versionOf(r), isCurrent: current !== null && r.id === current.id }));
+  return [...rows].sort(newestFirst).map((r) => ({ ...r, version: versionOf(r), isCurrent: current !== null && r.id === current.id, isStale: !!r.staleAt }));
 }
 
 export interface CompilationView<T> {

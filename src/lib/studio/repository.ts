@@ -170,6 +170,24 @@ export async function listPackAssets(packId: number, opts: ListAssetsOptions = {
   };
 }
 
+/**
+ * One page of images across ALL active packs, in a fixed order: the images of `packOrder` first (in that pack order), then every other pack (by name,
+ * then id), and inside a pack by image id. The order is total, so paging by offset never repeats or skips an image. Archived images and archived packs
+ * are left out. Used by the Character B-roll picker: 15 recommended images first, then "Load more".
+ */
+export async function listLibraryAssets(opts: { packOrder: number[]; limit: number; offset: number }): Promise<{ items: AssetView[]; total: number }> {
+  const limit = Math.min(Math.max(Math.trunc(opts.limit) || 15, 1), 60);
+  const offset = Math.max(Math.trunc(opts.offset) || 0, 0);
+  const order = opts.packOrder.filter((n) => Number.isInteger(n)).slice(0, 200);
+  const rank = order.length ? sql`coalesce(array_position(array[${sql.join(order.map((n) => sql`${n}`), sql`, `)}]::int[], ${studioAssets.packId}), 2147483647)` : null;
+  const where = and(isNull(studioAssets.archivedAt), isNull(studioPacks.archivedAt));
+  const rows = await db.select({ asset: studioAssets, meta: studioAssetMetadata })
+    .from(studioAssets).innerJoin(studioPacks, eq(studioPacks.id, studioAssets.packId)).leftJoin(studioAssetMetadata, eq(studioAssetMetadata.assetId, studioAssets.id))
+    .where(where).orderBy(...(rank ? [rank] : []), asc(studioPacks.name), asc(studioAssets.packId), asc(studioAssets.id)).limit(limit).offset(offset);
+  const [{ total }] = await db.select({ total: count() }).from(studioAssets).innerJoin(studioPacks, eq(studioPacks.id, studioAssets.packId)).where(where);
+  return { items: rows.map((r) => toView(r.asset, r.meta)), total: Number(total) };
+}
+
 export async function getAssetView(id: number): Promise<AssetView> {
   const row = (await db.select({ asset: studioAssets, meta: studioAssetMetadata }).from(studioAssets).leftJoin(studioAssetMetadata, eq(studioAssetMetadata.assetId, studioAssets.id)).where(eq(studioAssets.id, id)).limit(1))[0];
   if (!row) throw new StudioError('Image not found.', 404, 'asset_not_found');

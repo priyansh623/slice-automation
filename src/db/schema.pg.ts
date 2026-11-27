@@ -70,6 +70,14 @@ export const videoProjects = pgTable('video_projects', {
   baseImageSignedUrl: text('base_image_signed_url'),       // cached signed URL (see migration 0015)
   baseImageSignedUrlExpiresAt: bigint('base_image_signed_url_expires_at', { mode: 'number' }), // Unix ms
   archivedAt: bigint('archived_at', { mode: 'number' }),   // set when admin archives the project
+  productionStartedAt: bigint('production_started_at', { mode: 'number' }),   // migration 0031: set once by the first approval of Scene 1
+  applyRequestedAt: bigint('apply_requested_at', { mode: 'number' }),   // migration 0037
+  workflow: text('workflow'),                              // migration 0034: 'v1' = first cut, then approve; null = the earlier flow
+  autoCompileQueuedAt: bigint('auto_compile_queued_at', { mode: 'number' }),
+  approvedAllAt: bigint('approved_all_at', { mode: 'number' }),        // migration 0032: every active scene explicitly approved (the gate before upscaling)
+  analysis: jsonb('analysis'),                             // migration 0030: the one persisted script analysis (scenes, typos)
+  analysisScriptHash: text('analysis_script_hash'),
+  analysisAt: bigint('analysis_at', { mode: 'number' }),
   brollSelection: jsonb('broll_selection'),                // migration 0029: B-roll picked before generation, IDs only (see lib/overlays/selection.ts)
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
@@ -84,6 +92,8 @@ export const videoScreens = pgTable('video_screens', {
   approvedGenerationId: integer('approved_generation_id'),
   durationSeconds: integer('duration_seconds'),
   durationNote: text('duration_note'),
+  approvedAt: bigint('approved_at', { mode: 'number' }),     // migration 0030
+  selectedGenerationId: integer('selected_generation_id'),   // migration 0034: the take that is in the cut
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 }, (table) => ({
@@ -109,15 +119,56 @@ export const videoGenerations = pgTable('video_generations', {
   videoScreenId: integer('video_screen_id').notNull().references(() => videoScreens.id),
   promptVersionId: integer('prompt_version_id').notNull().references(() => screenPromptVersions.id),
   jobId: text('job_id'),
-  status: text('status').notNull().default('pending'),    // pending | processing | completed | failed
+  status: text('status').notNull().default('pending'),    // queued | submitting | submit_unknown | pending (accepted) | processing | downloading | completed | failed
   videoStoragePath: text('video_storage_path'),           // Supabase Storage path (replaces local path)
   mediaGenerationId: text('media_generation_id'),         // useapi.net mediaGenerationId for concatenate
   durationSeconds: integer('duration_seconds'),
   errorMessage: text('error_message'),
   creatorFeedback: text('creator_feedback'),
   claimedAt: bigint('claimed_at', { mode: 'number' }),      // lease timestamp; null = unclaimed
+  // migration 0030: phase-aware job state, candidate batch, what was asked for, retry/back-off and timings
+  batchId: integer('batch_id'),                           // generation_batches.id; null = a single generation
+  model: text('model'),
+  provider: text('provider'),
+  params: jsonb('params'),                                // { durationSeconds, aspectRatio, resolution, model, ... }
+  attempts: integer('attempts').notNull().default(0),
+  nextAttemptAt: bigint('next_attempt_at', { mode: 'number' }),
+  nextPollAt: bigint('next_poll_at', { mode: 'number' }),
+  submittedAt: bigint('submitted_at', { mode: 'number' }),
+  finishedAt: bigint('finished_at', { mode: 'number' }),
+  metrics: jsonb('metrics'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+});
+
+export const generationUpscales = pgTable('generation_upscales', {
+  id: serial('id').primaryKey(),
+  videoGenerationId: integer('video_generation_id').notNull().references(() => videoGenerations.id),
+  resolution: text('resolution').notNull().default('1080p'),
+  status: text('status').notNull().default('queued'),    // queued | submitting | submit_unknown | pending | processing | downloading | completed | failed
+  jobId: text('job_id'),
+  mediaGenerationId: text('media_generation_id'),
+  storagePath: text('storage_path'),
+  attempts: integer('attempts').notNull().default(0),
+  nextAttemptAt: bigint('next_attempt_at', { mode: 'number' }),
+  nextPollAt: bigint('next_poll_at', { mode: 'number' }),
+  claimedAt: bigint('claimed_at', { mode: 'number' }),
+  submittedAt: bigint('submitted_at', { mode: 'number' }),
+  finishedAt: bigint('finished_at', { mode: 'number' }),
+  errorMessage: text('error_message'),
+  metrics: jsonb('metrics'),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+});
+
+export const generationBatches = pgTable('generation_batches', {
+  id: serial('id').primaryKey(),
+  videoScreenId: integer('video_screen_id').notNull().references(() => videoScreens.id),
+  promptVersionId: integer('prompt_version_id').notNull().references(() => screenPromptVersions.id),
+  kind: text('kind').notNull().default('candidates'),    // candidates | single | generate_all
+  params: jsonb('params'),
+  createdBy: uuid('created_by'),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 });
 
 export const promptGenerationTasks = pgTable('prompt_generation_tasks', {
@@ -181,6 +232,18 @@ export const videoCompilations = pgTable('video_compilations', {
   errorMessage: text('error_message'),
   version: integer('version'),                            // 1, 2, 3… among a project's SUCCESSFUL compilations; null until completed (see 0024)
   method: text('method'),                                 // 'useapi' | 'ffmpeg'; null for compilations made before 0024
+  metrics: jsonb('metrics'),                              // migration 0031
+  sourceResolution: text('source_resolution'),            // '1080p' only when every clip was an upscaled file
+  fallbackReason: text('fallback_reason'),
+  // migration 0033: the immutable snapshot of the approved selections this compilation was made from, and whether the project has moved on since
+  selectionKey: text('selection_key'),
+  snapshot: jsonb('snapshot'),
+  staleAt: bigint('stale_at', { mode: 'number' }),
+  staleReason: text('stale_reason'),
+  kind: text('kind'),                                     // migration 0034: null | first_cut | revision | export
+  parentCompilationId: integer('parent_compilation_id'),
+  approvedAt: bigint('approved_at', { mode: 'number' }),
+  approvedBy: uuid('approved_by'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
@@ -631,4 +694,72 @@ export const studioProjectLinks = pgTable('studio_projects', {
 export const videoCompilationOverlayCounts = pgTable('video_compilations', {
   id: serial('id').primaryKey(),
   overlayCount: integer('overlay_count'),           // how many B-roll overlays this compilation was asked to include (0 = plain Flow)
+});
+
+// migration 0034: one row per event (a repeated event is ignored by the unique index).
+export const notifications = pgTable('notifications', {
+  id: serial('id').primaryKey(),
+  videoProjectId: integer('video_project_id').notNull(),
+  type: text('type').notNull(),
+  subjectId: integer('subject_id').notNull(),
+  message: text('message').notNull(),
+  readAt: bigint('read_at', { mode: 'number' }),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+});
+
+// migration 0035: V1 B-roll recommendations and character takes.
+export const brollRecommendations = pgTable('broll_recommendations', {
+  id: serial('id').primaryKey(),
+  videoProjectId: integer('video_project_id').notNull(),
+  videoScreenId: integer('video_screen_id').notNull(),
+  kind: text('kind').notNull(),
+  assetRef: text('asset_ref').notNull(),
+  startOffsetMs: integer('start_offset_ms').notNull(),
+  durationMs: integer('duration_ms').notNull(),
+  details: jsonb('details'),
+  status: text('status').notNull(),
+  note: text('note'),
+  overlayId: integer('overlay_id'),
+  characterItemId: integer('character_item_id'),
+  identityStatus: text('identity_status'),
+  identityAttempts: integer('identity_attempts').notNull().default(0),
+  identityImagePath: text('identity_image_path'),
+  selectedTakeId: integer('selected_take_id'),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+});
+export const characterBrollTakes = pgTable('character_broll_takes', {
+  id: serial('id').primaryKey(),
+  recommendationId: integer('recommendation_id').notNull(),
+  takeNumber: integer('take_number').notNull(),
+  status: text('status').notNull().default('queued'),
+  attempts: integer('attempts').notNull().default(0),
+  model: text('model'),
+  durationSeconds: integer('duration_seconds').notNull(),
+  jobId: text('job_id'),
+  storagePath: text('storage_path'),
+  errorMessage: text('error_message'),
+  claimedAt: bigint('claimed_at', { mode: 'number' }),
+  nextPollAt: bigint('next_poll_at', { mode: 'number' }),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+});
+
+// migration 0036: trim decisions, separate from the media they apply to.
+export const mediaEditPlans = pgTable('media_edit_plans', {
+  id: serial('id').primaryKey(),
+  videoGenerationId: integer('video_generation_id').notNull(),
+  trimStartMs: integer('trim_start_ms').notNull().default(0),
+  trimEndMs: integer('trim_end_ms').notNull().default(0),
+  source: text('source').notNull(),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+});
+
+/** V1 Make Changes: a paid scene regeneration the person has chosen but not yet approved (services/pending-changes.ts). */
+export const v1PendingChanges = pgTable('v1_pending_changes', {
+  id: serial('id').primaryKey(),
+  videoProjectId: integer('video_project_id').notNull().references(() => videoProjects.id, { onDelete: 'cascade' }),
+  videoScreenId: integer('video_screen_id').notNull().unique().references(() => videoScreens.id, { onDelete: 'cascade' }),
+  durationSeconds: integer('duration_seconds').notNull(),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 });

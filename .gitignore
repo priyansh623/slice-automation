@@ -16,3 +16,8 @@ next-env.d.ts
 # Scene Pack import run state (written by scripts/studio-import/run.ts)
 scripts/studio-import/import-state.json
 scripts/studio-import/import-state.json.tmp
+
+# Real generated media and screenshots stay on this machine
+docs/*.mp4
+docs/*.jpg
+docs/design-final/

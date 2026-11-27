@@ -24,13 +24,15 @@ export type OverlayRow = typeof videoOverlays.$inferSelect;
 
 /** The Flow scenes in the order they are compiled (position order, deleted scenes excluded) with their best known length. */
 export async function planningSpans(tx: Tx, projectId: number): Promise<{ spans: SceneSpan[]; sceneNumbers: Map<number, number>; durationsKnown: Map<number, boolean> }> {
-  const screens = await tx.select({ id: videoScreens.id, screenNumber: videoScreens.screenNumber, position: videoScreens.position, durationSeconds: videoScreens.durationSeconds })
+  const screens = await tx.select({ id: videoScreens.id, screenNumber: videoScreens.screenNumber, position: videoScreens.position, durationSeconds: videoScreens.durationSeconds, selectedGenerationId: videoScreens.selectedGenerationId })
     .from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position));
   const ids = screens.map((s) => s.id);
   const gens = ids.length === 0 ? [] : await tx.select({ screenId: videoGenerations.videoScreenId, durationSeconds: videoGenerations.durationSeconds, status: videoGenerations.status, id: videoGenerations.id })
     .from(videoGenerations).where(inArray(videoGenerations.videoScreenId, ids)).orderBy(desc(videoGenerations.id));
   const genLen = new Map<number, number>();
   for (const g of gens) if (g.status === 'completed' && g.durationSeconds && !genLen.has(g.screenId)) genLen.set(g.screenId, g.durationSeconds);
+  // A chosen take decides the length (V1); a newer take that was not chosen must not change the timeline.
+  for (const s of screens) { const chosen = gens.find((g) => g.id === s.selectedGenerationId); if (chosen?.durationSeconds) genLen.set(s.id, chosen.durationSeconds); }
   const known = new Map<number, boolean>();
   const clips = screens.map((s) => { const sec = genLen.get(s.id) ?? s.durationSeconds ?? null; known.set(s.id, sec != null); return { screenId: s.id, durationMs: (sec ?? FALLBACK_SCENE_MS / 1000) * 1000 }; });
   return { spans: buildSceneSpans(clips), sceneNumbers: new Map(screens.map((s) => [s.id, s.screenNumber])), durationsKnown: known };
@@ -181,3 +183,32 @@ export async function snapshotOverlaysForCompilation(tx: Tx, projectId: number, 
 
 // The character item table is read by the Character B-roll service; re-exported here so callers have one import for overlay data.
 export { characterBrollItems };
+
+/**
+ * Two library clips change places in ONE transaction: both slots change or neither does. The caller says which clip it saw in each slot, so a repeat
+ * (or a change made elsewhere meanwhile) is refused and never swaps back or leaves the same clip twice.
+ */
+export async function swapOverlays(projectId: number, a: { overlayId: number; brollClipId: number }, b: { overlayId: number; brollClipId: number }): Promise<void> {
+  await db.transaction(async (tx) => {
+    await lockProject(tx, projectId);
+    const all = await tx.select().from(videoOverlays).where(eq(videoOverlays.videoProjectId, projectId));
+    const rows = [a, b].map((x) => {
+      const o = all.find((r) => r.id === x.overlayId);
+      if (!o) throw new OverlayError(404, 'not_found', 'Overlay not found.');
+      if (o.kind !== 'generic') throw new OverlayError(422, 'not_generic', 'Only two library clips can change places.');
+      if (o.brollClipId !== x.brollClipId) throw new OverlayError(409, 'changed', 'The timeline has changed. Check it and try again.');
+      return o;
+    });
+    if (rows[0].id === rows[1].id) throw new OverlayError(422, 'same_overlay', 'Choose two different clips.');
+    for (const [slot, incoming] of [[rows[0], b.brollClipId], [rows[1], a.brollClipId]] as const) {
+      const [clip] = await tx.select().from(brollClips).where(eq(brollClips.id, incoming)).limit(1);
+      if (!clip) throw new OverlayError(404, 'clip_not_found', 'That clip is not in the B-roll library.');
+      const assetMs = clipMsFor(clip);
+      // A shorter clip shortens its slot; it never grows into a neighbour.
+      const durationMs = clampDuration(slot.durationMs, assetMs, 0);
+      if (durationMs < MIN_OVERLAY_MS) throw new OverlayError(422, 'too_short', 'One of the clips is too short for the other place.');
+      await tx.update(videoOverlays).set({ brollClipId: clip.id, durationMs, sourceStartMs: 0, status: 'preparing', assetStoragePath: null, assetWidth: null, assetHeight: null, assetDurationMs: assetMs, errorMessage: null, claimedAt: null, placementSource: 'manual', updatedAt: Date.now() })
+        .where(eq(videoOverlays.id, slot.id));
+    }
+  });
+}

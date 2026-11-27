@@ -9,6 +9,7 @@ import ProjectHeader from '@/components/ProjectHeader';
 import { Play, RotateCcw, ChevronRight } from 'lucide-react';
 import { compilationView, describeActiveCompilation } from '@/lib/compilation-versions';
 import { summarizeApproval } from '@/lib/scene-approval';
+import LoadError from '@/components/LoadError';
 
 interface Screen {
   id: number;
@@ -52,11 +53,20 @@ export default function CompilePage() {
   const [overlayCount, setOverlayCount] = useState<number | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const [loadFailed, setLoadFailed] = useState(false);
+
   async function loadData() {
+    try {
+      await loadAll();
+    } catch { setLoadFailed(true); }
+  }
+
+  async function loadAll() {
     const [projRes, compsRes] = await Promise.all([
-      fetch(`/api/v1/video-projects/${id}`),
+      fetch(`/api/v1/video-projects/${id}/summary`),
       fetch(`/api/v1/video-projects/${id}/compilations`),
     ]);
+    setLoadFailed(!projRes.ok || !compsRes.ok);
     if (projRes.ok) setProject(await projRes.json());
     if (compsRes.ok) {
       const comps = await compsRes.json();
@@ -127,6 +137,10 @@ export default function CompilePage() {
     const newComp: Compilation = await res.json();
     setCompilations((prev) => [newComp, ...prev]);
     setSubmitting(false);
+  }
+
+  if (!project && loadFailed) {
+    return <AppShell><LoadError message="The compile page could not be loaded." onRetry={() => { void loadData(); }} /></AppShell>;
   }
 
   if (!project) {

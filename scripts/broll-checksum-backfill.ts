@@ -10,6 +10,7 @@
  *
  * Needs the usual database settings and the R2_* variables (for --verify / --execute). Never deletes, overwrites or uploads.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import dotenv from 'dotenv';

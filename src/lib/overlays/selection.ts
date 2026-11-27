@@ -12,9 +12,10 @@
  *     second overlay and never brings back one a person removed. Overlays a person has edited ('manual') are never moved.
  * All writes happen under the project row lock, the same lock every overlay change takes.
  */
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollClips, characterBrollItems, studioAssets, videoCompilationOverlays, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
+import { signKeys } from '@/lib/studio/image-store';
 import { arrangeAuto } from './arrange';
 import { createCharacterItem, CLIP_SECONDS, type ItemRow } from './character';
 import { DEFAULT_OVERLAY_MS, MIN_OVERLAY_MS, OverlayError, overlayLimit, planningSpans } from './service';
@@ -186,6 +187,7 @@ export async function populateComposition(projectId: number, userId: string): Pr
   return db.transaction(async (tx) => {
     await lockProject(tx, projectId);
     const sel = await read(tx, projectId);
+    const before = JSON.stringify(sel);
     const result: PopulateResult = { created: 0, moved: 0, unplaced: 0, sceneMissing: 0, waiting: 0 };
     const existing = await tx.select().from(videoOverlays).where(eq(videoOverlays.videoProjectId, projectId));
     const { spans } = await planningSpans(tx, projectId);
@@ -244,7 +246,21 @@ export async function populateComposition(projectId: number, userId: string): Pr
       if (!autoIds.has(m.id)) continue;
       await tx.update(videoOverlays).set({ startOffsetMs: m.startOffsetMs, ...(m.durationMs !== undefined ? { durationMs: m.durationMs } : {}), updatedAt: now }).where(and(eq(videoOverlays.id, m.id), eq(videoOverlays.placementSource, 'auto'))); result.moved += 1;
     }
-    await write(tx, projectId, sel);
+    // Nothing is written when nothing changed (this runs every time Composition opens, and must not touch the project row for nothing).
+    if (JSON.stringify(sel) !== before) await write(tx, projectId, sel);
     return result;
   });
+}
+
+/** What the B-roll and Scenes screens read: the scenes (id, number, words), the picks, and small pictures of the picked Scene Pack images only. */
+export async function readSelectionView(projectId: number) {
+  const scenes = (await db.select({ id: videoScreens.id, n: videoScreens.screenNumber, d: videoScreens.dialogue }).from(videoScreens)
+    .where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position)))
+    .map((s) => ({ screenId: s.id, sceneNumber: s.n, dialogue: s.d }));
+  const selection = await getSelection(projectId);
+  const assetIds = [...new Set(selection.character.map((c) => c.assetId))];
+  const rows = assetIds.length ? await db.select({ id: studioAssets.id, thumbKey: studioAssets.thumbKey, storageKey: studioAssets.storageKey }).from(studioAssets).where(inArray(studioAssets.id, assetIds)) : [];
+  const signed = await signKeys(rows.map((r) => r.thumbKey ?? r.storageKey));
+  const assets = Object.fromEntries(rows.map((r) => [r.id, signed.get(r.thumbKey ?? r.storageKey) ?? null])) as Record<number, string | null>;
+  return { scenes, selection, assets };
 }

@@ -70,7 +70,8 @@ vi.mock('@/services/anthropic', () => ({
 
 import { GET as listProjects, POST as createProject } from '@/app/api/v1/video-projects/route';
 import { thumbnailKeyFor, makeThumbnail, ensureThumbnail, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT } from '@/lib/project-thumbnail';
-import { generateInitialScreenPrompt, submitQueuedGeneration } from '@/services/video-workflow';
+import { generateInitialScreenPrompt } from '@/services/video-workflow';
+import { claimForSubmit, ensureReferenceImage, submitOne } from '@/services/video-jobs';
 
 const ROOT = path.resolve(__dirname, '../..');
 const ALICE = '00000000-0000-4000-8000-00000000a11c';
@@ -193,7 +194,7 @@ describe('creating a project', () => {
 
 describe('the Projects tab', () => {
   type Row = { id: number; baseImagePath: string; baseImagePreviewUrl: string | null; baseImageIsThumbnail: boolean };
-  const list = async () => (await (await listProjects()).json()) as Row[];
+  const list = async () => ((await (await listProjects(new NextRequest('http://localhost/api/v1/video-projects'))).json()) as { projects: Row[] }).projects;
   async function makeProject(key: string, withThumb: boolean) {
     store.objects.set(`uploads/${key}`, { buf: BIG, contentType: 'image/jpeg' });
     if (withThumb) await ensureThumbnail(store, key);
@@ -275,7 +276,9 @@ describe('the originals still go to Claude and Google Flow', () => {
       pollJob: vi.fn(),
     };
     process.env.GOOGLE_FLOW_EMAIL = 'flow@example.test';
-    await submitQueuedGeneration(g.id, provider as never);
+    // The worker's submit step (the request only queues): claim the queued row, then send it. The reference image is the project's ORIGINAL file.
+    expect(await claimForSubmit(1)).toEqual([g.id]);
+    await submitOne(g.id, { provider: provider as never, now: Date.now, rng: Math.random, store: async () => 'x', ensureReference: ensureReferenceImage });
     expect(provider.uploadReferenceImage).toHaveBeenCalledOnce();
     expect(uploadedHash).toBe(sha(BIG));
     expect(uploadedName).not.toContain('webp');

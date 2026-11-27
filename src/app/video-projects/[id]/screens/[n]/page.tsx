@@ -1,6 +1,8 @@
 'use client';
 
 import { workflowSteps } from '@/lib/steps';
+import { useProjectStatus } from '@/lib/useProjectStatus';
+import { isActiveStatus, isGeneratingStatus } from '@/lib/generation-status';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
@@ -122,6 +124,7 @@ export default function ScreenPage() {
   const [undo, setUndo] = useState<{ screenId: number; screenNumber: number } | null>(null);
   const [deletedScenes, setDeletedScenes] = useState<Array<{ id: number; dialogue: string; originalNumber: number | null; approved: boolean }>>([]);
   const [showDeleted, setShowDeleted] = useState(false);
+  const [deletedLoaded, setDeletedLoaded] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const [activePromptVersionId, setActivePromptVersionId] = useState<number | null>(null);
@@ -132,7 +135,6 @@ export default function ScreenPage() {
   const [displayGenId, setDisplayGenId] = useState<number | null>(null);
   const [generatingAll, setGeneratingAll] = useState(false);
   const [selectedDuration, setSelectedDuration] = useState<number | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pendingFetchesRef = useRef<Set<number>>(new Set());
 
   function isProjectScopeFeedback(text: string): boolean {
@@ -179,34 +181,6 @@ export default function ScreenPage() {
     void loadSceneData();
   }, [id, n, loadSceneData]);
 
-  // Poll while pending generations exist
-  useEffect(() => {
-    const hasPending = generations.some(
-      (g) => g.generation.status === 'pending' || g.generation.status === 'processing' || g.generation.status === 'queued',
-    );
-    if (hasPending) {
-      pollRef.current = setInterval(async () => {
-        const res = await fetch(`/api/v1/video-projects/${id}/screens/${n}/scene-data`);
-        if (!res.ok) return;
-        const { promptHistory: hist, generations: gens } = await res.json() as {
-          promptHistory: PromptVersion[];
-          generations: Generation[];
-        };
-        setGenerations(gens);
-        setPromptHistory(hist);
-        const stillPending = gens.some(
-          (g) => g.generation.status === 'pending' || g.generation.status === 'processing' || g.generation.status === 'queued',
-        );
-        if (!stillPending && pollRef.current) {
-          clearInterval(pollRef.current);
-          pollRef.current = null;
-          void refreshProject();
-        }
-      }, 5000);
-    }
-    return () => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; } };
-  }, [generations.map((g) => `${g.generation.id}:${g.generation.status}`).join(',')]);
-
   // Auto-fetch signed URL for display generation
   useEffect(() => {
     const latestCompleted = generations.find((g) => g.generation.status === 'completed');
@@ -239,7 +213,7 @@ export default function ScreenPage() {
     if (data.validation) setValidation(data.validation);
     setFeedback('');
     if (data.approvalCleared) setNotice('The prompt changed, so this scene is no longer approved. Generate and approve a video for the new prompt.');
-    await Promise.all([loadSceneData(), refreshProject()]);
+    await Promise.all([loadSceneData(), refreshProject()]); statusWatch.kick();
     setWritingPrompt(false);
   }
 
@@ -254,7 +228,7 @@ export default function ScreenPage() {
     if (!res.ok) { setError('Save failed'); setSavingPrompt(false); return; }
     const saved = await res.json().catch(() => ({})) as { approvalCleared?: boolean };
     if (saved.approvalCleared) setNotice('The prompt changed, so this scene is no longer approved. Generate and approve a video for the new prompt.');
-    await Promise.all([loadSceneData(), refreshProject()]);
+    await Promise.all([loadSceneData(), refreshProject()]); statusWatch.kick();
     setSavingPrompt(false);
   }
 
@@ -303,7 +277,7 @@ export default function ScreenPage() {
       body: JSON.stringify({ generationId }),
     });
     if (!res.ok) { const d = await res.json().catch(() => ({})) as { error?: string }; setError(d.error ?? 'Failed'); setApproving(false); return; }
-    await Promise.all([loadSceneData(), refreshProject()]);
+    await Promise.all([loadSceneData(), refreshProject()]); statusWatch.kick();
     setApproving(false);
   }
 
@@ -312,15 +286,24 @@ export default function ScreenPage() {
     setError('');
     const res = await fetch(`/api/v1/video-projects/${id}/screens/${n}/unapprove`, { method: 'POST' });
     if (!res.ok) { const d = await res.json().catch(() => ({})) as { error?: string }; setError(d.error ?? 'Failed to unapprove'); setApproving(false); return; }
-    await Promise.all([loadSceneData(), refreshProject()]);
+    await Promise.all([loadSceneData(), refreshProject()]); statusWatch.kick();
     setApproving(false);
   }
 
   async function handleGenerateAll() {
     setGeneratingAll(true);
     try {
-      await fetch(`/api/v1/video-projects/${id}/generate-all`, { method: 'POST' });
-      await loadSceneData();
+      const res = await fetch(`/api/v1/video-projects/${id}/generate-all`, { method: 'POST' });
+      const r = await res.json().catch(() => ({})) as { promptsQueued?: number; videosQueued?: number; running?: number; blocked?: Array<{ screenNumber: number; reason: string }>; error?: string };
+      if (!res.ok) setNotice(r.error ?? 'Generate all could not start.');
+      else {
+        const started = (r.promptsQueued ?? 0) + (r.videosQueued ?? 0);
+        const blocked = r.blocked ?? [];
+        const parts = [started > 0 ? `Started: ${r.promptsQueued ?? 0} prompt${(r.promptsQueued ?? 0) === 1 ? '' : 's'} and ${r.videosQueued ?? 0} video${(r.videosQueued ?? 0) === 1 ? '' : 's'}. Each scene's video starts when its prompt is ready.` : (r.running ?? 0) > 0 ? 'Everything is already running.' : 'Nothing to start.'];
+        if (blocked.length) parts.push(`Scene${blocked.length > 1 ? 's' : ''} ${blocked.map((b) => b.screenNumber).join(', ')} could not start: ${blocked[0].reason}`);
+        setNotice(parts.join(' '));
+      }
+      await Promise.all([refreshProject(), loadSceneData()]); statusWatch.kick();
     } catch { /* */ } finally { setGeneratingAll(false); }
   }
 
@@ -333,13 +316,12 @@ export default function ScreenPage() {
   // A refresh while a scene was being added: reopen the form with the saved text so the retry is one click.
   useEffect(() => { if (readAddSceneDraft(id)?.inFlightAt) setShowAddScene(true); }, [id]);
 
-  // A scene whose prompt is still being written finishes (or is found interrupted) on the server: keep looking.
+  // Work in progress (a prompt being written, a video generating) is followed with the lightweight status read, only while something is active: when it
+  // reports a change the project and this scene are read once. Nothing polls the full project or the composition, and it stops by itself.
   const anyWriting = project?.screens.some((s) => s.creationState === 'generating') ?? false;
-  useEffect(() => {
-    if (!anyWriting) return;
-    const timer = setInterval(() => { void refreshProject(); }, 4000);
-    return () => clearInterval(timer);
-  }, [anyWriting, refreshProject]);
+  const anyActive = anyWriting || (project?.screens.some((s) => (s.latestGen && isActiveStatus(s.latestGen.status)) || s.promptTaskStatus === 'pending' || s.promptTaskStatus === 'processing') ?? false)
+    || generations.some((g) => isActiveStatus(g.generation.status));
+  const statusWatch = useProjectStatus(id, anyActive, () => { void refreshProject(); void loadSceneData(); });
 
   // Retry on a failed or interrupted scene: finishes that same scene from its saved text, never adds another.
   async function handleRetryCreation(screenId: number) {
@@ -372,10 +354,10 @@ export default function ScreenPage() {
       const res = await fetch(`/api/v1/video-projects/${id}/screens`);
       if (!res.ok) return;
       const d = await res.json() as { deleted?: typeof deletedScenes };
-      setDeletedScenes(d.deleted ?? []);
+      setDeletedScenes(d.deleted ?? []); setDeletedLoaded(true);
     } catch { /* keep what is shown */ }
   }, [id]);
-  useEffect(() => { void loadDeleted(); }, [loadDeleted]);
+  // The deleted list is NOT read on entering a scene: only its count comes with the project. It is read when the section is opened (or after a delete / restore).
 
   // The Undo bar lasts a short while. It is kept in session storage because moving to another scene remounts this
   // page; the scene can still be restored later from "Deleted scenes".
@@ -451,7 +433,7 @@ export default function ScreenPage() {
   const hasUnsavedPromptEdits = latestVersion != null && currentPrompt !== latestVersion.promptText;
   const isSaveDisabled = !currentPrompt.trim() || savingPrompt || currentPrompt === latestVersion?.promptText;
   const hasPending = generations.some(
-    (g) => g.generation.status === 'pending' || g.generation.status === 'processing' || g.generation.status === 'queued',
+    (g) => isActiveStatus(g.generation.status),
   );
   const completedGens = generations.filter((g) => g.generation.status === 'completed' && g.generation.videoStoragePath);
   const resolvedDisplayGenId = displayGenId ?? completedGens[0]?.generation.id ?? null;
@@ -577,7 +559,7 @@ export default function ScreenPage() {
                       </div>
                       {(() => {
                         const gen = s.latestGen;
-                        const isGenerating = gen && ['queued', 'pending', 'processing'].includes(gen.status);
+                        const isGenerating = gen && isActiveStatus(gen.status);
                         const isGenerated = gen && gen.status === 'completed';
                         const isMakingPrompt = s.promptTaskStatus === 'pending' || s.promptTaskStatus === 'processing';
                         if (s.creationState) {
@@ -642,7 +624,7 @@ export default function ScreenPage() {
                   </div>
                 </Link>
                 {(() => {
-                  const busy = !!s.latestGen && ['queued', 'pending', 'processing'].includes(s.latestGen.status);
+                  const busy = !!s.latestGen && isActiveStatus(s.latestGen.status);
                   return (
                     <button
                       onClick={() => setSceneToDelete({ id: s.id, screenNumber: s.screenNumber, approvedGenerationId: s.approvedGenerationId })}
@@ -670,13 +652,13 @@ export default function ScreenPage() {
               <div style={{ padding: '20px 16px', font: '400 13px/1.5 Satoshi', color: '#75757C' }}>No scenes yet. Use Add scene to create one.</div>
             )}
             <CharacterRail prod={prod} selectedKey={selectedRow?.key ?? null} onSelect={(k) => router.push(`/video-projects/${id}/screens/${currentScreenNum}?cb=${k}`)} onRemoved={(r) => { if (r.key === selectedRow?.key) router.push(`/video-projects/${id}/screens/${currentScreenNum}`); }} />
-            {deletedScenes.length > 0 && (
+            {(deletedLoaded ? deletedScenes.length : project.deletedSceneCount ?? 0) > 0 && (
               <div style={{ borderTop: '1px solid #ECECE8', marginTop: 8 }}>
                 <button
-                  onClick={() => setShowDeleted((v) => !v)} aria-expanded={showDeleted}
+                  onClick={() => { if (!showDeleted && !deletedLoaded) void loadDeleted(); setShowDeleted((v) => !v); }} aria-expanded={showDeleted}
                   style={{ width: '100%', textAlign: 'left', padding: '10px 16px', background: 'none', border: 'none', cursor: 'pointer', font: '600 12px/1 Satoshi', color: '#75757C' }}
                 >
-                  {showDeleted ? '▾' : '▸'} Deleted scenes ({deletedScenes.length})
+                  {showDeleted ? '▾' : '▸'} Deleted scenes ({deletedLoaded ? deletedScenes.length : project.deletedSceneCount ?? 0})
                 </button>
                 {showDeleted && deletedScenes.map((d) => (
                   <div key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 16px 6px 20px' }}>

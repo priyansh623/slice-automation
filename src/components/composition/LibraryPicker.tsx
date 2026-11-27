@@ -1,28 +1,31 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
-import { searchClips } from '@/lib/broll-search';
 import { api, C } from './types';
 
 interface Clip { id: number; title: string; signedUrl: string | null; durationSeconds: number | null; userTags: string | null; subject: string | null; activity: string | null; setting: string | null; brand: string | null; description: string | null; categoryIds: number[]; brands?: { brandName: string | null; role: string }[]; createdAt: number }
 
 /** The existing B-roll library (same endpoint and search as the library page). Choosing a clip adds it, or replaces the selected one. */
-export default function LibraryPicker({ title, onPick, onClose }: { title: string; onPick: (clipId: number) => void; onClose: () => void }) {
+export default function LibraryPicker({ base, title, onPick, onClose }: { base: string; title: string; onPick: (clipId: number) => void; onClose: () => void }) {
+  // Opened on purpose, so only now is anything read: ONE page (20 clips) at a time from the server, searched there, with Load more.
   const [clips, setClips] = useState<Clip[] | null>(null);
-  const [q, setQ] = useState('');
-  const [cats, setCats] = useState<unknown[]>([]);
+  const [q, setQ] = useState(''); const [debounced, setDebounced] = useState('');
+  const [meta, setMeta] = useState({ page: 0, total: 0, hasMore: false }); const [more, setMore] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => {
-    api<Clip[]>('/api/v1/broll').then((r) => (r.ok ? setClips(r.data as unknown as Clip[]) : setError(r.data.error ?? 'Could not load the library.')));
-    api<unknown>('/api/v1/broll/categories').then((r) => { const d = r.data as unknown; const flat = (Array.isArray(d) ? d : (d as { categories?: unknown[] })?.categories ?? []) as Array<{ id: number; children?: unknown[] }>; const out: unknown[] = []; const walk = (n: Array<{ id: number; children?: unknown[] }>) => n.forEach((c) => { out.push(c); if (c.children) walk(c.children as typeof n); }); walk(flat); setCats(out); }).catch(() => undefined);
-  }, []);
-  const shown = useMemo(() => {
-    if (!clips) return [];
-    if (!q.trim()) return clips;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return searchClips(q, clips as any, cats as any).hits.map((h) => h.clip as unknown as Clip);
-  }, [clips, q, cats]);
+  const seq = useRef(0);
+  useEffect(() => { const t = setTimeout(() => setDebounced(q.trim()), 300); return () => clearTimeout(t); }, [q]);
+  const fetchPage = async (page: number) => {
+    const mine = ++seq.current;
+    const qs = new URLSearchParams({ page: String(page), pageSize: '20' }); if (debounced) qs.set('q', debounced);
+    const r = await api<{ clips: Clip[]; total: number; hasMore: boolean }>(`${base}/broll-library?${qs}`);
+    if (mine !== seq.current) return;
+    if (!r.ok) { setError(r.data.error ?? 'Could not load the library.'); setMore(false); return; }
+    setError(''); setClips((cur) => (page === 1 || !cur ? r.data.clips : [...cur, ...r.data.clips.filter((c) => !cur.some((x) => x.id === c.id))]));
+    setMeta({ page, total: r.data.total, hasMore: r.data.hasMore }); setMore(false);
+  };
+  useEffect(() => { void fetchPage(1); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [debounced, base]);
+  const shown = clips ?? [];
   return (
     <div role="dialog" aria-label={title} style={backdrop} onClick={onClose}>
       <div style={sheet} onClick={(e) => e.stopPropagation()}>
@@ -45,6 +48,7 @@ export default function LibraryPicker({ title, onPick, onClose }: { title: strin
           ))}
           {clips && shown.length === 0 && <div style={{ color: C.muted, font: '400 13px/1.4 Satoshi' }}>No clips match.</div>}
         </div>
+        {meta.hasMore && <button onClick={() => { setMore(true); void fetchPage(meta.page + 1); }} disabled={more} style={{ marginTop: 12, height: 34, padding: '0 16px', borderRadius: 9, border: `1px solid ${C.borderStrong}`, background: '#fff', font: '600 13px/1 Satoshi', cursor: 'pointer' }}>{more ? 'Loading…' : `Load more (${shown.length} of ${meta.total})`}</button>}
       </div>
     </div>
   );

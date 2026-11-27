@@ -8,6 +8,7 @@ import AppShell from '@/components/AppShell';
 import ProjectHeader from '@/components/ProjectHeader';
 import { Play, Pause, RotateCcw, Download } from 'lucide-react';
 import { compilationView } from '@/lib/compilation-versions';
+import LoadError from '@/components/LoadError';
 
 interface VideoProject {
   id: number;
@@ -62,10 +63,13 @@ export default function ReviewPage() {
     setSignedUrl(url);
   }
 
+  const [loadFailed, setLoadFailed] = useState(false);
+
   async function loadCompilation() {
     if (!cid) return;
-    const res = await fetch(`/api/v1/video-projects/${id}/compilations`);
-    if (!res.ok) return;
+    const res = await fetch(`/api/v1/video-projects/${id}/compilations`).catch(() => null);
+    if (!res?.ok) { setLoadFailed(true); return; }
+    setLoadFailed(false);
     const compilations: Compilation[] = await res.json();
     setAllCompilations(compilations);
     const found = compilations.find((c) => c.id === parseInt(cid, 10));
@@ -80,7 +84,7 @@ export default function ReviewPage() {
     setSignedUrl(null);
     setCurrentTime(0);
     setIsPlaying(false);
-    fetch(`/api/v1/video-projects/${id}`)
+    fetch(`/api/v1/video-projects/${id}/summary`)
       .then((r) => r.ok ? r.json() : null)
       .then((d) => { if (d) setProject(d); })
       .catch(() => {});
@@ -114,6 +118,10 @@ export default function ReviewPage() {
     if (!v) return;
     if (v.paused) { v.play(); setIsPlaying(true); }
     else { v.pause(); setIsPlaying(false); }
+  }
+
+  if (loadFailed && !compilation) {
+    return <AppShell><LoadError message="The video could not be loaded." onRetry={() => { setLoadFailed(false); void loadCompilation(); }} /></AppShell>;
   }
 
   if (!project || !cid) {

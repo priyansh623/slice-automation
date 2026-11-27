@@ -4,7 +4,8 @@ import { videoProjects, videoScreens, videoGenerations, screenPromptVersions } f
 import { createClient } from '@/lib/supabase/server';
 import { and, eq } from 'drizzle-orm';
 import { submitVideoGeneration } from '@/services/video-workflow';
-import { AuthenticationError, ConfigurationError, UnexpectedProviderError } from '@/providers/useapi/errors';
+import { QueueError } from '@/services/video-jobs';
+import { isVideoProjectDeleted } from '@/lib/project-deletion';
 
 export async function POST(
   req: NextRequest,
@@ -21,6 +22,8 @@ export async function POST(
     return NextResponse.json({ error: 'Invalid params' }, { status: 400 });
   }
 
+  // A deleted project answers like one that never existed: nothing can be read from it or queued for it.
+  if (await isVideoProjectDeleted(projectId)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   const project = projectRows[0];
   if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
@@ -53,36 +56,27 @@ export async function POST(
     );
   }
 
-  let result: { generationId: number };
+  // QUEUE ONLY. The request never talks to the video provider and never waits for a download: it records the job and answers at once with its ids
+  // (202). The worker submits it, follows it and stores the video, so closing the page or refreshing changes nothing. See services/video-jobs.ts.
+  let result: { generationId: number; deduped?: boolean };
   try {
     result = await submitVideoGeneration(projectId, screen.id, body.promptVersionId, body.durationOverride);
   } catch (err) {
-    if (err instanceof AuthenticationError) {
-      console.error('[generate] Provider authentication failed:', err.message);
-      return NextResponse.json({ error: 'Video provider authentication failed. Check USEAPI_TOKEN.' }, { status: 401 });
-    }
-    if (err instanceof ConfigurationError) {
-      console.error('[generate] Provider configuration error:', err.message);
-      return NextResponse.json({ error: 'Google Flow is not configured or the Google session has expired.' }, { status: 502 });
-    }
-    if (err instanceof UnexpectedProviderError) {
-      console.error(`[generate] Unexpected provider error (HTTP ${err.httpStatus}):`, err.message);
-      if (err.httpStatus === 429) {
-        return NextResponse.json({ error: 'Google Flow is rate-limited right now. Wait 30–60 seconds and try again.' }, { status: 429 });
-      }
-      return NextResponse.json({ error: `Video provider returned an unexpected error (${err.httpStatus}).` }, { status: 502 });
-    }
+    if (err instanceof QueueError) return NextResponse.json({ error: err.message, code: err.code }, { status: err.status });
     const msg = err instanceof Error ? err.message : String(err);
-    console.error('[generate] Unhandled error:', msg);
-    return NextResponse.json({ error: `Video generation failed: ${msg.slice(0, 300)}` }, { status: 500 });
+    console.error('[generate] Could not queue the generation:', msg);
+    return NextResponse.json({ error: `Video generation could not be queued: ${msg.slice(0, 300)}` }, { status: 500 });
   }
 
-  if (body.creatorFeedback) {
+  // Regenerating NEVER touches the scene's approval: the approved clip stays selected (and upscaled, and in the final video) until a person explicitly
+  // approves the new candidate, or a different one. A failed regeneration therefore costs nothing. See approveScene (services/production-pipeline.ts).
+
+  if (body.creatorFeedback && !result.deduped) {
     await db
       .update(videoGenerations)
       .set({ creatorFeedback: body.creatorFeedback, updatedAt: Date.now() })
       .where(eq(videoGenerations.id, result.generationId));
   }
 
-  return NextResponse.json(result, { status: 201 });
+  return NextResponse.json({ generationId: result.generationId, status: 'queued', deduped: result.deduped === true }, { status: result.deduped ? 200 : 202 });
 }

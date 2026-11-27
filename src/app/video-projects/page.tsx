@@ -4,18 +4,30 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import AppShell from '@/components/AppShell';
 import { Plus, Clapperboard, Search, ChevronRight, Trash2 } from 'lucide-react';
+import LoadError from '@/components/LoadError';
+import type { V1ListStatus } from '@/lib/v1/project-list';
 
 interface VideoProject {
   id: number;
   name: string;
-  originalScript: string;
   breakdownApprovedAt: number | null;
   createdAt: number;
   approvedSceneCount: number;
   totalSceneCount: number;
   ownerEmail: string | null;
   baseImagePreviewUrl?: string | null;
+  v1?: { status: V1ListStatus; readyScenes: number };
 }
+
+const V1_PILLS: Record<V1ListStatus, { label: string; strong: boolean }> = {
+  generating_scene1: { label: 'Generating Scene 1', strong: false },
+  scene1_review: { label: 'Scene 1 review', strong: true },
+  in_production: { label: 'In production', strong: false },
+  attention: { label: 'Needs a fix', strong: true },
+  video_review: { label: 'Ready to review', strong: true },
+  exported: { label: 'Exported', strong: false },
+  export_outdated: { label: 'Changed since export', strong: true },
+};
 
 type StatusKey = 'breakdown-review' | 'in-production' | 'ready-to-compile';
 type FilterKey = 'all' | 'needs-attention' | 'in-production' | 'compiled';
@@ -67,25 +79,42 @@ export default function VideoProjectsPage() {
   const router = useRouter();
   const [projects, setProjects] = useState<VideoProject[]>([]);
   const [loading, setLoading] = useState(true);
+  const [fetching, setFetching] = useState(false);
   const [search, setSearch] = useState('');
+  const [debounced, setDebounced] = useState('');
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [page, setPage] = useState(1);
+  const [meta, setMeta] = useState<{ total: number; pageSize: number; counts: Record<FilterKey, number> }>({ total: 0, pageSize: 10, counts: { all: 0, 'needs-attention': 0, 'in-production': 0, compiled: 0 } });
+  const [reloadKey, setReloadKey] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
+  // Typing waits a moment before asking the server, and a new search starts from page 1.
+  useEffect(() => { const t = setTimeout(() => { setDebounced(search.trim()); setPage(1); }, 300); return () => clearTimeout(t); }, [search]);
+
+  // ONE page (10 projects) at a time, searched and filtered by the database. Only the newest answer is used.
   useEffect(() => {
-    fetch('/api/v1/video-projects')
-      .then((r) => r.json())
-      .then((data) => { setProjects(data); setLoading(false); })
-      .catch(() => setLoading(false));
-  }, []);
+    let current = true;
+    setFetching(true);
+    const qs = new URLSearchParams({ page: String(page), pageSize: '10', filter }); if (debounced) qs.set('q', debounced);
+    fetch(`/api/v1/video-projects?${qs}`, { signal: AbortSignal.timeout(30_000) })
+      // A failed load must never look like "you have no projects".
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then((d: { projects?: VideoProject[]; total: number; pageSize: number; counts: Record<FilterKey, number> }) => {
+        if (!current) return;
+        setProjects(d.projects ?? []); setMeta({ total: d.total, pageSize: d.pageSize, counts: d.counts });
+        // a page that no longer exists (the last project of the last page was deleted) steps back
+        if ((d.projects ?? []).length === 0 && page > 1) setPage(page - 1);
+        setLoading(false); setFetching(false); setLoadFailed(false);
+      })
+      .catch(() => { if (current) { setLoading(false); setFetching(false); setLoadFailed(true); } });
+    return () => { current = false; };
+  }, [page, debounced, filter, reloadKey]);
 
-  const filtered = projects.filter((p) => {
-    const matchSearch = !search || p.name.toLowerCase().includes(search.toLowerCase()) || (p.ownerEmail || '').toLowerCase().includes(search.toLowerCase());
-    const matchFilter = filter === 'all' || getFilterKey(getStatus(p)) === filter;
-    return matchSearch && matchFilter;
-  });
-
-  const countFor = (key: FilterKey) => key === 'all' ? projects.length : projects.filter(p => getFilterKey(getStatus(p)) === key).length;
+  const filtered = projects;
+  const countFor = (key: FilterKey) => meta.counts[key];
+  const pageCount = Math.max(1, Math.ceil(meta.total / meta.pageSize));
 
   async function handleDelete(projectId: number) {
     setDeletingId(projectId);
@@ -93,7 +122,7 @@ export default function VideoProjectsPage() {
     setDeletingId(null);
     setConfirmDeleteId(null);
     if (res.ok) {
-      setProjects((prev) => prev.filter((p) => p.id !== projectId));
+      setReloadKey((k) => k + 1);
     } else {
       const body = await res.json().catch(() => ({}));
       alert(`Failed to delete project: ${body.error ?? res.statusText}`);
@@ -139,6 +168,8 @@ export default function VideoProjectsPage() {
                 </div>
               ))}
             </div>
+          ) : loadFailed ? (
+            <LoadError message="Your projects could not be loaded." onRetry={() => { setLoading(true); setReloadKey((k) => k + 1); }} />
           ) : projects.length === 0 ? (
             <div style={{ background: '#fff', border: '1px solid #ECECE8', borderRadius: 14, padding: '72px 40px', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
               <div style={{ width: 48, height: 48, borderRadius: 12, background: '#F0F0EC', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 20 }}>
@@ -165,7 +196,7 @@ export default function VideoProjectsPage() {
                   <input
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Search projects or creators"
+                    placeholder="Search projects"
                     style={{ width: '100%', height: 36, border: '1px solid #E4E4E0', borderRadius: 9, padding: '0 12px 0 34px', font: '400 14px/1 Satoshi', background: '#fff', outline: 'none' }}
                     onFocus={(e) => (e.currentTarget.style.borderColor = '#6C47FF')}
                     onBlur={(e) => (e.currentTarget.style.borderColor = '#E4E4E0')}
@@ -178,7 +209,7 @@ export default function VideoProjectsPage() {
                     return (
                       <button
                         key={f.key}
-                        onClick={() => setFilter(f.key)}
+                        onClick={() => { setFilter(f.key); setPage(1); }}
                         style={{
                           height: 30, padding: '0 12px', border: 'none', borderRadius: 7,
                           background: active ? '#6C47FF' : 'transparent',
@@ -215,9 +246,11 @@ export default function VideoProjectsPage() {
                 ) : (
                   filtered.map((p, i) => {
                     const statusKey = getStatus(p);
-                    const pill = getStatusPill(statusKey);
-                    const pct = p.totalSceneCount > 0 ? Math.round((p.approvedSceneCount / p.totalSceneCount) * 100) : 0;
-                    const barColor = statusKey === 'ready-to-compile' ? '#6C47FF' : '#111113';
+                    const v1 = p.v1 && V1_PILLS[p.v1.status];
+                    const pill = v1 ? { label: v1.label, bg: v1.strong ? '#6C47FF' : '#EFEFEC', fg: v1.strong ? '#FFFFFF' : '#5E5E65' } : getStatusPill(statusKey);
+                    const done = p.v1 ? p.v1.readyScenes : p.approvedSceneCount;
+                    const pct = p.totalSceneCount > 0 ? Math.round((done / p.totalSceneCount) * 100) : 0;
+                    const barColor = (p.v1 ? ['video_review', 'exported', 'export_outdated'].includes(p.v1.status) : statusKey === 'ready-to-compile') ? '#6C47FF' : '#111113';
 
                     return (
                       <div
@@ -276,7 +309,7 @@ export default function VideoProjectsPage() {
                         {/* Progress col: text + bar */}
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                           <div style={{ font: '500 13px/1 Satoshi' }}>
-                            {p.totalSceneCount > 0 ? `${p.approvedSceneCount} / ${p.totalSceneCount} approved` : '-'}
+                            {p.totalSceneCount > 0 ? `${done} / ${p.totalSceneCount} ${p.v1 ? 'scenes ready' : 'approved'}` : '-'}
                           </div>
                           {p.totalSceneCount > 0 && (
                             <div style={{ height: 4, borderRadius: 2, background: '#EFEFEC', overflow: 'hidden' }}>
@@ -320,6 +353,13 @@ export default function VideoProjectsPage() {
                   })
                 )}
               </div>
+              {pageCount > 1 && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 12, marginTop: 14, font: '500 13px/1 Satoshi', color: '#5E5E65', opacity: fetching ? 0.6 : 1 }}>
+                  <span>Page {page} of {pageCount} · {meta.total} projects</span>
+                  <button onClick={() => setPage((n) => Math.max(1, n - 1))} disabled={page <= 1} style={{ height: 32, padding: '0 14px', borderRadius: 8, border: '1px solid #E4E4E0', background: '#fff', font: '500 13px/1 Satoshi', cursor: page <= 1 ? 'not-allowed' : 'pointer', color: page <= 1 ? '#A3A3A9' : '#111113' }}>Previous</button>
+                  <button onClick={() => setPage((n) => n + 1)} disabled={page >= pageCount} style={{ height: 32, padding: '0 14px', borderRadius: 8, border: '1px solid #E4E4E0', background: '#fff', font: '500 13px/1 Satoshi', cursor: page >= pageCount ? 'not-allowed' : 'pointer', color: page >= pageCount ? '#A3A3A9' : '#111113' }}>Next</button>
+                </div>
+              )}
             </>
           )}
         </div>

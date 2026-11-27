@@ -1,38 +1,71 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { db } from '@/db';
-import { adminSettings, videoProjects, videoScreens } from '@/db/schema.pg';
+import { adminSettings, videoProjects, videoScreens, videoCompilations } from '@/db/schema.pg';
 import { createClient } from '@/lib/supabase/server';
 import { getStorage } from '@/lib/object-store';
 import { locate } from '@/lib/object-store/registry';
-import { and, desc, eq, gt, inArray } from 'drizzle-orm';
+import { and, desc, eq, ilike, sql, type SQL } from 'drizzle-orm';
 import { ensureThumbnail, thumbnailKeyFor } from '@/lib/project-thumbnail';
+import { queueScriptAnalysis } from '@/services/script-analysis';
+import { v1ReadyScenes, v1Status, V1_IN_PRODUCTION, V1_NEEDS_ATTENTION } from '@/lib/v1/project-list';
+import { notDeleted } from '@/lib/project-deletion';
+import { ownerEmails } from '@/lib/owner-emails';
 
-export async function GET(): Promise<NextResponse> {
+// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
+export const maxDuration = 60;
+
+const PROJECTS_PAGE_SIZE = 10;
+type ProjectFilter = 'all' | 'needs-attention' | 'in-production' | 'compiled';
+
+// The Projects list: ONE page at a time, newest first, searched and filtered by the database. It returns only what a project card shows (no scripts,
+// no prompt versions, no generations). Ordering is (created_at DESC, id DESC) so a page never repeats or skips a project between requests.
+export async function GET(req: NextRequest): Promise<NextResponse> {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const rows = await db
-    .select()
-    .from(videoProjects)
-    .orderBy(desc(videoProjects.createdAt));
+  const url = new URL(req.url);
+  const page = Math.max(1, parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
+  const pageSize = Math.min(50, Math.max(1, parseInt(url.searchParams.get('pageSize') ?? String(PROJECTS_PAGE_SIZE), 10) || PROJECTS_PAGE_SIZE));
+  const q = (url.searchParams.get('q') ?? '').trim().slice(0, 100);
+  const filterParam = url.searchParams.get('filter') ?? 'all';
+  const filter: ProjectFilter = (['all', 'needs-attention', 'in-production', 'compiled'] as const).includes(filterParam as ProjectFilter) ? (filterParam as ProjectFilter) : 'all';
 
-  const projectIds = rows.map((p) => p.id);
-  const allScreens = projectIds.length > 0
-    ? await db
-        .select({ videoProjectId: videoScreens.videoProjectId, approvedGenerationId: videoScreens.approvedGenerationId })
-        .from(videoScreens)
-        .where(and(inArray(videoScreens.videoProjectId, projectIds), gt(videoScreens.screenNumber, 0)))
-    : [];
+  // Counts of scenes come from the same database read (the unique (project, screen number) index serves them); nothing is loaded per project in code.
+  // The condition is its own fragment on purpose: columns written directly into a selected expression lose their table name ("video_project_id" = "id").
+  const ownScenes = sql`${videoScreens.videoProjectId} = ${videoProjects.id} and ${videoScreens.screenNumber} > 0`;
+  const totalScenes = sql<number>`(select count(*)::int from ${videoScreens} where ${ownScenes})`;
+  const approvedScenes = sql<number>`(select count(*)::int from ${videoScreens} where ${ownScenes} and ${sql`${videoScreens.approvedGenerationId} is not null`})`;
+  const approved = sql`${videoProjects.breakdownApprovedAt} is not null`;
+  const readyToCompile = sql`(${approved} and ${totalScenes} > 0 and ${approvedScenes} = ${totalScenes})`;
+  // V1 projects have their own states (lib/v1/project-list.ts); the earlier rules apply to every other project.
+  const isV1 = sql`${videoProjects.workflow} is not distinct from 'v1'`;
+  const oneOf = (list: string[]) => sql`${v1Status} in (${sql.join(list.map((x) => sql`${x}`), sql`, `)})`;
+  const needsAttention = sql`(case when ${isV1} then ${oneOf(V1_NEEDS_ATTENTION)} else (not ${approved} or ${readyToCompile}) end)`;
+  const inProduction = sql`(case when ${isV1} then ${oneOf(V1_IN_PRODUCTION)} else (${approved} and not ${readyToCompile}) end)`;
+  const earlierCompiled = sql`exists (select 1 from ${videoCompilations} where ${videoCompilations.videoProjectId} = ${videoProjects.id} and ${videoCompilations.status} = 'completed' and ${videoCompilations.staleAt} is null)`;
+  const compiled = sql`(case when ${isV1} then ${oneOf(['exported', 'export_outdated', 'video_review'])} else ${earlierCompiled} end)`;
 
-  const screensByProject = new Map<number, { total: number; approved: number }>();
-  for (const s of allScreens) {
-    const existing = screensByProject.get(s.videoProjectId) ?? { total: 0, approved: 0 };
-    screensByProject.set(s.videoProjectId, {
-      total: existing.total + 1,
-      approved: existing.approved + (s.approvedGenerationId ? 1 : 0),
-    });
-  }
+  // Name search only (case-insensitive, `%` and `_` in what was typed are matched literally).
+  const nameMatch: SQL | undefined = q ? ilike(videoProjects.name, `%${q.replace(/[\\%_]/g, '\\$&')}%`) : undefined;
+  const byFilter: SQL | undefined = filter === 'needs-attention' ? needsAttention : filter === 'in-production' ? inProduction : filter === 'compiled' ? compiled : undefined;
+  const where = and(notDeleted(), nameMatch, byFilter);
+
+  const [countRow] = await db.select({
+    all: sql<number>`count(*)::int`,
+    needs: sql<number>`(count(*) filter (where ${needsAttention}))::int`,
+    prod: sql<number>`(count(*) filter (where ${inProduction}))::int`,
+    comp: sql<number>`(count(*) filter (where ${compiled}))::int`,
+  }).from(videoProjects).where(and(notDeleted(), nameMatch));
+  const counts = { all: countRow?.all ?? 0, 'needs-attention': countRow?.needs ?? 0, 'in-production': countRow?.prod ?? 0, compiled: countRow?.comp ?? 0 };
+  const total = counts[filter];
+
+  const rows = await db.select({
+    id: videoProjects.id, userId: videoProjects.userId, name: videoProjects.name, createdAt: videoProjects.createdAt, breakdownApprovedAt: videoProjects.breakdownApprovedAt,
+    baseImagePath: videoProjects.baseImagePath, baseImageSignedUrl: videoProjects.baseImageSignedUrl, baseImageSignedUrlExpiresAt: videoProjects.baseImageSignedUrlExpiresAt,
+    totalScenes, approvedScenes,
+    workflow: videoProjects.workflow, v1Status, v1ReadyScenes,
+  }).from(videoProjects).where(where).orderBy(desc(videoProjects.createdAt), desc(videoProjects.id)).limit(pageSize).offset((page - 1) * pageSize);
 
   // DB-backed signed URL cache: only call Storage for projects whose cached URL has expired.
   // Projects whose image is on R2 never use the cache: signing there is a local computation, and a cached URL could
@@ -66,7 +99,11 @@ export async function GET(): Promise<NextResponse> {
   const refreshedUrlMap = new Map<string, string>();
 
   if (refreshPaths.length > 0) {
-    const freshUrls = await storage.signedReadUrls('uploads', refreshPaths, URL_TTL_S);
+    // An image that cannot be signed is only a missing picture. It must never cost the person their project list.
+    const freshUrls = await storage.signedReadUrls('uploads', refreshPaths, URL_TTL_S).catch((err) => {
+      console.warn('[video-projects] image signing failed, listing projects without those images:', (err as Error).message.slice(0, 120));
+      return new Map<string, string>();
+    });
     const expiresAt = now + URL_TTL_S * 1000;
     const writeResults = await Promise.allSettled(
       [...freshUrls.entries()].map(([path, url]) => {
@@ -100,17 +137,23 @@ export async function GET(): Promise<NextResponse> {
     }),
   );
 
-  return NextResponse.json(rows.map((p) => ({
-    ...p,
-    approvedSceneCount: screensByProject.get(p.id)?.approved ?? 0,
-    totalSceneCount: screensByProject.get(p.id)?.total ?? 0,
-    ownerEmail: user.email ?? null,
-    baseImagePreviewUrl: thumbUrlById.get(p.id) ?? signedUrlById.get(p.id) ?? null,
-    baseImageIsThumbnail: thumbUrlById.has(p.id),
-  })));
+  const emails = await ownerEmails(rows.map((p) => p.userId), user);
+
+  return NextResponse.json({
+    projects: rows.map((p) => ({
+      id: p.id, name: p.name, createdAt: p.createdAt, breakdownApprovedAt: p.breakdownApprovedAt,
+      approvedSceneCount: p.approvedScenes, totalSceneCount: p.totalScenes,
+      ...(p.workflow === 'v1' ? { v1: { status: p.v1Status, readyScenes: p.v1ReadyScenes } } : {}),
+      ownerEmail: emails.get(p.userId) ?? null,
+      baseImagePreviewUrl: thumbUrlById.get(p.id) ?? signedUrlById.get(p.id) ?? null,
+      baseImageIsThumbnail: thumbUrlById.has(p.id),
+    })),
+    page, pageSize, total, hasMore: page * pageSize < total, counts,
+  });
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
+  const startedAt = Date.now();
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -144,6 +187,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         skillVersion: body.skillVersion ?? 'v3',
         creatorDescription: body.creatorDescription?.trim() || null,
         scene1HookSnapshot,
+        workflow: 'v1',          // new projects use the first-cut flow; projects without this keep the earlier one
         createdAt: now,
         updatedAt: now,
       })
@@ -156,6 +200,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     });
     try { after(makeThumb); } catch { void makeThumb(); } // outside a request (tests, scripts) there is no after()
 
+    // The script breakdown starts now, as a queued job (the worker runs it); the creator goes straight to Breakdown, which shows its progress. A failure to
+    // queue it never fails project creation: Breakdown queues it itself when it finds none.
+    try { await queueScriptAnalysis(inserted[0].id); } catch (err) { console.warn('[POST /api/v1/video-projects] could not queue the breakdown:', (err as Error).message); }
+
+    console.log(JSON.stringify({ metric: 'project_create', ms: Date.now() - startedAt, projectId: inserted[0].id }));
     return NextResponse.json(inserted[0], { status: 201 });
   } catch (err) {
     console.error('[POST /api/v1/video-projects]', err);

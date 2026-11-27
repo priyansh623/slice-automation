@@ -10,9 +10,11 @@ import {
   screenPromptVersions,
   videoGenerations,
   promptGenerationTasks,
+  analyticsEvents,
 } from '@/db/schema.pg';
 import { invalidateSceneApproval, incompleteScenes } from '@/services/scene-management';
-import { and, desc, eq, gt, inArray, max } from 'drizzle-orm';
+import { isActiveStatus, queueSceneGeneration } from '@/services/video-jobs';
+import { and, desc, eq, gt, inArray, isNull, max, sql } from 'drizzle-orm';
 import { callClaude, encodeImageFromStorage, loadConversation } from './anthropic';
 import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
 import { getSkillContent } from '@/lib/ugc-skill';
@@ -21,7 +23,13 @@ import type { VideoGenerationProvider } from '@/providers/useapi/interface';
 import { RateLimitError } from '@/providers/useapi/errors';
 import { getStorage, toLogicalBucket } from '../lib/object-store';
 
-function stripNotesSection(text: string): string {
+/** Claude sometimes opens with a remark about its choices ("Note: ..."). It is for the reader, never for the video model. */
+export function stripLeadingNote(text: string): string {
+  return text.replace(/^\s*(\*\*|_)?notes?(\*\*|_)?\s*:[\s\S]*?\n\s*\n(?=\s*\*\*)/i, '').trimStart();
+}
+
+function stripNotesSection(input: string): string {
+  const text = stripLeadingNote(input);
   // Remove any trailing "**Notes:**", "**Note:**", "Notes:", "Note:" section and everything after it
   return text.replace(/\n+\*{0,2}Notes?\*{0,2}:[\s\S]*/i, '').trimEnd();
 }
@@ -647,11 +655,14 @@ export async function enqueueScreen1ApprovalTasks(
     .filter((s) => s.screenNumber > 1 && !unfinished.has(s.id))
     .sort((a, b) => a.position - b.position);
 
+  // If "Generate all" was pressed while Scene 1 was not yet approved, the scenes it had to leave out now continue as it asked: prompt, then V1 video.
+  const intent = await db.select({ id: analyticsEvents.id }).from(analyticsEvents).where(and(eq(analyticsEvents.videoProjectId, videoProjectId), eq(analyticsEvents.eventType, GENERATE_ALL_INTENT), isNull(sql`${analyticsEvents.payload}->>'consumed'`)));
+  if (intent.length) await db.update(analyticsEvents).set({ payload: sql`coalesce(${analyticsEvents.payload}, '{}'::jsonb) || '{"consumed":true}'::jsonb` }).where(inArray(analyticsEvents.id, intent.map((i) => i.id)));
   for (const screen of remainingScreens) {
     await db.insert(promptGenerationTasks).values({
       videoProjectId,
       videoScreenId: screen.id,
-      taskType: 'generate_prompt',
+      taskType: intent.length ? 'generate_prompt_video' : 'generate_prompt',
       status: 'pending',
       createdAt: now + 1,
       updatedAt: now + 1,
@@ -659,135 +670,6 @@ export async function enqueueScreen1ApprovalTasks(
   }
 
   return { tasksQueued: 1 + remainingScreens.length };
-}
-
-// ── Queued Generation Submission ──────────────────────────────────────────────
-
-export async function submitQueuedGeneration(
-  generationId: number,
-  provider: VideoGenerationProvider = useapiProvider,
-): Promise<void> {
-  const genRows = await db
-    .select()
-    .from(videoGenerations)
-    .where(eq(videoGenerations.id, generationId))
-    .limit(1);
-  const gen = genRows[0];
-  if (!gen || gen.status !== 'queued') return;
-
-  const screenRows = await db
-    .select()
-    .from(videoScreens)
-    .where(eq(videoScreens.id, gen.videoScreenId))
-    .limit(1);
-  const screen = screenRows[0];
-
-  const [projectRows, pvRows] = await Promise.all([
-    screen ? db.select().from(videoProjects).where(eq(videoProjects.id, screen.videoProjectId)).limit(1) : Promise.resolve([]),
-    db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, gen.promptVersionId)).limit(1),
-  ]);
-  const project = (projectRows as typeof projectRows)[0];
-  const promptVersion = pvRows[0];
-
-  if (!screen || !project || !promptVersion) {
-    await db
-      .update(videoGenerations)
-      .set({ status: 'failed', errorMessage: 'Missing related records', updatedAt: Date.now() })
-      .where(eq(videoGenerations.id, generationId));
-    return;
-  }
-
-  const duration = gen.durationSeconds ?? screen.durationSeconds ?? DEFAULT_DURATION();
-  const now = Date.now();
-
-  await db
-    .update(videoGenerations)
-    .set({ status: 'processing', updatedAt: now })
-    .where(eq(videoGenerations.id, generationId));
-
-  try {
-    let referenceImageMediaId = project.baseImageMediaId;
-    if (!referenceImageMediaId) {
-      if (process.env.MOCK_USEAPI === 'true') {
-        referenceImageMediaId = 'mock-media-id';
-      } else {
-        const tmpPath = await downloadImageToTmp(project.baseImagePath, UPLOADS_BUCKET());
-        try {
-          const uploaded = await provider.uploadReferenceImage({
-            imagePath: tmpPath,
-            contentType: guessContentType(project.baseImagePath),
-            email: process.env.GOOGLE_FLOW_EMAIL!,
-          });
-          referenceImageMediaId = uploaded.mediaGenerationId ?? null;
-        } finally {
-          fs.unlink(tmpPath, () => {});
-        }
-        if (referenceImageMediaId) {
-          await db
-            .update(videoProjects)
-            .set({ baseImageMediaId: referenceImageMediaId, updatedAt: now })
-            .where(eq(videoProjects.id, project.id));
-        }
-      }
-    }
-
-    if (process.env.MOCK_USEAPI === 'true') {
-      await db
-        .update(videoGenerations)
-        .set({ jobId: `mock-job-${now}`, status: 'completed', updatedAt: now })
-        .where(eq(videoGenerations.id, generationId));
-      return;
-    }
-
-    const result = await provider.submitGeneration({
-      prompt: promptVersion.promptText,
-      model: DEFAULT_MODEL(),
-      referenceImageMediaId: referenceImageMediaId!,
-      duration,
-      aspectRatio: 'portrait',
-      correlationId: `screen-${gen.videoScreenId}-v${gen.promptVersionId}-q`,
-    });
-
-    if (result.videoUrl) {
-      const downloaded = await provider.downloadVideo({
-        jobId: result.jobId,
-        signedUrl: result.videoUrl,
-        outputMediaGenerationId: result.mediaGenerationId ?? null,
-        jobCompletedAt: now,
-      });
-      let storagePath: string;
-      try {
-        storagePath = await uploadVideoToStorage(downloaded.tempPath, gen.videoScreenId, generationId);
-      } catch (uploadErr: unknown) {
-        fs.unlink(downloaded.tempPath, () => {});
-        throw uploadErr;
-      }
-      await db
-        .update(videoGenerations)
-        .set({ jobId: result.jobId, status: 'completed', videoStoragePath: storagePath, mediaGenerationId: result.mediaGenerationId ?? null, updatedAt: now })
-        .where(eq(videoGenerations.id, generationId));
-    } else {
-      await db
-        .update(videoGenerations)
-        .set({ jobId: result.jobId, status: 'pending', updatedAt: now })
-        .where(eq(videoGenerations.id, generationId));
-    }
-  } catch (err: unknown) {
-    if (err instanceof RateLimitError) {
-      // All accounts busy — reset to queued so the worker retries on the next tick
-      await db
-        .update(videoGenerations)
-        .set({ status: 'queued', updatedAt: Date.now() })
-        .where(eq(videoGenerations.id, generationId));
-      console.log(`[workflow] Gen ${generationId} rate-limited, reset to queued (retry next tick)`);
-      return;
-    }
-    await db
-      .update(videoGenerations)
-      .set({ status: 'failed', errorMessage: (err instanceof Error ? err.message : String(err)), updatedAt: Date.now() })
-      .where(eq(videoGenerations.id, generationId));
-    throw err;
-  }
 }
 
 // ── Generate All Scenes ───────────────────────────────────────────────────────
@@ -803,42 +685,108 @@ export async function enqueueAllSceneGenerations(
     .filter((s) => !s.approvedGenerationId)
     .sort((a, b) => a.position - b.position);
 
-  const now = Date.now();
   const generationIds: number[] = [];
   let skipped = 0;
-
   for (const screen of screens) {
-    const allGens = await db
-      .select()
-      .from(videoGenerations)
-      .where(eq(videoGenerations.videoScreenId, screen.id));
-    const existingActive = allGens.find((g) => ['queued', 'pending', 'processing'].includes(g.status));
-    if (existingActive) { skipped++; continue; }
-
-    const allVersions = await db
-      .select()
-      .from(screenPromptVersions)
-      .where(eq(screenPromptVersions.videoScreenId, screen.id));
-    const latestPrompt = allVersions.sort((a, b) => b.version - a.version)[0];
+    const [latestPrompt] = await db.select({ id: screenPromptVersions.id }).from(screenPromptVersions).where(eq(screenPromptVersions.videoScreenId, screen.id)).orderBy(desc(screenPromptVersions.version)).limit(1);
     if (!latestPrompt) { skipped++; continue; }
-
-    const inserted = await db
-      .insert(videoGenerations)
-      .values({
-        videoScreenId: screen.id,
-        promptVersionId: latestPrompt.id,
-        jobId: null,
-        status: 'queued',
-        videoStoragePath: null,
-        durationSeconds: screen.durationSeconds ?? DEFAULT_DURATION(),
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning({ id: videoGenerations.id });
-    generationIds.push(inserted[0].id);
+    // queueSceneGeneration decides under a lock on the scene: a scene that already has a queued or running video returns it (deduped), nothing new.
+    const q = await queueSceneGeneration({ screenId: screen.id, promptVersionId: latestPrompt.id, origin: 'generate_all' });
+    if (q.deduped) skipped++; else generationIds.push(q.generationId);
   }
-
   return { enqueued: generationIds.length, skipped, generationIds };
+}
+
+// ── Generate All: V1 video for a scene, once ─────────────────────────────────────────
+
+type DbLike = Pick<typeof db, 'select' | 'insert' | 'update'>;
+
+/**
+ * Queues the first (V1) video of one scene from its latest prompt, ONCE: nothing is queued when the scene already has a queued, pending or processing
+ * video, any completed or failed video of its own (a person reviews / retries those), or no prompt. The scene row is locked while this decides, so two
+ * callers (a double click, a retry after a network drop, the worker finishing a prompt at the same moment) can never both queue it.
+ * Returns the generation id, or why nothing was queued.
+ */
+export async function queueSceneVideoOnce(handle: DbLike, screenId: number): Promise<{ queued: true; generationId: number } | { queued: false; reason: 'active' | 'has_video' | 'no_prompt' | 'not_found' }> {
+  await handle.select({ id: videoScreens.id }).from(videoScreens).where(eq(videoScreens.id, screenId)).for('update');
+  const [screen] = await handle.select().from(videoScreens).where(eq(videoScreens.id, screenId)).limit(1);
+  if (!screen) return { queued: false, reason: 'not_found' };
+  const gens = await handle.select({ status: videoGenerations.status }).from(videoGenerations).where(eq(videoGenerations.videoScreenId, screenId));
+  if (gens.some((g) => isActiveStatus(g.status))) return { queued: false, reason: 'active' };
+  if (gens.length > 0) return { queued: false, reason: 'has_video' };
+  const [prompt] = await handle.select({ id: screenPromptVersions.id }).from(screenPromptVersions).where(eq(screenPromptVersions.videoScreenId, screenId)).orderBy(desc(screenPromptVersions.version)).limit(1);
+  if (!prompt) return { queued: false, reason: 'no_prompt' };
+  const q = await queueSceneGeneration({ screenId, promptVersionId: prompt.id, origin: 'generate_all' }, handle as never);
+  return { queued: true, generationId: q.generationId };
+}
+
+export interface GenerateAllResult {
+  promptsQueued: number; videosQueued: number; running: number; alreadyHaveVideo: number;
+  blocked: Array<{ screenId: number; screenNumber: number; reason: string }>;
+}
+
+/**
+ * "Generate all": the prompt AND the V1 video of every scene, in bulk. For each scene that is not approved:
+ *   - it already has a running prompt task or video  -> left alone (reported as running);
+ *   - it already has a video                          -> left alone (you review it);
+ *   - it has a prompt but no video                    -> its V1 video is queued now;
+ *   - it has no prompt                                -> a prompt task is queued that, when the prompt is ready, queues the V1 video by itself
+ *                                                        (no approval of the prompt is needed);
+ *   - it cannot start (Scene 1 not approved, so there is no creative brief for the others yet / an interrupted scene) -> reported as blocked, with why.
+ * Everything is decided inside one transaction that locks the project, so double clicks, refreshes and retried requests never create a second job.
+ */
+export const GENERATE_ALL_INTENT = 'generate_all_requested';
+
+export async function generateAllScenes(videoProjectId: number, userId?: string): Promise<GenerateAllResult> {
+  return db.transaction(async (tx) => {
+    await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, videoProjectId)).for('update');
+    const [project] = await tx.select({ brief: videoProjects.creativeBrief }).from(videoProjects).where(eq(videoProjects.id, videoProjectId)).limit(1);
+    const screens = (await tx.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, videoProjectId), gt(videoScreens.screenNumber, 0)))).sort((a, b) => a.position - b.position);
+    const result: GenerateAllResult = { promptsQueued: 0, videosQueued: 0, running: 0, alreadyHaveVideo: 0, blocked: [] };
+    if (screens.length === 0) return result;
+    const ids = screens.map((s) => s.id);
+    const [prompts, gens, tasks] = await Promise.all([
+      tx.select({ screenId: screenPromptVersions.videoScreenId }).from(screenPromptVersions).where(inArray(screenPromptVersions.videoScreenId, ids)),
+      tx.select({ screenId: videoGenerations.videoScreenId, status: videoGenerations.status }).from(videoGenerations).where(inArray(videoGenerations.videoScreenId, ids)),
+      tx.select({ screenId: promptGenerationTasks.videoScreenId, type: promptGenerationTasks.taskType, status: promptGenerationTasks.status }).from(promptGenerationTasks).where(eq(promptGenerationTasks.videoProjectId, videoProjectId)),
+    ]);
+    const hasPrompt = new Set(prompts.map((p) => p.screenId));
+    const gensOf = (id: number) => gens.filter((g) => g.screenId === id);
+    const activeTask = (id: number) => tasks.some((t) => t.screenId === id && t.type !== 'extract_brief' && (t.status === 'pending' || t.status === 'processing'));
+    let briefTaskActive = tasks.some((t) => t.type === 'extract_brief' && (t.status === 'pending' || t.status === 'processing'));
+    const unfinished = await incompleteScenes(videoProjectId, tx);
+    const first = screens[0];
+    const briefAvailable = !!project?.brief || !!first.approvedGenerationId;
+    const now = Date.now();
+
+    for (const s of screens) {
+      if (s.approvedGenerationId) continue;
+      const mine = gensOf(s.id);
+      if (mine.some((g) => isActiveStatus(g.status)) || activeTask(s.id)) { result.running++; continue; }
+      if (mine.length > 0) { result.alreadyHaveVideo++; continue; }
+      if (unfinished.has(s.id)) { result.blocked.push({ screenId: s.id, screenNumber: s.screenNumber, reason: 'Its prompt was interrupted. Press Retry on that scene to finish it.' }); continue; }
+      if (hasPrompt.has(s.id)) {
+        const q = await queueSceneVideoOnce(tx, s.id);
+        if (q.queued) result.videosQueued++; else result.running++;
+        continue;
+      }
+      if (s.id !== first.id && !briefAvailable) { result.blocked.push({ screenId: s.id, screenNumber: s.screenNumber, reason: 'Scene 1 must be approved first: it supplies the creative brief the other scenes follow. Generate all continues with this scene by itself once Scene 1 is approved.' }); continue; }
+      if (s.id !== first.id && !project?.brief && !briefTaskActive && first.approvedGenerationId) {
+        await tx.insert(promptGenerationTasks).values({ videoProjectId, videoScreenId: first.id, taskType: 'extract_brief', status: 'pending', createdAt: now, updatedAt: now });
+        tasks.push({ screenId: first.id, type: 'extract_brief', status: 'pending' });
+        briefTaskActive = true;
+      }
+      await tx.insert(promptGenerationTasks).values({ videoProjectId, videoScreenId: s.id, taskType: 'generate_prompt_video', status: 'pending', createdAt: now + 1, updatedAt: now + 1 });
+      result.promptsQueued++;
+    }
+    // Scenes blocked on Scene 1's approval are not forgotten: the request is remembered, and when Scene 1 is approved their prompts are queued as
+    // "prompt, then V1 video" jobs (see enqueueScreen1ApprovalTasks). Remembered once (a repeat press does not add another).
+    if (userId && result.blocked.some((b) => /Scene 1 must be approved/.test(b.reason))) {
+      const open = await tx.select({ id: analyticsEvents.id }).from(analyticsEvents).where(and(eq(analyticsEvents.videoProjectId, videoProjectId), eq(analyticsEvents.eventType, GENERATE_ALL_INTENT), isNull(sql`${analyticsEvents.payload}->>'consumed'`))).limit(1);
+      if (open.length === 0) await tx.insert(analyticsEvents).values({ userId, videoProjectId, eventType: GENERATE_ALL_INTENT, payload: {}, createdAt: now });
+    }
+    return result;
+  });
 }
 
 // ── Manual Prompt Edit ───────────────────────────────────────────────────────
@@ -875,137 +823,20 @@ export async function saveManualPromptEdit(
 
 // ── Video Generation ─────────────────────────────────────────────────────────
 
+/**
+ * Kept for callers that ask for "a generation of this prompt": it only QUEUES (see services/video-jobs.ts). Nothing here talks to the provider, so no
+ * request ever waits for a submission, a download or a storage upload; the worker does those and the status endpoint reports them.
+ */
 export async function submitVideoGeneration(
   videoProjectId: number,
   videoScreenId: number,
   promptVersionId: number,
   durationOverride?: number,
-  provider: VideoGenerationProvider = useapiProvider,
-): Promise<{ generationId: number }> {
-  const [projectRows, pvRows, screenRows] = await Promise.all([
-    db.select().from(videoProjects).where(eq(videoProjects.id, videoProjectId)).limit(1),
-    db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, promptVersionId)).limit(1),
-    db.select().from(videoScreens).where(eq(videoScreens.id, videoScreenId)).limit(1),
-  ]);
-  const project = projectRows[0];
-  const promptVersion = pvRows[0];
-  const screen = screenRows[0];
-  if (!project) throw new Error(`Video project ${videoProjectId} not found`);
-  if (!promptVersion) throw new Error(`Prompt version ${promptVersionId} not found`);
-
-  const duration = durationOverride ?? screen?.durationSeconds ?? DEFAULT_DURATION();
-
-  let referenceImageMediaId = project.baseImageMediaId;
-  if (!referenceImageMediaId) {
-    if (process.env.MOCK_USEAPI === 'true') {
-      referenceImageMediaId = 'mock-media-id';
-    } else {
-      const tmpPath = await downloadImageToTmp(project.baseImagePath, UPLOADS_BUCKET());
-      try {
-        const uploaded = await provider.uploadReferenceImage({
-          imagePath: tmpPath,
-          contentType: guessContentType(project.baseImagePath),
-          email: process.env.GOOGLE_FLOW_EMAIL!,
-        });
-        referenceImageMediaId = uploaded.mediaGenerationId ?? null;
-      } finally {
-        fs.unlink(tmpPath, () => {});
-      }
-      if (referenceImageMediaId) {
-        await db
-          .update(videoProjects)
-          .set({ baseImageMediaId: referenceImageMediaId, updatedAt: Date.now() })
-          .where(eq(videoProjects.id, videoProjectId));
-      }
-    }
-  }
-
-  const now = Date.now();
-
-  if (process.env.MOCK_USEAPI === 'true') {
-    const inserted = await db
-      .insert(videoGenerations)
-      .values({
-        videoScreenId,
-        promptVersionId,
-        jobId: `mock-job-${now}`,
-        status: 'completed',
-        videoStoragePath: null,
-        durationSeconds: duration,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning({ id: videoGenerations.id });
-    return { generationId: inserted[0].id };
-  }
-
-  const result = await provider.submitGeneration({
-    prompt: promptVersion.promptText,
-    model: DEFAULT_MODEL(),
-    referenceImageMediaId,
-    duration,
-    aspectRatio: 'portrait',
-    correlationId: `screen-${videoScreenId}-v${promptVersionId}`,
-  });
-
-  if (result.videoUrl) {
-    const downloaded = await provider.downloadVideo({
-      jobId: result.jobId,
-      signedUrl: result.videoUrl,
-      outputMediaGenerationId: result.mediaGenerationId ?? null,
-      jobCompletedAt: now,
-    });
-    // Insert the row first so we have the real generation ID for the storage path.
-    // Also saves mediaGenerationId here — previously this was omitted, causing
-    // compilation to fail with "clip is missing its media ID".
-    const inserted = await db
-      .insert(videoGenerations)
-      .values({
-        videoScreenId,
-        promptVersionId,
-        jobId: result.jobId ?? null,
-        status: 'processing',
-        videoStoragePath: null,
-        mediaGenerationId: result.mediaGenerationId ?? null,
-        durationSeconds: duration,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning({ id: videoGenerations.id });
-    const generationId = inserted[0].id;
-    let storagePath: string;
-    try {
-      storagePath = await uploadVideoToStorage(downloaded.tempPath, videoScreenId, generationId);
-    } catch (uploadErr: unknown) {
-      fs.unlink(downloaded.tempPath, () => {});
-      await db
-        .update(videoGenerations)
-        .set({ status: 'failed', errorMessage: (uploadErr instanceof Error ? uploadErr.message : String(uploadErr)), updatedAt: Date.now() })
-        .where(eq(videoGenerations.id, generationId));
-      throw uploadErr;
-    }
-    await db
-      .update(videoGenerations)
-      .set({ status: 'completed', videoStoragePath: storagePath, updatedAt: Date.now() })
-      .where(eq(videoGenerations.id, generationId));
-    return { generationId };
-  }
-
-  const inserted = await db
-    .insert(videoGenerations)
-    .values({
-      videoScreenId,
-      promptVersionId,
-      jobId: result.jobId ?? null,
-      status: 'pending',
-      videoStoragePath: null,
-      durationSeconds: duration,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning({ id: videoGenerations.id });
-
-  return { generationId: inserted[0].id };
+): Promise<{ generationId: number; deduped?: boolean }> {
+  const [screen] = await db.select({ projectId: videoScreens.videoProjectId }).from(videoScreens).where(eq(videoScreens.id, videoScreenId)).limit(1);
+  if (!screen || screen.projectId !== videoProjectId) throw new Error(`Scene ${videoScreenId} not found in project ${videoProjectId}`);
+  const q = await queueSceneGeneration({ screenId: videoScreenId, promptVersionId, durationSeconds: durationOverride, priority: 10, origin: 'single' });
+  return { generationId: q.generationId, deduped: q.deduped };
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -1038,8 +869,11 @@ async function insertPromptVersion(
     createdAt: Date.now(),
   });
 
-  // A new prompt means the scene will produce something different from the clip that was approved for the old one.
-  await invalidateSceneApproval([videoScreenId]);
+  // A new prompt means the scene will produce something different from the clip that was approved for the old one, so before production has started the
+  // approval is cleared (as always). Once production HAS started, the approved generation stays selected until a person approves another one: editing or
+  // regenerating a prompt never silently un-selects the clip the rest of the pipeline (upscale, compilation) is already using.
+  const [owner] = await db.select({ started: videoProjects.productionStartedAt }).from(videoScreens).innerJoin(videoProjects, eq(videoProjects.id, videoScreens.videoProjectId)).where(eq(videoScreens.id, videoScreenId)).limit(1);
+  if (!owner?.started) await invalidateSceneApproval([videoScreenId]);
 
   return nextVersion;
 }

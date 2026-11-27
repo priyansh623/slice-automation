@@ -8,6 +8,7 @@
  * Run: npm run phase0:rest
  */
 
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import { HiggsFieldClient } from "@higgsfield/client";
 import dotenv from "dotenv";
 import fs from "fs";

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/db';
-import { videoProjects, videoScreens, videoGenerations } from '@/db/schema.pg';
+import { videoProjects, videoScreens } from '@/db/schema.pg';
 import { createClient } from '@/lib/supabase/server';
 import { and, eq } from 'drizzle-orm';
-import { enqueueScreen1ApprovalTasks } from '@/services/video-workflow';
+import { approveScene, evaluateApprovalGate, startProductionOnce } from '@/services/production-pipeline';
+import { isVideoProjectDeleted } from '@/lib/project-deletion';
 
 export async function POST(
   req: NextRequest,
@@ -20,6 +21,8 @@ export async function POST(
     return NextResponse.json({ error: 'Invalid params' }, { status: 400 });
   }
 
+  // A deleted project answers like one that never existed: nothing can be read from it or queued for it.
+  if (await isVideoProjectDeleted(projectId)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   const project = projectRows[0];
   if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
@@ -37,24 +40,24 @@ export async function POST(
     return NextResponse.json({ error: 'generationId required' }, { status: 400 });
   }
 
-  const genRows = await db
-    .select()
-    .from(videoGenerations)
-    .where(and(eq(videoGenerations.id, body.generationId), eq(videoGenerations.videoScreenId, screen.id)))
-    .limit(1);
-  if (!genRows[0]) return NextResponse.json({ error: 'Generation not found for this screen' }, { status: 404 });
+  // THE approval transition (services/production-pipeline.ts). Order matters and each step is idempotent:
+  //  1. approveScene: atomically records THIS generation as the scene's approved one (replacing a previous choice withdraws it and returns the project to review).
+  //  2. Scene 1 only: startProductionOnce starts the remaining scenes' prompts and 720p videos, exactly once per project. It never starts an upscale.
+  //  3. evaluateApprovalGate: only when EVERY active scene is explicitly approved does the project open the gate and queue the 1080p upscales (one per approved clip).
+  const approved = await approveScene(projectId, screen.id, body.generationId);
+  if (!approved.ok) return NextResponse.json({ error: approved.error }, { status: approved.status });
 
-  const now = Date.now();
-  await db
-    .update(videoScreens)
-    .set({ approvedGenerationId: body.generationId, updatedAt: now })
-    .where(eq(videoScreens.id, screen.id));
-
-  let tasksQueued = 0;
+  let tasksQueued = 0; let productionStarted = false;
   if (screenNumber === 1) {
-    const result = await enqueueScreen1ApprovalTasks(projectId, screen.id);
-    tasksQueued = result.tasksQueued;
+    const r = await startProductionOnce(projectId, user.id);
+    productionStarted = r.started;
+    if (r.production) tasksQueued = r.production.promptsQueued + r.production.videosQueued;
   }
+  const gate = await evaluateApprovalGate(projectId);
 
-  return NextResponse.json({ approvedGenerationId: body.generationId, tasksQueued });
+  return NextResponse.json({
+    approvedGenerationId: body.generationId, tasksQueued, productionStarted,
+    replacedGenerationId: approved.replacedGenerationId,
+    gate: { open: gate.open, waitingForSceneNumbers: gate.unapprovedSceneNumbers, upscalesQueued: gate.upscalesQueued },
+  });
 }

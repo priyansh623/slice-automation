@@ -1,0 +1,549 @@
+diff --git a/src/__tests__/compilation-versions.integration.test.ts b/src/__tests__/compilation-versions.integration.test.ts
+index 8aa3a1e..b249045 100644
+--- a/src/__tests__/compilation-versions.integration.test.ts
++++ b/src/__tests__/compilation-versions.integration.test.ts
+@@ -84,7 +84,7 @@ beforeEach(async () => {
+   holder.failFfmpeg = false;
+   holder.ffmpegInputs = [];
+   holder.fetchCalls = [];
+-  holder.concatenateFails = false;
++  holder.concatenateFails = false; holder.failFfmpeg = false;
+   holder.onPut = null;
+   holder.onConcatenate = null;
+   holder.onFfmpeg = null;
+@@ -211,13 +211,14 @@ describe('failure handling', () => {
+   it('a failed recompilation leaves the previous version current, playable and downloadable, and uses no version number', async () => {
+     const { projectId, scenes } = await makeProject();
+     const first = await compile(projectId, allNew(scenes));
+-    holder.concatenateFails = true;
++    holder.concatenateFails = true; holder.failFfmpeg = true;
+     const failed = await compile(projectId, allNew(scenes));
+ 
+     let rows = await list(projectId);
+     const failedRow = rows.find((r) => r.id === failed.id)!;
+     expect(failedRow).toMatchObject({ status: 'failed', version: null, isCurrent: false, outputStoragePath: null });
+-    expect(failedRow.errorMessage).toMatch(/Concatenate API error 500/);
++    expect(failedRow.errorMessage).toMatch(/could not be compiled/);
++    expect(failedRow.errorMessage).not.toMatch(/Concatenate API|FFmpeg|500|boom/);
+     expect(rows.find((r) => r.id === first.id)).toMatchObject({ status: 'completed', version: 1, isCurrent: true });
+ 
+     expect((await getVideo(getReq(), ctxC(projectId, first.id!))).status).toBe(200);
+@@ -226,7 +227,7 @@ describe('failure handling', () => {
+     expect(Buffer.from(await (dl as Response).arrayBuffer()).toString()).toMatch(/^useapi-joined:/);
+ 
+     // The next success is Version 2: the failure did not consume a number.
+-    holder.concatenateFails = false;
++    holder.concatenateFails = false; holder.failFfmpeg = false;
+     await compile(projectId, allNew(scenes));
+     rows = await list(projectId);
+     expect(rows.filter((r) => r.status === 'completed').map((r) => r.version)).toEqual([2, 1]);
+@@ -245,9 +246,9 @@ describe('failure handling', () => {
+ 
+   it('after a failure the project can be compiled again straight away', async () => {
+     const { projectId, scenes } = await makeProject();
+-    holder.concatenateFails = true;
++    holder.concatenateFails = true; holder.failFfmpeg = true;
+     await compile(projectId, allNew(scenes));
+-    holder.concatenateFails = false;
++    holder.concatenateFails = false; holder.failFfmpeg = false;
+     const retry = await compile(projectId, allNew(scenes));
+     expect(retry.status).toBe(201);
+     expect((await list(projectId)).find((r) => r.id === retry.id)).toMatchObject({ status: 'completed', version: 1, isCurrent: true });
+@@ -413,7 +414,7 @@ describe('completion guard: a finished or failed job can never be overwritten',
+ 
+   it('markCompleted cannot overwrite a failed job either, and the failed row keeps its error and has no version', async () => {
+     const { projectId, scenes } = await makeProject();
+-    holder.concatenateFails = true;
++    holder.concatenateFails = true; holder.failFfmpeg = true;
+     const failed = await compile(projectId, allNew(scenes));
+     const before = await rowOf(failed.id!);
+     expect(before).toMatchObject({ status: 'failed', version: null, outputStoragePath: null });
+@@ -425,9 +426,9 @@ describe('completion guard: a finished or failed job can never be overwritten',
+   it('failed, rejected and interrupted attempts never consume a version number', async () => {
+     const { projectId, scenes } = await makeProject();
+     const v1 = await compile(projectId, allNew(scenes));                                   // Version 1
+-    holder.concatenateFails = true;
++    holder.concatenateFails = true; holder.failFfmpeg = true;
+     const failed = await compile(projectId, allNew(scenes));                               // a failed attempt
+-    holder.concatenateFails = false;
++    holder.concatenateFails = false; holder.failFfmpeg = false;
+     const stuck = await compile(projectId, allNew(scenes), false);                         // an interrupted attempt
+     await db.update(schema.videoCompilations).set({ status: 'processing', claimedAt: Date.now() }).where(eq(schema.videoCompilations.id, stuck.id!));
+     await recoverStaleCompilations();
+@@ -453,7 +454,7 @@ describe('completion guard: a finished or failed job can never be overwritten',
+   it('an old run that FAILS after startup recovery cannot overwrite the recovery message or the row', async () => {
+     const { projectId, scenes } = await makeProject();
+     const job = await compile(projectId, allNew(scenes), false);
+-    holder.onConcatenate = async () => { holder.onConcatenate = null; await recoverStaleCompilations(); holder.concatenateFails = true; };
++    holder.onConcatenate = async () => { holder.onConcatenate = null; await recoverStaleCompilations(); holder.concatenateFails = true; holder.failFfmpeg = true; };
+     await processPendingCompilation();
+     expect(await rowOf(job.id!)).toMatchObject({ status: 'failed', version: null, errorMessage: INTERRUPTED_COMPILATION_MESSAGE, outputStoragePath: null });
+   });
+@@ -465,9 +466,9 @@ describe('memory measurement does not change what a compilation does', () => {
+     const { projectId, scenes } = await makeProject();
+     const done = await compile(projectId, allLegacy(scenes));
+     const ok = (await list(projectId))[0];
+-    holder.concatenateFails = true;
++    holder.concatenateFails = true; holder.failFfmpeg = true;
+     await compile(projectId, allNew(scenes));
+-    holder.concatenateFails = false;
++    holder.concatenateFails = false; holder.failFfmpeg = false;
+     const bad = (await list(projectId))[0];
+     return { done: done.status, ok: { status: ok.status, version: ok.version, method: ok.method, isCurrent: ok.isCurrent }, bad: { status: bad.status, version: bad.version } };
+   };
+@@ -760,3 +761,70 @@ describe('migration 0024 on existing data', () => {
+     }
+   });
+ });
++
++describe('stabilisation: a join that hangs, is refused or fails does not hang the worker or lose earlier videos', () => {
++  const row = async (id: number) => (await db.select().from(schema.videoCompilations).where(eq(schema.videoCompilations.id, id)))[0];
++  const concatStub = (answers: Array<'hang' | number>) => {
++    const original = globalThis.fetch;
++    let calls = 0;
++    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
++      if (!String(url).includes('/videos/concatenate')) return original(url, init);
++      const a = answers[Math.min(calls++, answers.length - 1)];
++      if (a === 'hang') return new Promise<Response>((_r, reject) => init!.signal!.addEventListener('abort', () => reject(new DOMException('timed out', 'TimeoutError'))));
++      return a === 200 ? new Response(JSON.stringify({ encodedVideo: Buffer.from('joined-on-retry').toString('base64') })) : new Response('internal-provider-detail', { status: a });
++    }));
++    return () => calls;
++  };
++
++  it('a hung concatenate call times out and the stored clips are joined locally instead', async () => {
++    const { projectId, scenes } = await makeProject();
++    const job = await compile(projectId, allNew(scenes), false);
++    concatStub(['hang']);
++    await processPendingCompilation({ concatTimeoutMs: 30 });
++    expect(await row(job.id!)).toMatchObject({ status: 'completed', method: 'ffmpeg' });
++  });
++
++  it('a busy answer (503) is retried exactly once and then succeeds', async () => {
++    const { projectId, scenes } = await makeProject();
++    const job = await compile(projectId, allNew(scenes), false);
++    const calls = concatStub([503, 200]);
++    await processPendingCompilation({ retryDelayMs: 1 });
++    expect(calls()).toBe(2);
++    expect(await row(job.id!)).toMatchObject({ status: 'completed', method: 'useapi' });
++  });
++
++  it('a timeout is never retried against the provider (it may have run)', async () => {
++    const { projectId, scenes } = await makeProject();
++    await compile(projectId, allNew(scenes), false);
++    const calls = concatStub(['hang']);
++    await processPendingCompilation({ concatTimeoutMs: 30, retryDelayMs: 1 });
++    expect(calls()).toBe(1);
++  });
++
++  it('beyond the 6-clip local limit there is no fallback: it fails with a plain message and no provider detail', async () => {
++    const { projectId, scenes } = await makeProject(7);
++    const job = await compile(projectId, allNew(scenes), false);
++    concatStub([500]);
++    await processPendingCompilation();
++    const r = await row(job.id!);
++    expect(r.status).toBe('failed');
++    expect(r.errorMessage).toMatch(/could not be compiled/);
++    expect(r.errorMessage).not.toMatch(/internal-provider-detail|500/);
++    expect(holder.ffmpegInputs).toHaveLength(0);
++  });
++});
++
++describe('stabilisation: a storage write that never finishes fails the compilation instead of holding the worker', () => {
++  it('times out, marks only this job failed, and leaves the earlier version current', async () => {
++    const { projectId, scenes } = await makeProject();
++    const first = await compile(projectId, allNew(scenes));
++    const job = await compile(projectId, allNew(scenes), false);
++    let release!: () => void;
++    holder.onPut = () => new Promise<void>((r) => { release = r; });
++    await processPendingCompilation({ uploadTimeoutMs: 30 });
++    holder.onPut = null; release?.();
++    const rows = await list(projectId);
++    expect(rows.find((r) => r.id === job.id)).toMatchObject({ status: 'failed', version: null });
++    expect(rows.find((r) => r.id === first.id)).toMatchObject({ status: 'completed', isCurrent: true });
++  });
++});
+diff --git a/src/__tests__/concat-stream.test.ts b/src/__tests__/concat-stream.test.ts
+new file mode 100644
+index 0000000..d554e3e
+--- /dev/null
++++ b/src/__tests__/concat-stream.test.ts
+@@ -0,0 +1,35 @@
++import { describe, it, expect, afterAll } from 'vitest';
++import * as fs from 'node:fs';
++import * as os from 'node:os';
++import * as path from 'node:path';
++import { Readable } from 'node:stream';
++import { decodeConcatAnswer } from '@/worker/concat-stream';
++
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'soma-concat-'));
++afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
++const stream = (text: string, size: number) => {
++  const buf = Buffer.from(text); const chunks: Buffer[] = [];
++  for (let i = 0; i < buf.length; i += size) chunks.push(buf.subarray(i, i + size));
++  return Readable.toWeb(Readable.from(chunks)) as unknown as ReadableStream<Uint8Array>;
++};
++const video = Buffer.from(Array.from({ length: 5003 }, (_, i) => (i * 31 + 7) % 256));
++
++describe('concatenation answers are decoded as a stream', () => {
++  it('gives the same bytes whatever the chunk boundaries, including escaped slashes split across chunks', async () => {
++    for (const json of [`{"a":1,"encodedVideo":"${video.toString('base64')}"}`, `{"encodedVideo":"${video.toString('base64').replace(/\//g, '\\/')}"}`, `{"video":"${video.toString('base64')}"}`]) {
++      for (const size of [1, 3, 7, 64, 1000, json.length]) {
++        const out = path.join(dir, `o-${size}.mp4`);
++        expect((await decodeConcatAnswer(stream(json, size), out)).bytes).toBe(video.length);
++        expect(fs.readFileSync(out).equals(video), `chunk ${size}`).toBe(true);
++      }
++    }
++  });
++  it('rejects an answer cut off in the middle of the video instead of keeping half a file', async () => {
++    await expect(decodeConcatAnswer(stream(`{"encodedVideo":"${video.toString('base64').slice(0, 400)}`, 50), path.join(dir, 't.mp4'))).rejects.toThrow(/middle of the video/);
++  });
++  it('hands back an answer without a video (a URL or an error) for the caller to read', async () => {
++    const r = await decodeConcatAnswer(stream('{"videoUrl":"https://x/y.mp4"}', 5), path.join(dir, 'u.mp4'));
++    expect(r.bytes).toBe(-1);
++    expect(JSON.parse(r.rest).videoUrl).toBe('https://x/y.mp4');
++  });
++});
+diff --git a/src/worker/compilation-error.ts b/src/worker/compilation-error.ts
+new file mode 100644
+index 0000000..53a0d9c
+--- /dev/null
++++ b/src/worker/compilation-error.ts
+@@ -0,0 +1,2 @@
++/** A message written for the person using Soma. Any other error is shown to them as a generic failure (the technical detail goes to the worker log). */
++export class CompilationError extends Error {}
+diff --git a/src/worker/compilation-overlay-run.ts b/src/worker/compilation-overlay-run.ts
+index 5b4281e..03f413a 100644
+--- a/src/worker/compilation-overlay-run.ts
++++ b/src/worker/compilation-overlay-run.ts
+@@ -11,6 +11,7 @@
+  */
+ import * as fs from 'node:fs/promises';
+ import * as path from 'node:path';
++import { CompilationError } from './compilation-error';
+ import { eq, sql } from 'drizzle-orm';
+ import { db } from '../db';
+ import { videoCompilationOverlays } from '../db/schema.pg';
+@@ -67,14 +68,14 @@ export async function applyOverlays(compilationId: number, scenes: readonly Comp
+         try { ms = Math.round(probeClip(p).durationSec * 1000); } finally { await fs.rm(p, { force: true }); }
+       }
+       if (ms == null && s.nominalSeconds != null) ms = s.nominalSeconds * 1000;
+-      if (ms == null) throw new Error(`Scene ${s.sceneNumber} has no known length, so B-roll cannot be placed on it.`);
++      if (ms == null) throw new CompilationError(`Scene ${s.sceneNumber} has no known length, so B-roll cannot be placed on it.`);
+       clipMs.push({ screenId: s.screenId, durationMs: ms });
+     }
+     let spans = buildSceneSpans(clipMs);
+     const sumMs = spans.reduce((t, s) => t + s.durationMs, 0);
+     const baseMs = Math.round(baseInfo.durationSec * 1000);
+     if (Math.abs(sumMs - baseMs) > MAX_LENGTH_MISMATCH_MS) {
+-      throw new Error(`The Flow clips add up to ${(sumMs / 1000).toFixed(1)} s but the joined video is ${(baseMs / 1000).toFixed(1)} s, so B-roll positions cannot be trusted. Compile again; if it repeats, the clips differ from what was joined.`);
++      throw new CompilationError(`The Flow clips add up to ${(sumMs / 1000).toFixed(1)} s but the joined video is ${(baseMs / 1000).toFixed(1)} s, so B-roll positions cannot be trusted. Compile again; if it repeats, the clips differ from what was joined.`);
+     }
+     if (sumMs !== baseMs) {
+       // Small mismatch (encoder padding): keep each scene's start, give the last scene the remainder, so overlay windows stay where they were set.
+@@ -86,7 +87,7 @@ export async function applyOverlays(compilationId: number, scenes: readonly Comp
+     if (problems.length > 0) {
+       const sceneNo = new Map(scenes.map((s) => [s.screenId, s.sceneNumber]));
+       const detail = problems.map((p) => { const r = rows.find((x) => x.id === p.overlayId); return `B-roll on Scene ${r ? sceneNo.get(r.anchorScreenId) ?? '?' : '?'}: ${p.message}`; }).join(' ');
+-      throw new Error(`The B-roll could not be placed on the video. ${detail}`);
++      throw new CompilationError(`The B-roll could not be placed on the video. ${detail}`);
+     }
+ 
+     const byId = new Map(rows.map((r) => [r.id, r]));
+@@ -103,7 +104,7 @@ export async function applyOverlays(compilationId: number, scenes: readonly Comp
+     // The result must still be the same length as the Flow video: an overlay never shortens or lengthens it.
+     const outMs = Math.round(result.durationSec * 1000);
+     const frameMs = 1000 / Math.max(1, baseInfo.fps);
+-    if (Math.abs(outMs - baseMs) > Math.ceil(frameMs * 2)) throw new Error(`Adding B-roll changed the video length from ${(baseMs / 1000).toFixed(2)} s to ${(outMs / 1000).toFixed(2)} s, so the result was discarded.`);
++    if (Math.abs(outMs - baseMs) > Math.ceil(frameMs * 2)) throw new CompilationError(`Adding B-roll changed the video length from ${(baseMs / 1000).toFixed(2)} s to ${(outMs / 1000).toFixed(2)} s, so the result was discarded.`);
+ 
+     for (const r of resolved) {
+       await db.update(videoCompilationOverlays).set({ resolvedStartMs: Math.round(r.startMs), resolvedEndMs: Math.round(r.endMs) }).where(eq(videoCompilationOverlays.id, byId.get(r.id)!.id));
+diff --git a/src/worker/compilation.ts b/src/worker/compilation.ts
+index cb5f9b4..bef11a7 100644
+--- a/src/worker/compilation.ts
++++ b/src/worker/compilation.ts
+@@ -12,6 +12,12 @@
+  * 2–10 clips are supported.
+  */
+ 
++import { isVideoProjectDeleted, PROJECT_DELETED_MESSAGE } from '../lib/project-deletion';
++import * as fs from 'node:fs/promises';
++import * as os from 'node:os';
++import * as path from 'node:path';
++import { decodeConcatAnswer } from './concat-stream';
++import { CompilationError } from './compilation-error';
+ import { getStorage } from '../lib/object-store';
+ import { db } from '../db';
+ import {
+@@ -38,6 +44,18 @@ function authHeaders(): Record<string, string> {
+ 
+ // ── Public entry point ────────────────────────────────────────────────────────
+ 
++export { CompilationError };
++
++/** Successful joins take about 45 s (production median 44 s); four minutes is far beyond normal, and a call that never answers must not hang for ever. */
++export const CONCAT_TIMEOUT_MS = 4 * 60_000;
++export interface CompilationOptions { concatTimeoutMs?: number; retryDelayMs?: number; uploadTimeoutMs?: number }
++
++/** What is being compiled right now (for the crash report). */
++export let activeCompilationId: number | null = null;
++
++/** A storage write that has not finished after this long is not going to; the compilation fails instead of holding the compile loop for ever. */
++export const UPLOAD_TIMEOUT_MS = 5 * 60_000;
++
+ export const INTERRUPTED_COMPILATION_MESSAGE = 'The worker restarted while this compilation was running. Please compile again.';
+ 
+ /**
+@@ -58,7 +76,7 @@ export async function recoverStaleCompilations(): Promise<number> {
+   return rows.length;
+ }
+ 
+-export async function processPendingCompilation(): Promise<boolean> {
++export async function processPendingCompilation(options: CompilationOptions = {}): Promise<boolean> {
+   const rows = await db
+     .select()
+     .from(videoCompilations)
+@@ -78,26 +96,33 @@ export async function processPendingCompilation(): Promise<boolean> {
+     .returning({ id: videoCompilations.id });
+   if (claimed.length === 0) return true;
+   const compilation = candidate;
++  const startedAt = Date.now();
++  console.log(`[compilation] Job ${compilation.id} (project ${compilation.videoProjectId}) started, rss=${Math.round(process.memoryUsage().rss / 1048576)}MB`);
+   const memoryProbe = safely(startMemoryProbe); // measurement only, immediately before the work: can never throw into the job or change what it does
+ 
++  activeCompilationId = compilation.id;
+   try {
+-    const { outputStoragePath, method } = await runCompilation(compilation.videoProjectId, compilation.id);
++    if (await isVideoProjectDeleted(compilation.videoProjectId)) throw new CompilationError(PROJECT_DELETED_MESSAGE);
++    const { outputStoragePath, method } = await runCompilation(compilation.videoProjectId, compilation.id, options);
+     safely(() => memoryProbe?.finish(compilation.id, 'completed')); // immediately after the work, before any database write
+     const version = await markCompleted(compilation.videoProjectId, compilation.id, outputStoragePath, method);
+-    console.log(`[compilation] Job ${compilation.id} completed as version ${version} (${method}) → ${outputStoragePath}`);
++    console.log(`[compilation] Job ${compilation.id} completed as version ${version} (${method}) in ${Math.round((Date.now() - startedAt) / 1000)} s → ${outputStoragePath}`);
+   } catch (err: unknown) {
+     safely(() => memoryProbe?.finish(compilation.id, 'failed')); // first thing: before the failure is written to the database
+     // Only this row changes. Earlier successful compilations keep their files, versions and availability.
++    // The person sees a plain message; the full technical error is in the worker log below.
+     await db
+       .update(videoCompilations)
+       .set({
+         status: 'failed',
+         claimedAt: null,
+-        errorMessage: (err instanceof Error ? err.message : String(err)),
++        errorMessage: err instanceof CompilationError ? err.message : `The video could not be compiled. Please try again. If it keeps failing, report compilation ${compilation.id}.`,
+         updatedAt: Date.now(),
+       })
+       .where(and(eq(videoCompilations.id, compilation.id), eq(videoCompilations.status, 'processing')));
+-    console.error(`[compilation] Job ${compilation.id} failed:`, err);
++    console.error(`[compilation] Job ${compilation.id} failed after ${Math.round((Date.now() - startedAt) / 1000)} s, rss=${Math.round(process.memoryUsage().rss / 1048576)}MB:`, err);
++  } finally {
++    activeCompilationId = null;
+   }
+ 
+   return true;
+@@ -147,7 +172,7 @@ export async function markCompleted(projectId: number, compilationId: number, ou
+ 
+ // ── Internal implementation ───────────────────────────────────────────────────
+ 
+-async function runCompilation(projectId: number, compilationId: number): Promise<{ outputStoragePath: string; method: CompilationMethod }> {
++async function runCompilation(projectId: number, compilationId: number, options: CompilationOptions = {}): Promise<{ outputStoragePath: string; method: CompilationMethod }> {
+   // Fetch scene selections ordered by screen position
+   const selections = await db
+     .select({
+@@ -182,14 +207,11 @@ async function runCompilation(projectId: number, compilationId: number): Promise
+ 
+   const outputStoragePath = `compilations/${projectId}/${Date.now()}-compilation-${compilationId}.mp4`;
+ 
+-  // Any clip without a media ID (an older generation) means the concatenate endpoint cannot take the whole set, so the
+-  // stored files are joined with FFmpeg instead. Newer and older clips can be mixed this way.
+-  if (clips.some((c) => !c.mediaGenerationId)) {
++  const joinStoredFiles = async (): Promise<{ outputStoragePath: string; method: CompilationMethod }> => {
+     // Safety net behind the API check (a job created before the limit existed, or by another path): fail before any download.
+-    if (clips.length > MAX_FFMPEG_COMPILATION_CLIPS) throw new Error(ffmpegClipLimitMessage(clips.length));
++    if (clips.length > MAX_FFMPEG_COMPILATION_CLIPS) throw new CompilationError(ffmpegClipLimitMessage(clips.length));
+     const missing = clips.find((c) => !c.videoStoragePath);
+-    if (missing) throw new Error(`Scene ${missing.sceneNumber} clip has no stored video file, so it cannot be compiled.`);
+-    console.log(`[compilation] Job ${compilationId}: ${clips.filter((c) => !c.mediaGenerationId).length} of ${clips.length} clips have no media ID; joining stored files with FFmpeg`);
++    if (missing) throw new CompilationError(`Scene ${missing.sceneNumber} clip has no stored video file, so it cannot be compiled.`);
+     const settings = await db.select({ crf: adminSettings.compilationCrf }).from(adminSettings).where(eq(adminSettings.id, 1)).limit(1);
+     const crf = settings[0]?.crf ?? 23;
+     const video = await compileWithFfmpeg(
+@@ -197,51 +219,76 @@ async function runCompilation(projectId: number, compilationId: number): Promise
+       crf,
+       { download: (p) => getStorage().download('videos', p) },
+     );
+-    await uploadResult(outputStoragePath, await withOverlays(compilationId, compiledScenes, video, crf));
++    await uploadResult(outputStoragePath, await withOverlays(compilationId, compiledScenes, video, crf), options.uploadTimeoutMs);
+     return { outputStoragePath, method: 'ffmpeg' };
+-  }
+-
+-  const mediaGenerationIds = clips.map((c) => c.mediaGenerationId!);
+-
+-  // Call useapi.net concatenate endpoint (synchronous, ~15-25s)
+-  console.log(`[compilation] Calling concatenate for job ${compilationId} with ${mediaGenerationIds.length} clips`);
+-  const res = await fetch(CONCATENATE_URL, {
+-    method: 'POST',
+-    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+-    body: JSON.stringify({ media: mediaGenerationIds.map((id) => ({ mediaGenerationId: id })) }),
+-  });
++  };
+ 
+-  if (!res.ok) {
+-    const text = await res.text().catch(() => '');
+-    throw new Error(`Concatenate API error ${res.status}: ${text}`);
++  // Any clip without a media ID (an older generation) means the concatenate endpoint cannot take the whole set, so the
++  // stored files are joined with FFmpeg instead. Newer and older clips can be mixed this way.
++  if (clips.some((c) => !c.mediaGenerationId)) {
++    console.log(`[compilation] Job ${compilationId}: ${clips.filter((c) => !c.mediaGenerationId).length} of ${clips.length} clips have no media ID; joining stored files with FFmpeg`);
++    return joinStoredFiles();
+   }
+ 
+-  const json = (await res.json()) as Record<string, unknown>;
+-  console.log('[compilation] concatenate response keys:', Object.keys(json));
+-
+-  // Extract the base64-encoded MP4 from the response
+-  // useapi.net returns the video as a base64 string in a `video` or `videoBase64` field,
+-  // or possibly as a `videoUrl` for a hosted file.
+-  const videoBase64 = (json.encodedVideo ?? json.video ?? json.videoBase64) as string | undefined;
+-  const videoUrl = json.videoUrl as string | undefined;
+-
+   let videoBuffer: Buffer;
+-  if (videoBase64) {
+-    videoBuffer = Buffer.from(videoBase64, 'base64');
+-  } else if (videoUrl) {
+-    // Some versions return a URL instead of base64
+-    const dlRes = await fetch(videoUrl);
+-    if (!dlRes.ok) throw new Error(`Failed to download concatenated video: ${dlRes.status}`);
+-    videoBuffer = Buffer.from(await dlRes.arrayBuffer());
+-  } else {
+-    throw new Error(`Concatenate response missing video data. Keys: ${Object.keys(json).join(', ')}`);
++  try {
++    videoBuffer = await concatenateWithFlow(compilationId, clips.map((c) => c.mediaGenerationId!), options);
++  } catch (err) {
++    // The provider could not join them. The stored files can be joined here instead, at no cost, when the set is within what this worker can take.
++    const canFallBack = clips.length <= MAX_FFMPEG_COMPILATION_CLIPS && clips.every((c) => !!c.videoStoragePath);
++    console.warn(`[compilation] Job ${compilationId}: concatenate failed (${(err as Error).message}); ${canFallBack ? 'joining the stored files with FFmpeg' : 'no fallback for this set'}`);
++    if (!canFallBack) throw err;
++    return joinStoredFiles();
+   }
+ 
+   const settings = await db.select({ crf: adminSettings.compilationCrf }).from(adminSettings).where(eq(adminSettings.id, 1)).limit(1);
+-  await uploadResult(outputStoragePath, await withOverlays(compilationId, compiledScenes, videoBuffer, settings[0]?.crf ?? 23));
++  await uploadResult(outputStoragePath, await withOverlays(compilationId, compiledScenes, videoBuffer, settings[0]?.crf ?? 23), options.uploadTimeoutMs);
+   return { outputStoragePath, method: 'useapi' };
+ }
+ 
++/**
++ * Asks Google Flow to join the clips. One retry, and only when the provider said it did NOT take the request (busy, unavailable or session being
++ * re-verified); after a timeout or a lost connection the request may have run, so it is not repeated.
++ */
++async function concatenateWithFlow(compilationId: number, mediaGenerationIds: string[], options: CompilationOptions): Promise<Buffer> {
++  const timeoutMs = options.concatTimeoutMs ?? CONCAT_TIMEOUT_MS;
++  for (let attempt = 1; ; attempt++) {
++    console.log(`[compilation] Calling concatenate for job ${compilationId} with ${mediaGenerationIds.length} clips (attempt ${attempt})`);
++    const res = await fetch(CONCATENATE_URL, {
++      method: 'POST',
++      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
++      body: JSON.stringify({ media: mediaGenerationIds.map((id) => ({ mediaGenerationId: id })) }),
++      signal: AbortSignal.timeout(timeoutMs),
++    });
++
++    if ([429, 503, 596].includes(res.status) && attempt === 1) {
++      await res.text().catch(() => '');
++      console.warn(`[compilation] Job ${compilationId}: provider busy (${res.status}), retrying once`);
++      await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs ?? 30_000));
++      continue;
++    }
++    if (!res.ok) {
++      const text = await res.text().catch(() => '');
++      throw new Error(`Concatenate API error ${res.status}: ${text.slice(0, 500)}`);
++    }
++    if (!res.body) throw new Error('Concatenate response was empty');
++
++    const tmp = path.join(os.tmpdir(), `soma-concat-${compilationId}-${Date.now()}.mp4`);
++    try {
++      const decoded = await decodeConcatAnswer(res.body, tmp);
++      if (decoded.bytes > 0) return await fs.readFile(tmp);
++      let videoUrl: string | undefined;
++      try { videoUrl = (JSON.parse(decoded.rest) as { videoUrl?: string }).videoUrl; } catch { /* not JSON */ }
++      if (!videoUrl) throw new Error(`Concatenate response missing video data: ${decoded.rest.slice(0, 200)}`);
++      const dlRes = await fetch(videoUrl, { signal: AbortSignal.timeout(timeoutMs) });
++      if (!dlRes.ok) throw new Error(`Failed to download concatenated video: ${dlRes.status}`);
++      return Buffer.from(await dlRes.arrayBuffer());
++    } finally {
++      await fs.rm(tmp, { force: true });
++    }
++  }
++}
++
+ /** A compilation with no overlays returns its video untouched (one cheap query); only one with overlays runs the compositing pass. */
+ async function withOverlays(compilationId: number, scenes: CompiledScene[], video: Buffer, crf: number): Promise<Buffer> {
+   const out = await applyOverlays(compilationId, scenes, video, crf);
+@@ -249,11 +296,16 @@ async function withOverlays(compilationId: number, scenes: CompiledScene[], vide
+   return out.video;
+ }
+ 
+-async function uploadResult(outputStoragePath: string, video: Buffer): Promise<void> {
++async function uploadResult(outputStoragePath: string, video: Buffer, timeoutMs = UPLOAD_TIMEOUT_MS): Promise<void> {
+   // Store the compilation (Supabase Storage today; R2 once configured)
+   try {
+-    await getStorage().put('videos', outputStoragePath, video, { contentType: 'video/mp4' });
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    await Promise.race([
++      getStorage().put('videos', outputStoragePath, video, { contentType: 'video/mp4' }),
++      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('upload timed out')), timeoutMs); }),
++    ]).finally(() => clearTimeout(timer));
+   } catch (uploadErr) {
+-    throw new Error(`Upload failed: ${(uploadErr as Error).message}`);
++    console.error('[compilation] Upload failed:', uploadErr);
++    throw new CompilationError('Upload failed: the video was made but could not be saved. Please compile again.');
+   }
+ }
+diff --git a/src/worker/concat-stream.ts b/src/worker/concat-stream.ts
+new file mode 100644
+index 0000000..1eba6cc
+--- /dev/null
++++ b/src/worker/concat-stream.ts
+@@ -0,0 +1,42 @@
++/**
++ * Writes the video inside a concatenation answer straight to a file, chunk by chunk. The answer is JSON holding the whole MP4 as base64
++ * (`encodedVideo`; older answers used `video` or `videoBase64`): parsing it in memory held the video several times over on a 512 MB worker.
++ * Returns the bytes written, or -1 with the start of the answer when there is no video field (it may hold a `videoUrl` or an error).
++ */
++import * as fs from 'node:fs';
++
++const KEYS = ['"encodedVideo":"', '"videoBase64":"', '"video":"'];
++const KEEP_FOR_DIAGNOSIS = 100_000;
++
++export async function decodeConcatAnswer(body: ReadableStream<Uint8Array>, outputPath: string): Promise<{ bytes: number; rest: string }> {
++  const reader = body.getReader();
++  const out = fs.createWriteStream(outputPath);
++  const write = (b: Buffer) => new Promise<void>((resolve, reject) => out.write(b, (e) => (e ? reject(e) : resolve())));
++  let head = ''; let found = false; let done = false; let carry = ''; let bytes = 0; let tail = '';
++  try {
++    while (!done) {
++      const { value, done: finished } = await reader.read();
++      if (finished) break;
++      let text = Buffer.from(value).toString('latin1');
++      if (!found) {
++        head += text;
++        const hit = KEYS.map((k) => ({ k, at: head.indexOf(k) })).filter((x) => x.at !== -1).sort((a, b) => a.at - b.at)[0];
++        if (!hit) { if (head.length > KEEP_FOR_DIAGNOSIS) head = head.slice(-64); continue; }
++        found = true; text = head.slice(hit.at + hit.k.length); head = '';
++      }
++      const end = text.indexOf('"');
++      if (end !== -1) { text = text.slice(0, end); done = true; }
++      text = tail + text; tail = '';
++      if (text.endsWith('\\') && !done) { tail = '\\'; text = text.slice(0, -1); }   // an escape split across chunks
++      carry += text.replace(/\\\//g, '/').replace(/\\[rn]|[\r\n]/g, '');
++      const usable = carry.length - (carry.length % 4);
++      if (usable > 0) { const b = Buffer.from(carry.slice(0, usable), 'base64'); bytes += b.length; await write(b); carry = carry.slice(usable); }
++    }
++    if (found && !done) throw new Error('The concatenation answer ended in the middle of the video.');   // never keep a truncated video
++    if (found && carry.length > 0) { const b = Buffer.from(carry, 'base64'); bytes += b.length; await write(b); }
++  } finally {
++    await new Promise<void>((resolve) => out.end(() => resolve()));
++    reader.cancel().catch(() => {});
++  }
++  return { bytes: found ? bytes : -1, rest: found ? '' : head };
++}

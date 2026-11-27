@@ -17,6 +17,8 @@
  * Every operation locks the project row first, so rapid or concurrent adds and deletes take turns and the numbering
  * can never be left with a gap or a duplicate.
  */
+import { isActiveStatus } from '@/lib/generation-status';
+import { markStaleCompilations } from '@/services/compilation-snapshot';
 import { and, asc, eq, gt, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import {
@@ -27,6 +29,7 @@ import {
   screenPromptVersions,
   promptGenerationTasks,
   analyticsEvents,
+  generationUpscales,
 } from '@/db/schema.pg';
 
 /** Deleted scenes carry their original number in the marker: -(original * DELETED_STRIDE + id). Legacy marker: -id. */
@@ -127,12 +130,12 @@ async function creationRecords(executor: Pick<typeof db, 'select'>, projectId: n
  * For each scene of the project whose prompt is not finished, how far its creation got. A scene that has a prompt
  * (or no creation record, like every scene from the script breakdown) is not in the map.
  */
-export async function incompleteScenes(projectId: number): Promise<Map<number, { state: CreationState; error?: string; brief: { dialogue: string } }>> {
-  const records = await creationRecords(db, projectId);
+export async function incompleteScenes(projectId: number, handle: Pick<typeof db, 'select'> = db): Promise<Map<number, { state: CreationState; error?: string; brief: { dialogue: string } }>> {
+  const records = await creationRecords(handle, projectId);
   const out = new Map<number, { state: CreationState; error?: string; brief: { dialogue: string } }>();
   const candidates = records.filter((r) => r.status !== 'done');
   if (candidates.length === 0) return out;
-  const withPrompt = new Set((await db
+  const withPrompt = new Set((await handle
     .select({ id: screenPromptVersions.videoScreenId })
     .from(screenPromptVersions)
     .where(inArray(screenPromptVersions.videoScreenId, candidates.map((r) => r.screenId)))).map((r) => r.id));
@@ -298,7 +301,7 @@ export async function deleteScene(projectId: number, screenId: number, expectedS
       .select({ id: videoGenerations.id, status: videoGenerations.status })
       .from(videoGenerations)
       .where(eq(videoGenerations.videoScreenId, screenId));
-    if (gens.some((g) => ['queued', 'pending', 'processing'].includes(g.status))) {
+    if (gens.some((g) => isActiveStatus(g.status))) {
       throw new SceneError(`Scene ${screen.screenNumber} is generating a video. Wait for it to finish before deleting it.`, 409, 'generation_running');
     }
 
@@ -374,10 +377,29 @@ export async function restoreScene(projectId: number, screenId: number): Promise
  */
 export async function invalidateSceneApproval(screenIds: number[]): Promise<number[]> {
   if (screenIds.length === 0) return [];
-  const cleared = await db
-    .update(videoScreens)
-    .set({ approvedGenerationId: null, updatedAt: Date.now() })
-    .where(and(inArray(videoScreens.id, screenIds), isNotNull(videoScreens.approvedGenerationId)))
-    .returning({ id: videoScreens.id });
-  return cleared.map((r) => r.id);
+  return db.transaction((tx) => withdrawApprovalsTx(tx, screenIds));
+}
+
+/** invalidateSceneApproval inside a caller's transaction (the approval transition replaces a clip and withdraws the old selection atomically). */
+export async function withdrawApprovalsTx(tx: Tx, screenIds: number[]): Promise<number[]> {
+  if (screenIds.length === 0) return [];
+  {
+    // Same lock as the approval gate (services/production-pipeline.ts), so a withdrawal and a gate evaluation take turns and the gate never opens on a stale approval.
+    const projects = await tx.selectDistinct({ id: videoScreens.videoProjectId }).from(videoScreens).where(inArray(videoScreens.id, screenIds)).orderBy(videoScreens.videoProjectId);
+    for (const p of projects) await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, p.id)).for('update');
+    const before = await tx.select({ id: videoScreens.id, projectId: videoScreens.videoProjectId, approved: videoScreens.approvedGenerationId }).from(videoScreens)
+      .where(and(inArray(videoScreens.id, screenIds), isNotNull(videoScreens.approvedGenerationId)));
+    if (before.length === 0) return [];
+    const now = Date.now();
+    await tx.update(videoScreens).set({ approvedGenerationId: null, approvedAt: null, updatedAt: now }).where(inArray(videoScreens.id, before.map((b) => b.id)));
+    // The 1080p upscale of the withdrawn clip: if it has not been sent yet it is cancelled (never sent, never paid). One already sent finishes by itself but is
+    // used by nothing: compilation only ever takes the upscale of the CURRENTLY approved generation. Approving the same clip again reuses it.
+    await tx.update(generationUpscales).set({ status: 'cancelled', claimedAt: null, finishedAt: now, updatedAt: now, errorMessage: 'The approval of this clip was withdrawn before the upscale was sent.' })
+      .where(and(inArray(generationUpscales.videoGenerationId, before.map((b) => b.approved as number)), eq(generationUpscales.status, 'queued')));
+    // The project is back in review, and a final video made from the old selection is no longer the final video: a new automatic compilation is allowed once every scene is approved and upscaled again.
+    await tx.update(videoProjects).set({ approvedAllAt: null, autoCompileQueuedAt: null, updatedAt: now }).where(inArray(videoProjects.id, [...new Set(before.map((b) => b.projectId))]));
+    // A compilation made from the old selection is now history: it can finish, but it is never the current final video.
+    for (const pid of new Set(before.map((b) => b.projectId))) await markStaleCompilations(tx, pid);
+    return before.map((b) => b.id);
+  }
 }

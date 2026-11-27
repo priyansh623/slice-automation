@@ -1,25 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { and, asc, eq, gt, inArray } from 'drizzle-orm';
 import { db } from '@/db';
-import { studioAssets, videoScreens } from '@/db/schema.pg';
+import { brollClips, studioAssets, videoScreens } from '@/db/schema.pg';
+import { currentSignedUrl } from '@/lib/broll-signed-url';
 import { signKeys } from '@/lib/studio/image-store';
-import { getSelection, saveSelection } from '@/lib/overlays/selection';
+import { readSelectionView, saveSelection } from '@/lib/overlays/selection';
 import { overlayErrorResponse, overlayGuard } from '@/lib/overlays/route-helpers';
 
 // The B-roll a person picked for this project (IDs only) and the Flow scenes it can be attached to. Reading this never selects, creates or generates anything.
+// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
+export const maxDuration = 60;
+
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }): Promise<NextResponse> {
   const g = await overlayGuard(params);
   if (g instanceof NextResponse) return g;
-  const scenes = (await db.select({ id: videoScreens.id, n: videoScreens.screenNumber, d: videoScreens.dialogue }).from(videoScreens)
-    .where(and(eq(videoScreens.videoProjectId, g.projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position)))
-    .map((s) => ({ screenId: s.id, sceneNumber: s.n, dialogue: s.d }));
-  const selection = await getSelection(g.projectId);
-  // Small pictures of the chosen Scene Pack images (signed links), so the screens can show what was chosen.
-  const assetIds = [...new Set(selection.character.map((c) => c.assetId))];
-  const rows = assetIds.length ? await db.select({ id: studioAssets.id, thumbKey: studioAssets.thumbKey, storageKey: studioAssets.storageKey }).from(studioAssets).where(inArray(studioAssets.id, assetIds)) : [];
-  const signed = await signKeys(rows.map((r) => r.thumbKey ?? r.storageKey));
-  const previews = { assets: Object.fromEntries(rows.map((r) => [r.id, signed.get(r.thumbKey ?? r.storageKey) ?? null])) as Record<number, string | null> };
-  return NextResponse.json({ enabled: true, selection, scenes, previews });
+  const { scenes, selection, assets } = await readSelectionView(g.projectId);
+  const previews = { assets };
+  // Pictures of the chosen library clips only (never the whole library): the B-roll page shows what was picked.
+  const clipIds = [...new Set(selection.generic.map((c) => c.clipId))];
+  const clipRows = clipIds.length ? await db.select({ id: brollClips.id, storagePath: brollClips.storagePath, signedUrl: brollClips.signedUrl, signedUrlExpiresAt: brollClips.signedUrlExpiresAt }).from(brollClips).where(inArray(brollClips.id, clipIds)) : [];
+  const clips = Object.fromEntries(await Promise.all(clipRows.map(async (c) => [c.id, await currentSignedUrl(c)] as const))) as Record<number, string | null>;
+  return NextResponse.json({ enabled: true, name: g.projectName, selection, scenes, previews: { ...previews, clips } });
 }
 
 // Replaces the selection. Creates no overlays and starts no jobs.

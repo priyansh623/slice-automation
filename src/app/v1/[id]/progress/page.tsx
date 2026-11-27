@@ -1,0 +1,81 @@
+'use client';
+
+import { useParams, useRouter } from 'next/navigation';
+import { api, type ProgressTask } from '@/lib/v1/client';
+import { Icon, Stage, card, muted, title } from '../../kit';
+import { Loading, Notes, useV1 } from '../../ui';
+
+type Row = { label: string; status: string; done: number; total: number; state: 'done' | 'running' | 'waiting' | 'failed'; error?: string | null; retry?: () => void };
+
+/** Producing: real counts only, no invented percentages. */
+export default function Producing() {
+  const { id } = useParams<{ id: string }>();
+  const router = useRouter();
+  const v1 = useV1(id);
+  if (!v1.state) return <Loading v1={v1} />;
+  const { scenes, latest } = v1.state;
+  const tasks = v1.progress?.tasks ?? [];
+  const planTask = tasks.find((t) => t.key === 'task:plan_remaining:');
+  const planned = planTask?.state === 'ready';
+  const rest = scenes.slice(1);
+  const restTasks = rest.map((s) => tasks.find((t) => t.key === `scene:${s.id}`));
+  const ready = restTasks.filter((t) => t?.state === 'ready').length;
+  const broken = restTasks.find((t) => t && (t.state === 'failed' || t.state === 'needs_confirmation'));
+  const brokenScene = broken && scenes.find((s) => `scene:${s.id}` === broken.key);
+
+  const retryScene = brokenScene?.latestGeneration ? () => {
+    const unconfirmed = broken!.state === 'needs_confirmation';
+    if (unconfirmed && !window.confirm('The last request may have been accepted. Generating again could be charged twice. Continue?')) return;
+    void v1.run(() => api.retryTake(id, brokenScene.latestGeneration!.id, unconfirmed));
+  } : undefined;
+
+  const group = (label: string, items: ProgressTask[], empty: string): Row => {
+    const done = items.filter((t) => t.state === 'ready').length;
+    const bad = items.find((t) => t.state === 'failed');
+    if (!items.length) return { label, status: empty, done: 0, total: 1, state: 'waiting' };
+    return { label, done, total: items.length, status: bad ? 'Failed' : `${done} of ${items.length}`, error: bad?.error, state: bad ? 'failed' : done === items.length ? 'done' : 'running' };
+  };
+  const broll = tasks.filter((t) => t.row === 'broll');
+  const character = broll.filter((t) => t.label === 'Character B-roll');
+  const video = tasks.find((t) => t.row === 'video');
+  const sceneRow: Row = broken
+    ? { label: 'Generating scenes', status: broken.state === 'failed' ? 'Failed' : 'Not confirmed', done: ready, total: rest.length || 1, state: 'failed', error: `${broken.label}: ${broken.error ?? 'not confirmed'}`, retry: retryScene }
+    : planTask?.state === 'failed'
+      ? { label: 'Generating scenes', status: 'Failed', done: 0, total: 1, state: 'failed', error: planTask.error, retry: () => void v1.run(() => api.retryTask(id, planTask.key)) }
+      : { label: rest.length > 1 ? `Generating scenes 2 to ${scenes.length}` : 'Generating scene 2', done: ready, total: rest.length || 1, status: planned && !rest.length ? 'Nothing to add' : `${ready} of ${rest.length}`, state: planned && ready === rest.length ? 'done' : 'running' };
+  const rows: Row[] = [
+    sceneRow,
+    group('Matching generic B-roll', broll.filter((t) => t.label !== 'Character B-roll'), planned ? 'Nothing to add' : 'Waiting'),
+    group('Generating Character B-roll images', character, 'Not available yet'),
+    group('Generating Character B-roll videos', character, 'Not available yet'),
+    { label: 'Assembling the complete video', retry: video?.state === 'failed' ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
+  ];
+
+  return (
+    <Stage width={880} height={760} overlay={<Notes v1={v1} />}>
+      <div style={{ width: 640, margin: '0 auto', padding: '24px 0', textAlign: 'center' }}>
+        <h1 style={title(30)}>{latest ? 'Your first cut is ready' : 'Producing your video'}</h1>
+        <div style={{ ...muted, fontSize: 15.5, margin: '12px -100px 0' }}>Scene 1 is approved. Soma is generating the remaining scenes and B-roll, then assembling the video.</div>
+        <div style={{ ...card, borderRadius: 20, marginTop: 30, padding: '6px 24px', textAlign: 'left' }}>
+          {rows.map((r, i) => (
+            <div key={i} style={{ padding: '18px 0 16px', borderBottom: i < rows.length - 1 ? '1px solid #F0F0EC' : 'none' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                <span style={{ width: 38, height: 38, flexShrink: 0, borderRadius: '50%', boxSizing: 'border-box', display: 'flex', alignItems: 'center', justifyContent: 'center', background: r.state === 'done' ? '#111113' : r.state === 'running' ? '#EFEBFF' : '#F4F4F1', color: r.state === 'done' ? '#fff' : r.state === 'running' ? '#5B3DF5' : r.state === 'failed' ? '#B42318' : '#A1A1AA' }}><Icon name={r.state === 'done' ? 'check' : (['film', 'layers', 'image', 'camera', 'assemble'] as const)[i]} size={18} width={1.8} /></span>
+                <span style={{ font: '500 16px/1.3 Satoshi', flex: 1, minWidth: 0, color: r.state === 'waiting' ? '#71717A' : '#111113' }}>{r.label}</span>
+                <span style={{ font: '500 14px/1 Satoshi', flexShrink: 0, color: r.state === 'failed' ? '#B42318' : r.state === 'running' ? '#5B3DF5' : '#71717A' }}>{r.status}</span>
+              </div>
+              <div style={{ height: 4, background: '#ECECE8', margin: '14px 0 0 52px' }}><div style={{ height: '100%', width: `${Math.round((r.done / r.total) * 100)}%`, background: '#111113' }} /></div>
+              {r.error && <div style={{ margin: '8px 0 0 52px', font: '400 13px/1.45 Satoshi', color: '#B42318', display: 'flex', gap: 10, alignItems: 'center' }}>{r.error}{r.retry && <button className="secondary" disabled={v1.busy} onClick={r.retry} style={{ height: 28, padding: '0 10px', borderRadius: 8, fontSize: 12 }}>Try again</button>}</div>}
+            </div>
+          ))}
+        </div>
+        {!latest && <div style={{ font: '400 13.5px/1.5 Satoshi', color: '#71717A', marginTop: 16 }}>Production continues in the background. You can close this tab and come back.</div>}
+        {latest && <button className="primary" onClick={() => router.push(`/v1/${id}/review`)} style={{ marginTop: 24, height: 50, padding: '0 30px', borderRadius: 12, font: '500 16px/1 Satoshi' }}>Open production review</button>}
+        <div style={{ marginTop: 28, background: '#F4F0FE', border: '1px solid #D9CCFA', borderRadius: 16, padding: '16px 18px 16px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, font: '500 15.5px/1.3 Satoshi' }}>
+          Have another script ready?
+          <button className="primary" onClick={() => router.push('/video-projects/new')} style={{ height: 46, padding: '0 22px', borderRadius: 11, font: '500 15.5px/1 Satoshi', display: 'flex', alignItems: 'center', gap: 8 }}><Icon name="plus" size={16} width={2.4} />Start a new project</button>
+        </div>
+      </div>
+    </Stage>
+  );
+}

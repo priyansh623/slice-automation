@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { isDeletedProject } from '@/lib/project-deletion';
 import { db } from '@/db';
 import {
   videoProjects,
@@ -84,7 +85,7 @@ export async function GET(req: Request): Promise<NextResponse> {
         total: ex.total + 1,
         completed: ex.completed + (g.status === 'completed' ? 1 : 0),
         failed: ex.failed + (g.status === 'failed' ? 1 : 0),
-        inFlight: ex.inFlight + (g.status === 'pending' || g.status === 'processing' ? 1 : 0),
+        inFlight: ex.inFlight + (['submitting', 'pending', 'processing', 'downloading'].includes(g.status) ? 1 : 0),
         lastError: g.status === 'failed' && g.errorMessage ? g.errorMessage : ex.lastError,
         lastUpdated: Math.max(ex.lastUpdated, g.updatedAt),
       });
@@ -211,6 +212,7 @@ export async function GET(req: Request): Promise<NextResponse> {
     const creatorFeedbackCount = scenesDetail.filter((s) => s.creatorFeedback).length;
 
     return {
+      deletedByUser: isDeletedProject(p),
       id: p.id,
       name: p.name,
       userId: p.userId,

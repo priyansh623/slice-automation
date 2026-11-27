@@ -1,0 +1,148 @@
+/** Scene production and B-roll on an in-memory Postgres. The model, provider, storage and identity replacement are fakes: nothing proves real behaviour. */
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { PGlite } from '@electric-sql/pglite';
+import { drizzle, type PgliteDatabase } from 'drizzle-orm/pglite';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/db/schema.pg';
+import { migrate } from './helpers/studio-fakes';
+
+const holder = vi.hoisted(() => ({ db: undefined as unknown, answers: [] as string[], calls: [] as string[] }));
+vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder.db as Record<string | symbol, unknown>; const v = real[prop]; return typeof v === 'function' ? v.bind(real) : v; } }) }));
+vi.mock('@/services/anthropic', () => ({ callClaude: async (_p: number, message: string) => { holder.calls.push(message); return holder.answers.shift() ?? 'A prompt.'; }, encodeImageFromStorage: async () => ({}), loadConversation: async () => [], saveConversation: async () => {} }));
+vi.mock('@/lib/object-store', () => ({ getStorage: () => ({ put: async () => undefined, download: async () => Buffer.from('x'), signedReadUrl: async () => 'u' }) }));
+
+import { parsePlan, planRemaining, queueScene1, runScene1Candidates, scene1Durations, onTakeFailed, MAX_TAKE_ATTEMPTS } from '@/services/scene-production';
+import { approveScene, startProductionOnce } from '@/services/production-pipeline';
+import { applyRecommendation, moreTakes, recommendBroll, runCharacterTakePass, selectCharacterTake, type BrollDeps } from '@/services/broll-v1';
+
+const USER = '00000000-0000-4000-8000-0000000000e1';
+const SCRIPT = 'One two three. Four five six. Seven eight nine.';
+let pg: PGlite; let db: PgliteDatabase<typeof schema>; let tmp: string;
+beforeAll(async () => { pg = new PGlite(); await migrate(pg); db = drizzle(pg, { schema }); holder.db = db; tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'v1sb-')); }, 120_000);
+afterAll(async () => { await pg.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+beforeEach(async () => { holder.answers = []; holder.calls = []; await pg.exec('truncate notifications, character_broll_takes, broll_recommendations, video_overlays, character_broll_items, studio_assets, studio_packs, broll_clips, generation_batches, prompt_generation_tasks, video_generations, screen_prompt_versions, video_screens, video_projects restart identity cascade'); });
+
+async function project() {
+  const now = Date.now();
+  const [p] = await db.insert(schema.videoProjects).values({ userId: USER, name: 'p', baseImagePath: 'x.png', baseImageMediaId: 'm', originalScript: SCRIPT, skillVersion: 'v3', workflow: 'v1', breakdownApprovedAt: now, createdAt: now, updatedAt: now } as never).returning();
+  const screens = [];
+  for (const [i, d] of ['One two three.', 'Four five six.', 'Seven eight nine.'].entries()) screens.push((await db.insert(schema.videoScreens).values({ videoProjectId: p.id, screenNumber: i + 1, dialogue: d, position: i + 1, durationSeconds: 6, createdAt: now, updatedAt: now }).returning())[0]);
+  return { p, screens };
+}
+const gens = () => db.select().from(schema.videoGenerations).orderBy(schema.videoGenerations.id);
+const plan = (scenes: Array<[string, number]>) => JSON.stringify({ scenes: scenes.map(([dialogue, durationSeconds]) => ({ dialogue, durationSeconds, prompt: `prompt for ${dialogue}` })) });
+async function approveScene1(p: { id: number }, screenId: number) {
+  await runScene1Candidates(p.id);
+  const [g] = await gens();
+  await db.update(schema.videoGenerations).set({ status: 'completed', videoStoragePath: 'a.mp4' }).where(eq(schema.videoGenerations.id, g.id));
+  await approveScene(p.id, screenId, g.id);
+  await startProductionOnce(p.id, USER);
+}
+
+describe('scene production', () => {
+  it('three Scene 1 durations come from the skill lengths around its recommendation', () => {
+    expect([scene1Durations(6), scene1Durations(4), scene1Durations(10), scene1Durations(null)]).toEqual([[4, 6, 8], [4, 6, 8], [6, 8, 10], [6, 8, 10]]);
+  });
+  it('queues three independent Scene 1 takes once, selects none, and does not repeat them', async () => {
+    const { p } = await project();
+    expect([await queueScene1(p.id), await queueScene1(p.id)]).toEqual([true, false]);
+    await runScene1Candidates(p.id); await runScene1Candidates(p.id);
+    expect((await gens()).map((g) => [g.status, g.durationSeconds])).toEqual([['queued', 4], ['queued', 6], ['queued', 8]]);
+    expect(holder.calls).toHaveLength(1);
+    expect((await db.select().from(schema.videoScreens)).every((s) => !s.selectedGenerationId && !s.approvedGenerationId)).toBe(true);
+  });
+  it('after approval, one model call plans and queues every remaining scene, keeping Scene 1', async () => {
+    const { p, screens } = await project();
+    await approveScene1(p, screens[0].id);
+    expect((await db.select().from(schema.promptGenerationTasks)).map((t) => t.taskType)).toContain('plan_remaining');
+    holder.calls = []; holder.answers = [plan([['Four five six.', 4], ['Seven eight', 4], ['nine.', 4]])];
+    expect(await planRemaining(p.id)).toEqual({ scenes: 3, queued: 3 });
+    expect(await planRemaining(p.id)).toEqual({ scenes: 3, queued: 0 });
+    expect(holder.calls).toHaveLength(1);
+    const all = (await db.select().from(schema.videoScreens).orderBy(schema.videoScreens.position));
+    expect(all.map((s) => s.dialogue)).toEqual(['One two three.', 'Four five six.', 'Seven eight', 'nine.']);
+  });
+  it('refuses a plan that drops words or uses a length the skill does not have, changing nothing', async () => {
+    expect(() => parsePlan(plan([['Four five six.', 6]]), SCRIPT, 'One two three.')).toThrow('word for word');
+    expect(() => parsePlan(plan([['Four five six.', 7], ['Seven eight nine.', 6]]), SCRIPT, 'One two three.')).toThrow('does not use');
+  });
+  it('retries a provider failure up to three attempts, never an input refusal', async () => {
+    const { p, screens } = await project();
+    await runScene1Candidates(p.id);
+    await db.delete(schema.videoGenerations);
+    const [pv] = await db.select().from(schema.screenPromptVersions);
+    const now = Date.now();
+    const fail = (id: number, message: string) => db.update(schema.videoGenerations).set({ status: 'failed', errorMessage: message }).where(eq(schema.videoGenerations.id, id));
+    const [g] = await db.insert(schema.videoGenerations).values({ videoScreenId: screens[0].id, promptVersionId: pv.id, status: 'failed', errorMessage: 'internal error', durationSeconds: 6, params: { durationSeconds: 6 }, createdAt: now, updatedAt: now } as never).returning();
+    let id = g.id;
+    for (let attempt = 2; attempt <= MAX_TAKE_ATTEMPTS; attempt++) {
+      const [a, b] = await Promise.all([onTakeFailed(id), onTakeFailed(id)]);
+      expect([a.retried, b.retried].filter(Boolean)).toHaveLength(1);
+      id = (a.generationId ?? b.generationId)!;
+      await fail(id, 'internal error');
+    }
+    expect(await onTakeFailed(id)).toMatchObject({ retried: false, reason: 'attempts_used' });
+    expect(await gens()).toHaveLength(3);
+    const [bad] = await db.insert(schema.videoGenerations).values({ videoScreenId: screens[1].id, promptVersionId: pv.id, status: 'failed', errorMessage: 'blocked by safety policy', createdAt: now, updatedAt: now } as never).returning();
+    expect(await onTakeFailed(bad.id)).toMatchObject({ retried: false, reason: 'input' });
+    expect(p.id).toBeGreaterThan(0);
+  });
+});
+
+describe('B-roll', () => {
+  async function reference() {
+    const now = Date.now();
+    const [pack] = await db.insert(schema.studioPacks).values({ name: 'pack', createdBy: USER, createdAt: now, updatedAt: now } as never).returning();
+    const [asset] = await db.insert(schema.studioAssets).values({ packId: pack.id, storageKey: 'k', thumbKey: 't', originalFilename: 'f', mime: 'image/png', sizeBytes: 1, width: 1, height: 1, sha256: 's', createdBy: USER, createdAt: now, updatedAt: now } as never).returning();
+    return asset.id;
+  }
+  const jobs: string[] = [];
+  const deps = (over: Partial<BrollDeps> = {}): BrollDeps => ({
+    replacer: { name: 'fake', replace: async () => ({ image: Buffer.from('i'), contentType: 'image/png' }) }, now: () => Date.now(), store: async (_p, id) => `take-${id}.mp4`,
+    provider: { uploadReferenceImage: async () => ({ mediaGenerationId: 'ref' }), submitGeneration: async (x: { model: string; aspectRatio: string }) => { jobs.push(`${x.model} ${x.aspectRatio}`); return { jobId: `j${jobs.length}` }; }, pollJob: async () => ({ status: 'completed' as const, videoUrl: 'https://x/v' }), downloadVideo: async () => ({ tempPath: path.join(tmp, 'v'), contentType: 'video/mp4' }) } as never, ...over,
+  });
+
+  it('with no skill registered nothing is recommended; a missing asset is left empty', async () => {
+    const { p } = await project();
+    expect(await recommendBroll(p.id, USER)).toEqual({ applied: 0, skill: false });
+    expect((await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'generic', assetId: 999, startMs: 0, durationMs: 3000 })).status).toBe('missing');
+    expect((await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'character', assetId: 999, startMs: 0, durationMs: 3000 })).status).toBe('missing');
+    expect(await db.select().from(schema.videoOverlays)).toEqual([]);
+  });
+  it('makes three character takes once; places the first; another choice replaces it only when selected; more can be asked for', async () => {
+    jobs.length = 0;
+    const { p } = await project();
+    const asset = await reference();
+    const rec = { sceneNumber: 2, kind: 'character' as const, assetId: asset, startMs: 0, durationMs: 4000 };
+    const a = await applyRecommendation(p.id, USER, rec);
+    expect((await applyRecommendation(p.id, USER, rec)).status).toBe('duplicate');
+    await runCharacterTakePass(deps()); await runCharacterTakePass({ ...deps(), now: () => Date.now() + 120_000 });
+    const takes = await db.select().from(schema.characterBrollTakes).orderBy(schema.characterBrollTakes.takeNumber);
+    expect(takes.map((t) => t.status)).toEqual(['completed', 'completed', 'completed']);
+    expect(jobs).toEqual(['omni-flash-1.2 portrait', 'omni-flash-1.2 portrait', 'omni-flash-1.2 portrait']);
+    const overlays = () => db.select().from(schema.videoOverlays);
+    expect(await overlays()).toHaveLength(1);
+    const first = (await db.select().from(schema.brollRecommendations))[0].selectedTakeId;
+    expect(first).toBe(takes[0].id);
+    expect(await selectCharacterTake(p.id, USER, takes[2].id)).toMatchObject({ changed: true });
+    expect(await overlays()).toHaveLength(1);
+    expect(await moreTakes(p.id, a.recommendationId!)).toEqual({ added: 3 });
+    expect(await moreTakes(p.id, a.recommendationId!)).toEqual({ added: 0 });
+    expect(await db.select().from(schema.characterBrollTakes)).toHaveLength(6);
+  });
+  it('with no identity provider nothing is sent; a failing one gives up after three tries and reports it', async () => {
+    jobs.length = 0;
+    const { p } = await project();
+    await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'character', assetId: await reference(), startMs: 0, durationMs: 4000 });
+    await runCharacterTakePass(deps({ replacer: null }));
+    expect(jobs).toEqual([]);
+    const broken = deps({ replacer: { name: 'broken', replace: async () => { throw new Error('no face found'); } } });
+    for (let i = 0; i < 4; i++) await runCharacterTakePass(broken);
+    expect((await db.select().from(schema.brollRecommendations))[0]).toMatchObject({ status: 'failed', identityAttempts: 3 });
+    expect(jobs).toEqual([]);
+    expect((await db.select().from(schema.notifications)).map((n) => n.type)).toEqual(['take_failed']);
+  });
+});

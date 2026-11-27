@@ -11,6 +11,7 @@
  * notes is never modified.
  * Safe to re-run: existing associations are left as they are.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as path from 'node:path';
 import dotenv from 'dotenv';
 dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });

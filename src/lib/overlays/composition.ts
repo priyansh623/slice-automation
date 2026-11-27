@@ -17,7 +17,8 @@ export async function loadComposition(projectId: number) {
   const gens = screenIds.length ? await db.select().from(videoGenerations).where(inArray(videoGenerations.videoScreenId, screenIds)).orderBy(desc(videoGenerations.id)) : [];
   const chosen = new Map<number, (typeof gens)[number]>();
   for (const s of screens) {
-    const pick = (s.approvedGenerationId ? gens.find((g) => g.id === s.approvedGenerationId) : undefined) ?? gens.find((g) => g.videoScreenId === s.id && g.status === 'completed' && g.videoStoragePath);
+    const wanted = s.selectedGenerationId ?? s.approvedGenerationId;
+    const pick = (wanted ? gens.find((g) => g.id === wanted) : undefined) ?? gens.find((g) => g.videoScreenId === s.id && g.status === 'completed' && g.videoStoragePath);
     if (pick) chosen.set(s.id, pick);
   }
   const { overlays, scenes: spans, totalMs, limit } = await listOverlays(projectId);

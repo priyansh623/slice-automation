@@ -237,14 +237,16 @@ describe('failure messages and the loop', () => {
     delete process.env.STUDIO_ANALYSIS_CONCURRENCY;
   });
 
-  it('is independent of the video loop: it starts outside tick() and the video tick never runs Studio work', () => {
+  it('is independent of the video, prompt and compile loops: Studio and B-roll start on their own and those loops never run their work', () => {
     const index = fs.readFileSync(path.join(ROOT, 'src/worker/index.ts'), 'utf8');
-    const tick = index.slice(index.indexOf('async function tick()'), index.indexOf('export async function processPromptTasks'));
-    expect(tick).not.toMatch(/studio/i);
-    expect(index).toMatch(/startStudioWorker\(\);[\s\S]*?void runBrollLoop\(\);\s*\n\s*await runLoop\(\)/);   // Studio, then the B-roll loop, both outside tick()
-    // Library clips and Character videos have their own loop with a time limit per pass, and are not run by the Flow tick.
-    expect(tick).not.toMatch(/processCharacterClips|processOverlayIngest/);
-    const broll = index.slice(index.indexOf('async function runBrollLoop'), index.indexOf('async function tick()'));
+    const loops = index.slice(index.indexOf('const runPromptLoop'), index.indexOf('async function runBrollLoop'));
+    expect(loops).toMatch(/runVideoPass/);
+    expect(loops).not.toMatch(/studio/i);
+    expect(loops).not.toMatch(/processCharacterClips|processOverlayIngest/);
+    // Studio and the B-roll loop are started by main(), each outside the loops above (and only when their role is requested).
+    expect(index).toMatch(/if \(roles\.includes\('studio'\)\) startStudioWorker\(\);\s*\n\s*if \(roles\.includes\('broll'\)\) void runBrollLoop\(\);/);
+    // Library clips and Character videos have their own loop with a time limit per pass.
+    const broll = index.slice(index.indexOf('async function runBrollLoop'), index.indexOf('const PROMPT_CONCURRENCY'));
     expect(broll).toMatch(/withTimeout\(processOverlayIngest\(\)/); expect(broll).toMatch(/withTimeout\(processCharacterClips\(\)/);
     const studio = fs.readFileSync(path.join(ROOT, 'src/worker/studio.ts'), 'utf8');
     expect(studio).not.toMatch(/from '\.\/index'|from '\.\/compilation'/);

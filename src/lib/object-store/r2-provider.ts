@@ -16,15 +16,20 @@ export interface R2Config {
   accessKeyId: string;
   secretAccessKey: string;
   buckets: Record<BucketName, string>;
+  /**
+   * Isolation in a shared bucket: everything this process writes or deletes is under this prefix, so objects outside it cannot be changed. Reads look
+   * under the prefix first and then at the plain key. Keys stored in the database stay unprefixed. Unset (production) changes nothing.
+   */
+  keyPrefix?: string;
   /** Override for tests; defaults to https://<accountId>.r2.cloudflarestorage.com */
   endpoint?: string;
 }
 
 /** Returns null unless every R2 variable is set, so R2 stays completely off until it is configured. */
 export function r2ConfigFromEnv(env: NodeJS.ProcessEnv = process.env): R2Config | null {
-  const { R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_VIDEOS, R2_BUCKET_UPLOADS } = env;
+  const { R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_VIDEOS, R2_BUCKET_UPLOADS, R2_KEY_PREFIX } = env;
   if (!R2_ACCOUNT_ID || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY || !R2_BUCKET_VIDEOS || !R2_BUCKET_UPLOADS) return null;
-  return { accountId: R2_ACCOUNT_ID, accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY, buckets: { videos: R2_BUCKET_VIDEOS, uploads: R2_BUCKET_UPLOADS } };
+  return { accountId: R2_ACCOUNT_ID, accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY, buckets: { videos: R2_BUCKET_VIDEOS, uploads: R2_BUCKET_UPLOADS }, ...(R2_KEY_PREFIX ? { keyPrefix: R2_KEY_PREFIX } : {}) };
 }
 
 const statusOf = (e: unknown): number | undefined => (e as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
@@ -55,11 +60,21 @@ export class R2Provider implements StorageProvider {
     return this.config.buckets[bucket];
   }
 
+  /** Where a write or delete goes. */
+  private own(key: string): string { return `${this.config.keyPrefix ?? ''}${key}`; }
+
+  /** Where a read goes: this installation's own object if there is one, otherwise the existing object (read only). */
+  private async toRead(bucket: BucketName, key: string): Promise<string> {
+    if (!this.config.keyPrefix) return key;
+    try { await this.client.send(new HeadObjectCommand({ Bucket: this.bucketOf(bucket), Key: this.own(key) })); return this.own(key); }
+    catch (e) { if (isMissing(e)) return key; throw e; }
+  }
+
   async put(bucket: BucketName, key: string, body: Buffer, opts: PutOptions): Promise<void> {
     try {
       await this.client.send(new PutObjectCommand({
         Bucket: this.bucketOf(bucket),
-        Key: key,
+        Key: this.own(key),
         Body: body,
         ContentType: opts.contentType,
         ContentLength: body.length,
@@ -74,7 +89,7 @@ export class R2Provider implements StorageProvider {
 
   async download(bucket: BucketName, key: string): Promise<Buffer> {
     try {
-      const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucketOf(bucket), Key: key }));
+      const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucketOf(bucket), Key: await this.toRead(bucket, key) }));
       if (!res.Body) throw new ObjectNotFoundError(bucket, key);
       return Buffer.from(await res.Body.transformToByteArray());
     } catch (e) {
@@ -86,7 +101,7 @@ export class R2Provider implements StorageProvider {
 
   async head(bucket: BucketName, key: string): Promise<ObjectInfo | null> {
     try {
-      const res = await this.client.send(new HeadObjectCommand({ Bucket: this.bucketOf(bucket), Key: key }));
+      const res = await this.client.send(new HeadObjectCommand({ Bucket: this.bucketOf(bucket), Key: await this.toRead(bucket, key) }));
       return { size: res.ContentLength ?? 0, contentType: res.ContentType ?? null, etag: res.ETag ? res.ETag.replace(/"/g, '') : null };
     } catch (e) {
       if (isMissing(e)) return null;
@@ -102,7 +117,7 @@ export class R2Provider implements StorageProvider {
   async hashObject(bucket: BucketName, key: string, signal?: AbortSignal): Promise<{ sha256: string; size: number }> {
     let res;
     try {
-      res = await this.client.send(new GetObjectCommand({ Bucket: this.bucketOf(bucket), Key: key }), { abortSignal: signal });
+      res = await this.client.send(new GetObjectCommand({ Bucket: this.bucketOf(bucket), Key: await this.toRead(bucket, key) }), { abortSignal: signal });
     } catch (e) {
       if (isMissing(e)) throw new ObjectNotFoundError(bucket, key);
       throw new Error(`Failed to read ${bucket}/${key} from R2: ${(e as Error).message}`);
@@ -119,7 +134,7 @@ export class R2Provider implements StorageProvider {
 
   /** Presigning is a local computation: no network call, and it does not check that the object exists. */
   async signedReadUrl(bucket: BucketName, key: string, expiresInSeconds: number): Promise<string | null> {
-    return getSignedUrl(this.client, new GetObjectCommand({ Bucket: this.bucketOf(bucket), Key: key }), { expiresIn: expiresInSeconds });
+    return getSignedUrl(this.client, new GetObjectCommand({ Bucket: this.bucketOf(bucket), Key: await this.toRead(bucket, key) }), { expiresIn: expiresInSeconds });
   }
 
   async signedReadUrls(bucket: BucketName, keys: string[], expiresInSeconds: number): Promise<Map<string, string>> {
@@ -131,7 +146,7 @@ export class R2Provider implements StorageProvider {
   async signedUpload(bucket: BucketName, key: string, contentType: string, expiresInSeconds: number): Promise<SignedUpload> {
     const url = await getSignedUrl(
       this.presignClient,
-      new PutObjectCommand({ Bucket: this.bucketOf(bucket), Key: key, ContentType: contentType }),
+      new PutObjectCommand({ Bucket: this.bucketOf(bucket), Key: this.own(key), ContentType: contentType }),
       { expiresIn: expiresInSeconds, signableHeaders: new Set(['content-type']) },
     );
     return { url, method: 'PUT', headers: { 'Content-Type': contentType } };
@@ -145,7 +160,7 @@ export class R2Provider implements StorageProvider {
   async signedSizedUpload(bucket: BucketName, key: string, contentType: string, contentLength: number, expiresInSeconds: number): Promise<SignedUpload> {
     const url = await getSignedUrl(
       this.presignClient,
-      new PutObjectCommand({ Bucket: this.bucketOf(bucket), Key: key, ContentType: contentType, ContentLength: contentLength }),
+      new PutObjectCommand({ Bucket: this.bucketOf(bucket), Key: this.own(key), ContentType: contentType, ContentLength: contentLength }),
       { expiresIn: expiresInSeconds, signableHeaders: new Set(['content-type', 'content-length']) },
     );
     return { url, method: 'PUT', headers: { 'Content-Type': contentType } };
@@ -171,7 +186,7 @@ export class R2Provider implements StorageProvider {
 
   async delete(bucket: BucketName, key: string): Promise<void> {
     try {
-      await this.client.send(new DeleteObjectCommand({ Bucket: this.bucketOf(bucket), Key: key }));
+      await this.client.send(new DeleteObjectCommand({ Bucket: this.bucketOf(bucket), Key: this.own(key) }));
     } catch (e) {
       throw new Error(`Failed to delete ${bucket}/${key} from R2: ${(e as Error).message}`);
     }
