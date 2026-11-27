@@ -94,6 +94,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [pack, setPack] = useState<number | null>(null);
   const [packs, setPacks] = useState<Array<{ id: number; name: string; count: number }>>([]);
   const [count, setCount] = useState(3);
+  const [scenesPicked, setScenesPicked] = useState<number[]>([]);
   const [takeUrls, setTakeUrls] = useState<Record<number, string>>({});
   const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | { reference: Reference } | null>(null);
   const [message, setMessage] = useState('');
@@ -113,8 +114,9 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
 
   const mine = recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId);
   // Character takes made for this script fill a place of their own; they cannot replace another clip.
-  const character = filter !== 'Recommended' || picking.replace ? [] : mine.flatMap((r) => r.takes.filter((t) => t.status === 'completed'));
-  const generic = filter === 'Character' ? [] : filter === 'Recommended' ? clips.filter((c) => c.note) : clips;
+  const replacingCharacter = picking.replace?.kind === 'character';
+  const character = filter !== 'Recommended' || (picking.replace && !replacingCharacter) ? [] : mine.flatMap((r) => r.takes.filter((t) => t.status === 'completed'));
+  const generic = filter === 'Character' || replacingCharacter ? [] : filter === 'Recommended' ? clips.filter((c) => c.note) : clips;
   const choose = (f: File | undefined) => {
     if (!f) return;
     setPending(f); setMessage('');
@@ -135,16 +137,25 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const loadReferences = (n: number, packId = pack) => api.characterLibrary(id, n, packId).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); if (r.packs) setPacks(r.packs); }).catch((e) => setMessage(e.message));
   useEffect(() => { if (filter === 'Character' && !references) void loadReferences(1); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
   const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
-  const credits = count * (seconds <= 10 ? seconds * 3 : seconds * 6);
-  // The pop-up closes and nothing is drawn on the timeline until a video exists; the first finished one is placed on the scene.
-  const create = (assetId: number) => {
-    if (!window.confirm(`Make ${count} ${count === 1 ? 'video' : 'videos'} (about ${credits} credits)? It appears on Scene ${scene.sceneNumber} when ready.`)) return;
-    let status = '';
-    void v1.run(async () => { status = (await api.addCharacterBroll(id, { sceneNumber: scene.sceneNumber, assetId, startMs: picking.startMs, durationMs: picking.durationMs, takes: count })).status; }).then((ok) => {
+  const total = count * scenesPicked.length;
+  const credits = total * (seconds <= 10 ? seconds * 3 : seconds * 6);
+  // The pop-up closes and nothing is drawn on the timeline until a video exists; the first finished one is placed, the others are options for that spot.
+  const create = () => {
+    const from = scenesPicked.length > 1 ? ` from ${scenesPicked.length} scene images` : '';
+    if (!window.confirm(`Make ${total} ${total === 1 ? 'video' : 'videos'}${from} (about ${credits} credits)? They appear on Scene ${scene.sceneNumber} when ready.`)) return;
+    let made = 0;
+    void v1.run(async () => {
+      for (const assetId of scenesPicked) if ((await api.addCharacterBroll(id, { sceneNumber: scene.sceneNumber, assetId, startMs: picking.startMs, durationMs: picking.durationMs, takes: count })).status !== 'duplicate') made++;
+    }).then((ok) => {
       if (!ok) return;
-      if (status === 'duplicate') setMessage('This scene image is already being used at this spot. Its videos are under Recommended.');
+      if (!made) setMessage('These scene images are already being used at this spot. Their videos are under Recommended.');
       else onClose();
     });
+  };
+  const toggleScene = (a: Reference) => {
+    const on = scenesPicked.includes(a.id);
+    setScenesPicked(on ? scenesPicked.filter((x) => x !== a.id) : [...scenesPicked, a.id]);
+    setChosen(on ? null : { reference: a });
   };
   const pickCategory = (next: number | null) => { setLibraryCategory(next); setPage(1); setClips([]); setChosen(null); };
   const pickPack = (next: number | null) => { setPack(next); setReferences([]); setReferencePage(0); setChosen(null); void loadReferences(1, next); };
@@ -208,7 +219,8 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
             </button>
           ))}
           {filter === 'Character' && (references ?? []).map((a) => (
-            <button key={`r${a.id}`} aria-label={a.originalFilename ?? `Reference ${a.id}`} onClick={() => setChosen({ reference: a })} style={{ border: 'none', background: 'none', padding: 0, ...outline(reference?.id === a.id) }}>
+            <button key={`r${a.id}`} aria-label={a.originalFilename ?? `Reference ${a.id}`} aria-pressed={scenesPicked.includes(a.id)} onClick={() => toggleScene(a)} style={{ position: 'relative', border: 'none', background: 'none', padding: 0, ...outline(scenesPicked.includes(a.id)) }}>
+              {scenesPicked.includes(a.id) && <span aria-hidden style={{ position: 'absolute', top: 10, right: 6, zIndex: 1, width: 20, height: 20, borderRadius: '50%', background: '#5B3DF5', color: '#fff', font: '500 12px/20px Satoshi', textAlign: 'center' }}>{scenesPicked.indexOf(a.id) + 1}</span>}
               <div style={{ aspectRatio: '9 / 16', borderTop: `4px solid ${COLOR.character}`, background: a.thumbUrl ? `#ECECE8 url('${a.thumbUrl}') center/cover` : '#ECECE8' }} />
             </button>
           ))}
@@ -231,13 +243,13 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
             {scene.durationMs > picking.startMs + picking.durationMs && <span style={{ flex: Math.max(scene.durationMs - picking.startMs - picking.durationMs, 900), background: '#E4E4DE', overflow: 'hidden' }}>Original</span>}
           </div>
           {filter === 'Character' ? <>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ font: '500 13.5px/1.3 Satoshi' }}>How many videos?</span>
-              <div style={{ display: 'flex', background: '#ECECE8', borderRadius: 10, padding: 3, gap: 2 }}>
-                {[1, 2, 3].map((n) => <button key={n} aria-pressed={count === n} onClick={() => setCount(n)} style={{ width: 32, height: 28, border: 'none', borderRadius: 7, background: count === n ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{n}</button>)}
-              </div>
-            </div>
-            <button className="primary" disabled={v1.busy || !reference || !available || !!picking.replace} onClick={() => create(reference!.id)} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>Make with my character</button>
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, font: '500 13.5px/1.3 Satoshi' }}>Videos per scene
+              <select value={count} onChange={(e) => setCount(Number(e.target.value))} style={{ height: 34, border: '1px solid #E2E2DD', borderRadius: 8, background: '#fff', font: '500 13.5px/1 Satoshi', padding: '0 8px' }}>
+                {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </label>
+            <div style={{ font: '400 12.5px/1.3 Satoshi', color: '#71717A' }}>{scenesPicked.length ? `${scenesPicked.length} ${scenesPicked.length === 1 ? 'scene' : 'scenes'} picked · ${total} ${total === 1 ? 'video' : 'videos'}` : 'Pick one or more scene images.'}</div>
+            <button className="primary" disabled={v1.busy || !scenesPicked.length || !available || !!picking.replace} onClick={create} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>Make with my character</button>
             {(picking.replace || !available) && <div style={{ ...hint, fontSize: 12.5, textAlign: 'center' }}>{picking.replace ? 'To add Character B-roll, use Add another or Add B-roll here.' : 'Character B-roll generation is not connected.'}</div>}
           </> : <button className="primary" disabled={v1.busy || !chosen} onClick={() => { if (!chosen || 'reference' in chosen) return; if ('clip' in chosen) onUse(chosen.clip, scene); else onCharacter(chosen.takeId, scene); }} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>{picking.replace ? 'Use this B-roll' : 'Add this B-roll'}</button>}
         </div>

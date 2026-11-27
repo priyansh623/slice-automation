@@ -95,8 +95,8 @@ describe('scene production', () => {
 describe('B-roll', () => {
   async function reference() {
     const now = Date.now();
-    const [pack] = await db.insert(schema.studioPacks).values({ name: 'pack', createdBy: USER, createdAt: now, updatedAt: now } as never).returning();
-    const [asset] = await db.insert(schema.studioAssets).values({ packId: pack.id, storageKey: 'k', thumbKey: 't', originalFilename: 'f', mime: 'image/png', sizeBytes: 1, width: 1, height: 1, sha256: 's', createdBy: USER, createdAt: now, updatedAt: now } as never).returning();
+    const [pack] = await db.insert(schema.studioPacks).values({ name: `pack-${now}-${Math.random()}`, createdBy: USER, createdAt: now, updatedAt: now } as never).returning();
+    const [asset] = await db.insert(schema.studioAssets).values({ packId: pack.id, storageKey: `k-${pack.id}`, thumbKey: `t-${pack.id}`, originalFilename: 'f', mime: 'image/png', sizeBytes: 1, width: 1, height: 1, sha256: `s-${pack.id}`, createdBy: USER, createdAt: now, updatedAt: now } as never).returning();
     return asset.id;
   }
   const jobs: string[] = [];
@@ -121,6 +121,21 @@ describe('B-roll', () => {
     expect(made).toHaveLength(1);
     expect((await db.select().from(schema.characterBrollTakes)).length - before).toBe(1);
     expect((await db.select().from(schema.videoOverlays)).filter((o) => o.videoProjectId === p.id)).toEqual([]);
+    await db.delete(schema.characterBrollTakes);
+  });
+  it('keeps options from several scene images for one spot, and any of them can be swapped in', async () => {
+    const { p } = await project();
+    const first = await reference(); const second = await reference();
+    for (const assetId of [first, second]) await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'character', assetId, startMs: 0, durationMs: 4000 }, 1);
+    await runCharacterTakePass(deps()); await runCharacterTakePass({ ...deps(), now: () => Date.now() + 120_000 }); await runCharacterTakePass({ ...deps(), now: () => Date.now() + 240_000 });
+    const shown = async () => (await db.select().from(schema.videoOverlays)).filter((o) => o.videoProjectId === p.id);
+    expect(await shown()).toHaveLength(1);
+    const recs = (await db.select().from(schema.brollRecommendations)).filter((r) => r.videoProjectId === p.id);
+    const other = recs.find((r) => !r.overlayId)!;
+    const [take] = (await db.select().from(schema.characterBrollTakes)).filter((x) => x.recommendationId === other.id);
+    expect(await selectCharacterTake(p.id, USER, take.id, { replaceSameSpot: true })).toMatchObject({ changed: true });
+    expect(await shown()).toMatchObject([{ assetStoragePath: take.storagePath ?? `take-${take.id}.mp4`, characterItemId: other.characterItemId }]);
+    expect((await db.select().from(schema.brollRecommendations)).filter((r) => r.videoProjectId === p.id && r.overlayId)).toHaveLength(1);
     await db.delete(schema.characterBrollTakes);
   });
   it('makes three character takes once; places the first; another choice replaces it only when selected; more can be asked for', async () => {

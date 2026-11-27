@@ -35,7 +35,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   const g = await guard(params); if (g instanceof NextResponse) return g;
   const body = (await req.json().catch(() => ({}))) as { select?: unknown; more?: unknown; create?: { sceneNumber?: number; assetId?: number; startMs?: number; durationMs?: number; action?: string; takes?: number } };
   try {
-    if (Number.isInteger(body.select)) return NextResponse.json(await selectCharacterTake(g.projectId, g.userId, body.select as number));
+    if (Number.isInteger(body.select)) {
+      // A person choosing a take: it replaces another option in the same spot.
+      const chosen = await selectCharacterTake(g.projectId, g.userId, body.select as number, { replaceSameSpot: true });
+      if (!chosen.overlayId) return NextResponse.json({ error: 'There is no free space where this take was made to go. Remove the clip there first.' }, { status: 409 });
+      return NextResponse.json(chosen);
+    }
     // A person adding character B-roll: the same record a skill recommendation makes (reference image as template).
     const c = body.create;
     if (c && Number.isInteger(c.sceneNumber) && Number.isInteger(c.assetId)) {

@@ -22,6 +22,8 @@ import { SubmissionOutcomeUnknownError, RateLimitError } from '@/providers/useap
 import { notify } from '@/services/first-cut';
 
 export const CHARACTER_TAKES = 3;
+/** The most videos one request for one scene image may ask for (every one is paid). */
+export const MAX_CHARACTER_TAKES = 10;
 export const MAX_BROLL_ATTEMPTS = 3;
 const clampSeconds = (ms: number) => Math.min(15, Math.max(3, Math.round(ms / 1000)));
 
@@ -50,7 +52,7 @@ export async function applyRecommendation(projectId: number, userId: string, r: 
   if (!template || template.archivedAt) return set('missing', 'The recommended reference is not in the repository. No new scene is made.', { identityStatus: null });
   const [item] = await db.insert(characterBrollItems).values({ videoProjectId: projectId, studioAssetId: template.id, intendedAction: r.action ?? '', clipProvider: 'v1-omni', createdBy: userId, createdAt: now, updatedAt: now } as never).returning({ id: characterBrollItems.id });
   const seconds = clampSeconds(rec.durationMs);
-  const count = Math.min(CHARACTER_TAKES, Math.max(1, Math.trunc(takeCount) || CHARACTER_TAKES));
+  const count = Math.min(MAX_CHARACTER_TAKES, Math.max(1, Math.trunc(takeCount) || CHARACTER_TAKES));
   await db.insert(characterBrollTakes).values(Array.from({ length: count }, (_, i) => ({ recommendationId: rec.id, takeNumber: i + 1, durationSeconds: seconds, model: flowModel(), createdAt: now, updatedAt: now })));
   return set('generating', null, { characterItemId: item.id });
 }
@@ -87,16 +89,25 @@ export async function moreTakes(projectId: number, recommendationId: number): Pr
  * Puts a finished take on the timeline. The B-roll already there stays until this call; choosing another later swaps the clip in the same place.
  * Muted: overlay audio is never used.
  */
-export async function selectCharacterTake(projectId: number, userId: string, takeId: number): Promise<{ overlayId: number | null; changed: boolean }> {
+export async function selectCharacterTake(projectId: number, userId: string, takeId: number, opts: { replaceSameSpot?: boolean } = {}): Promise<{ overlayId: number | null; changed: boolean }> {
   return db.transaction(async (tx) => {
     await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
     const [take] = await tx.select().from(characterBrollTakes).where(eq(characterBrollTakes.id, takeId)).limit(1);
     const [rec] = take ? await tx.select().from(brollRecommendations).where(and(eq(brollRecommendations.id, take.recommendationId), eq(brollRecommendations.videoProjectId, projectId))).limit(1) : [];
     if (!take || !rec || take.status !== 'completed' || !take.storagePath) throw Object.assign(new Error('That take is not a finished video of this project.'), { status: 404 });
-    if (rec.selectedTakeId === take.id) return { overlayId: rec.overlayId, changed: false };
+    if (rec.selectedTakeId === take.id && rec.overlayId) return { overlayId: rec.overlayId, changed: false };
     const now = Date.now();
     await tx.update(characterBrollItems).set({ clipStatus: 'ready', clipStoragePath: take.storagePath, clipDurationMs: take.durationSeconds * 1000, clipWidth: 720, clipHeight: 1280, updatedAt: now }).where(eq(characterBrollItems.id, rec.characterItemId!));
     let overlayId = rec.overlayId;
+    // Another option made for the same spot may be in it: choosing this one takes its place.
+    if (!overlayId && opts.replaceSameSpot) {
+      const [there] = await tx.select().from(videoOverlays).where(and(eq(videoOverlays.videoProjectId, projectId), eq(videoOverlays.kind, 'character'), eq(videoOverlays.anchorScreenId, rec.videoScreenId), eq(videoOverlays.startOffsetMs, rec.startOffsetMs))).limit(1);
+      if (there) {
+        overlayId = there.id;
+        await tx.update(brollRecommendations).set({ overlayId: null, status: 'ready', updatedAt: now }).where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.overlayId, there.id)));
+        await tx.update(videoOverlays).set({ characterItemId: rec.characterItemId!, durationMs: Math.min(there.durationMs, take.durationSeconds * 1000) }).where(eq(videoOverlays.id, there.id));
+      }
+    }
     if (overlayId) {
       await tx.update(videoOverlays).set({ status: 'ready', assetStoragePath: take.storagePath, assetDurationMs: take.durationSeconds * 1000, errorMessage: null, claimedAt: null, updatedAt: now }).where(eq(videoOverlays.id, overlayId));
     } else {

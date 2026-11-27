@@ -88,7 +88,7 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
                   {o && o.status !== 'ready' && <span style={{ font: '400 13px/1 Satoshi', color: o.status === 'failed' ? '#B42318' : '#71717A' }}>{o.status === 'failed' ? o.errorMessage ?? 'Failed' : 'Preparing'}</span>}
                 </div>
                 {o ? <>
-                  <button className="secondary" disabled={v1.busy || o.kind === 'character'} onClick={() => setPicking({ sceneId: seg.scene.screenId, startMs: seg.startMs, durationMs: seg.durationMs, replace: o })} style={btn}>Replace</button>
+                  <button className="secondary" disabled={v1.busy} onClick={() => setPicking({ sceneId: seg.scene.screenId, startMs: seg.startMs, durationMs: seg.durationMs, replace: o })} style={btn}>Replace</button>
                   <div style={group}>
                     <button aria-label="Shorter" disabled={v1.busy || !does!.shorter} onClick={does!.shorter} style={mini}>−</button>
                     <span style={{ font: '500 14px/1 Satoshi', minWidth: 36, textAlign: 'center' }}>{Math.round(o.durationMs / 100) / 10}s</span>
