@@ -43,7 +43,7 @@ if (first !== '--inner') {
   if (missing.length) console.log(`[connected] missing: ${missing.join(', ')}`);
   if (second === 'verify') { Object.assign(process.env, env); await import('./verify.mjs'); }
   else {
-    const cmd = second === 'validate-omni' ? ['node_modules/.bin/tsx', ['local/validate-omni.ts', ...process.argv.slice(4)]] : second === 'worker' ? ['node_modules/.bin/tsx', ['src/worker/index.ts']] : ['node_modules/.bin/next', ['dev', '--hostname', '127.0.0.1', '--port', '3100']];
+    const cmd = second === 'r2-get' ? ['node_modules/.bin/tsx', ['local/r2-get.ts', ...process.argv.slice(4)]] : second === 'r2-check' ? ['node_modules/.bin/tsx', ['local/r2-check.ts']] : second === 'validate-omni' ? ['node_modules/.bin/tsx', ['local/validate-omni.ts', ...process.argv.slice(4)]] : second === 'worker' ? ['node_modules/.bin/tsx', ['src/worker/index.ts']] : ['node_modules/.bin/next', ['dev', '--hostname', '127.0.0.1', '--port', '3100']];
     const p = spawn(cmd[0], cmd[1], { cwd: V1, env, stdio: 'inherit' });
     for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => p.kill(s));
     p.on('exit', (code) => process.exit(code ?? 1));

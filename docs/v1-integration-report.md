@@ -61,3 +61,10 @@ Spend: 66 Google Flow credits (3,347 to 3,281); joining cost none. 3 Claude requ
 **Quality problem: a hard jump at the scene join.** Scene 1 ends closer in, arms resting on the table; Scene 2 restarts from the reference photo (wider, hand on chin), because every scene is generated from the same image. The 6 and 8 s takes also drift closer during the clip, and the laptop logo is missing in some frames.
 Not verified: speech, lip sync, voice match between scenes (needs listening).
 Not covered: R2 (outputs are stored locally), Character B-roll, Nano Banana Pro, B-roll recommendations, silence removal, regeneration and B-roll overlays with real media.
+
+## R2 and libraries connected
+R2 values added by the owner to `local/secrets.env`. Write, read and delete under `v1-local/` work in both buckets. Records copied read-only from the main database with `local/copy-libraries.mjs`: 9 packs, 55 scene images, 105 B-roll clips (98 visible), 49 categories, 215 storage records. Files stay where they are in R2. Both load in the app. Not tested: browser video upload to R2, Nano Banana Pro.
+
+## Character B-roll, first real run (approved: one video)
+Scene image `8/showing_credit_card`, character `1/main_image`. Nano Banana Pro replaced the face and hair and kept the scene, pose, clothes and card (`v1-character-compare.jpg`); no credits charged. One 3 s Omni video: 9 credits (3,281 to 3,272), stored under `v1-local/`, placed on Scene 1's timeline. The app normally makes three takes; two were removed for this test.
+Not done: applying it into a new assembled video.

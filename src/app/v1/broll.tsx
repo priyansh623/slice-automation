@@ -83,6 +83,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [more, setMore] = useState(false);
   const [recs, setRecs] = useState<Recommendation[]>([]);
   const [available, setAvailable] = useState(false);
+  const [referencePage, setReferencePage] = useState(0);   // 0 = no more to load
   const [references, setReferences] = useState<Array<{ id: number; thumbUrl?: string | null; originalFilename?: string }> | null>(null);
   const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | null>(null);
   const [message, setMessage] = useState('');
@@ -112,8 +113,9 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const generate = () => {
     if (!available) { setMessage('Character B-roll generation is not connected yet. Nothing was generated or charged.'); return; }
     setMessage('');
-    api.characterLibrary(id, 1).then((r) => setReferences(r.assets)).catch((e) => setMessage(e.message));
+    loadReferences(1);
   };
+  const loadReferences = (n: number) => api.characterLibrary(id, n).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); }).catch((e) => setMessage(e.message));
   const create = (assetId: number) => {
     const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
     if (!window.confirm(`This is paid: one character image, then three ${seconds}-second videos. Start?`)) return;
@@ -139,7 +141,8 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
           <div style={{ font: '500 13.5px/1.4 Satoshi', marginBottom: 8, display: 'flex', justifyContent: 'space-between' }}>Choose a reference scene for your character<button className="secondary" onClick={() => setReferences(null)} style={{ ...small, height: 28 }}>Cancel</button></div>
           <div style={{ display: 'flex', gap: 10, overflowX: 'auto' }}>
             {references.length === 0 && <span style={{ font: '400 13px/1.4 Satoshi', color: '#71717A' }}>The reference repository is empty.</span>}
-            {references.map((a) => <button key={a.id} aria-label={a.originalFilename ?? `Reference ${a.id}`} disabled={v1.busy} onClick={() => create(a.id)} style={{ width: 72, height: 128, border: 'none', padding: 0, background: a.thumbUrl ? `#ECECE8 url('${a.thumbUrl}') center/cover` : '#ECECE8' }} />)}
+            {references.map((a) => <button key={a.id} aria-label={a.originalFilename ?? `Reference ${a.id}`} disabled={v1.busy} onClick={() => create(a.id)} style={{ width: 72, height: 128, flexShrink: 0, border: 'none', padding: 0, background: a.thumbUrl ? `#ECECE8 url('${a.thumbUrl}') center/cover` : '#ECECE8' }} />)}
+            {referencePage > 0 && <button className="secondary" onClick={() => void loadReferences(referencePage)} style={{ ...small, height: 128 }}>More</button>}
           </div>
         </div>
       )}
