@@ -20,6 +20,7 @@ export interface Take { generationId: number; durationSeconds: number | null; st
 export interface Overlay { id: number; kind: 'generic' | 'character'; title: string; anchorScreenId: number; startOffsetMs: number; durationMs: number; sourceStartMs: number; status: string; errorMessage: string | null }
 export interface Composition { scenes: Array<{ screenId: number; sceneNumber: number; durationMs: number; startMs: number; clipUrl: string | null }>; overlays: Array<Overlay & { startMs: number | null; endMs: number | null; assetUrl: string | null }>; totalMs: number }
 export interface PendingChange { screenId: number; sceneNumber: number; promptVersionId: number; promptVersion: number; durationSeconds: number }
+export interface LibraryCategory { id: number; name: string; parentId: number | null; count: number }
 export interface Category { id: number; name: string; children: Category[] }
 export interface LibraryClip { id: number; title: string; signedUrl: string | null; durationSeconds: number | null; note?: string }
 export interface Recommendation { id: number; sceneId: number; kind: string; status: string; note: string | null; selectedTakeId: number | null; takes: Array<{ id: number; number: number; status: string; durationSeconds: number }> }
@@ -51,8 +52,8 @@ export const api = {
   downloadHref: (id: string, cid: number) => `${p(id)}/compilations/${cid}/download`,
 
   composition: (id: string) => call<Composition>(`${p(id)}/composition`),
-  library: (id: string, screenId: number, q: string, page: number) => call<{ clips: LibraryClip[]; hasMore: boolean }>(`${p(id)}/broll-library?screenId=${screenId}&page=${page}&q=${encodeURIComponent(q)}`),
-  characterLibrary: (id: string, page: number) => call<{ assets: Array<{ id: number; name?: string; originalFilename?: string; thumbUrl?: string | null }>; hasMore: boolean }>(`${p(id)}/character-library?page=${page}`),
+  library: (id: string, screenId: number, q: string, page: number, categoryId?: number | null) => call<{ clips: LibraryClip[]; hasMore: boolean; categories?: LibraryCategory[] }>(`${p(id)}/broll-library?screenId=${screenId}&page=${page}&q=${encodeURIComponent(q)}${categoryId ? `&categoryId=${categoryId}` : ''}`),
+  characterLibrary: (id: string, page: number, packId?: number | null) => call<{ assets: Array<{ id: number; name?: string; originalFilename?: string; thumbUrl?: string | null }>; hasMore: boolean; packs?: Array<{ id: number; name: string; count: number }> }>(`${p(id)}/character-library?page=${page}${packId ? `&packId=${packId}` : ''}`),
   categories: () => call<Category[]>('/api/v1/broll/categories'),
   swapOverlays: (id: string, a: { overlayId: number; brollClipId: number }, b: { overlayId: number; brollClipId: number }) => call(`${p(id)}/overlays/swap`, 'POST', { a, b }),
   addOverlay: (id: string, brollClipId: number, anchorScreenId: number, startOffsetMs: number, durationMs: number) => call(`${p(id)}/overlays`, 'POST', { brollClipId, anchorScreenId, startOffsetMs, durationMs }),

@@ -60,5 +60,7 @@ export async function pickerPage(projectId: number, query: PickerQuery) {
     clips: slice.map((e, i) => ({ id: e.clip.id, title: e.clip.title, durationSeconds: e.clip.durationSeconds, userTags: e.clip.userTags ?? null, subject: e.clip.subject ?? null, activity: e.clip.activity ?? null, setting: e.clip.setting ?? null, categoryIds: e.clip.categoryIds ?? [], signedUrl: urls[i], ...(e.note ? { note: e.note, scenes: e.scenes } : {}) })),
     page: query.page, pageSize: query.pageSize, total, hasMore: query.page * query.pageSize < total,
     recommendedCategoryIds: [...recCats.keys()],
+    // The categories that have clips, with how many each holds (its sub-categories included), for the filter.
+    categories: cats.map((c) => { const mine = within(c.id); return { id: c.id, name: c.name, parentId: c.parentId, count: clips.filter((x) => (x.categoryIds ?? []).some((i) => mine.has(i))).length }; }).filter((c) => c.count > 0),
   };
 }

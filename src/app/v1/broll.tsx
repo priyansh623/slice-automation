@@ -2,7 +2,7 @@
 
 /** The B-roll screen's pieces: the track, the edits and the Add/Replace pop-up. */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, uploadBroll, type Composition, type LibraryClip, type Recommendation, type V1State } from '@/lib/v1/client';
+import { api, uploadBroll, type Composition, type LibraryClip, type LibraryCategory, type Recommendation, type V1State } from '@/lib/v1/client';
 import { Dialog, Video } from './kit';
 import type { V1 } from './ui';
 
@@ -88,6 +88,11 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [available, setAvailable] = useState(false);
   const [referencePage, setReferencePage] = useState(0);   // 0 = no more to load
   const [references, setReferences] = useState<Reference[] | null>(null);
+  // Generic is filtered by library category, Character by Scene Pack.
+  const [libraryCategory, setLibraryCategory] = useState<number | null>(null);
+  const [libraryCategories, setLibraryCategories] = useState<LibraryCategory[]>([]);
+  const [pack, setPack] = useState<number | null>(null);
+  const [packs, setPacks] = useState<Array<{ id: number; name: string; count: number }>>([]);
   const [takeUrls, setTakeUrls] = useState<Record<number, string>>({});
   const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | { reference: Reference } | null>(null);
   const [message, setMessage] = useState('');
@@ -97,7 +102,12 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [categories, setCategories] = useState<Array<{ id: number; name: string }>>([]);
   const [category, setCategory] = useState('');
 
-  useEffect(() => { api.library(id, scene.screenId, '', page).then((r) => { setClips((c) => (page === 1 ? r.clips : [...c, ...r.clips])); setMore(r.hasMore); }).catch((e) => setMessage(e.message)); }, [id, scene.screenId, page]);
+  const wanted = filter === 'Generic' ? libraryCategory : null;
+  useEffect(() => {
+    let current = true;                                   // only the newest choice's answer is used
+    api.library(id, scene.screenId, '', page, wanted).then((r) => { if (!current) return; setClips((c) => (page === 1 ? r.clips : [...c, ...r.clips])); setMore(r.hasMore); if (r.categories) setLibraryCategories(r.categories); }).catch((e) => setMessage(e.message));
+    return () => { current = false; };
+  }, [id, scene.screenId, page, wanted]);
   useEffect(() => { api.recommendations(id).then((r) => { setRecs(r.recommendations); setAvailable(r.characterAvailable); }).catch(() => {}); }, [id]);
 
   const mine = recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId);
@@ -122,7 +132,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
     catch (e) { setMessage(e instanceof Error ? e.message : 'The video could not be uploaded.'); }
     finally { setUploading(false); }
   };
-  const loadReferences = (n: number) => api.characterLibrary(id, n).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); }).catch((e) => setMessage(e.message));
+  const loadReferences = (n: number, packId = pack) => api.characterLibrary(id, n, packId).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); if (r.packs) setPacks(r.packs); }).catch((e) => setMessage(e.message));
   useEffect(() => { if (filter === 'Character' && !references) void loadReferences(1); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
   const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
   const credits = 3 * (seconds <= 10 ? seconds * 3 : seconds * 6);
@@ -134,6 +144,13 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
       void api.recommendations(id).then((r) => setRecs(r.recommendations)).catch(() => {});
     });
   };
+  const pickCategory = (next: number | null) => { setLibraryCategory(next); setPage(1); setClips([]); setChosen(null); };
+  const pickPack = (next: number | null) => { setPack(next); setReferences([]); setReferencePage(0); setChosen(null); void loadReferences(1, next); };
+  const chip = (key: string, label: string, on: boolean, click: () => void) => <button key={key} aria-pressed={on} onClick={click} style={{ height: 28, padding: '0 11px', borderRadius: 999, border: `1px solid ${on ? '#111113' : '#E2E2DD'}`, background: on ? '#111113' : '#fff', color: on ? '#fff' : '#111113', font: '500 12.5px/1 Satoshi', whiteSpace: 'nowrap' }}>{label}</button>;
+  const chosenCategory = libraryCategories.find((c) => c.id === libraryCategory);
+  const top = chosenCategory?.parentId ?? chosenCategory?.id ?? null;
+  const subCategories = libraryCategories.filter((c) => top !== null && c.parentId === top);
+  const chipRow = { display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 } as const;
   const outline = (on: boolean) => ({ outline: on ? '3px solid #5B3DF5' : 'none', outlineOffset: 2 });
   const small = { height: 36, padding: '0 10px', whiteSpace: 'nowrap', borderRadius: 10, font: '500 13px/1 Satoshi' } as const;
   const reference = chosen && 'reference' in chosen ? chosen.reference : null;
@@ -143,7 +160,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
     <Dialog title={`${picking.replace ? 'Replace' : 'Add'} B-roll · Scene ${scene.sceneNumber}`} width={960} onClose={onClose}
       head={<>
         <div style={{ display: 'flex', background: '#ECECE8', borderRadius: 10, padding: 3, gap: 2 }}>
-          {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => { setFilter(f); setChosen(null); setMessage(''); }} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
+          {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => { setFilter(f); setChosen(null); setMessage(''); setPage(1); }} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
         </div>
         <input ref={file} type="file" accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,image/jpeg,image/png,image/webp" hidden onChange={(e) => { choose(e.target.files?.[0]); e.target.value = ''; }} />
         <button className="secondary" disabled={uploading} onClick={() => file.current?.click()} style={{ ...small, marginLeft: 'auto' }}>Upload your own</button>
@@ -160,6 +177,17 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
           <button className="secondary" disabled={uploading} onClick={() => setPending(null)} style={small}>Cancel</button>
         </div>
       )}
+      {filter === 'Generic' && libraryCategories.length > 0 && <>
+        <div style={chipRow}>
+          {chip('all', 'All', libraryCategory === null, () => pickCategory(null))}
+          {libraryCategories.filter((c) => c.parentId === null).map((c) => chip(String(c.id), `${c.name} ${c.count}`, top === c.id, () => pickCategory(c.id)))}
+        </div>
+        {subCategories.length > 0 && <div style={chipRow}>{subCategories.map((c) => chip(String(c.id), `${c.name} ${c.count}`, libraryCategory === c.id, () => pickCategory(libraryCategory === c.id ? top : c.id)))}</div>}
+      </>}
+      {filter === 'Character' && packs.length > 0 && <div style={chipRow}>
+        {chip('all', 'All', pack === null, () => pickPack(null))}
+        {packs.map((x) => chip(String(x.id), `${x.name} ${x.count}`, pack === x.id, () => pickPack(x.id)))}
+      </div>}
       <div style={{ display: 'flex', gap: 24 }}>
         <div style={{ flex: 1, minWidth: 0, height: 440, overflow: 'auto', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 14, alignContent: 'start', padding: 4 }}>
           {character.map((t) => (
