@@ -33,13 +33,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 /** { select: takeId } puts that take on the timeline; { more: recommendationId } asks for three more. */
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }): Promise<NextResponse> {
   const g = await guard(params); if (g instanceof NextResponse) return g;
-  const body = (await req.json().catch(() => ({}))) as { select?: unknown; more?: unknown; create?: { sceneNumber?: number; assetId?: number; startMs?: number; durationMs?: number; action?: string } };
+  const body = (await req.json().catch(() => ({}))) as { select?: unknown; more?: unknown; create?: { sceneNumber?: number; assetId?: number; startMs?: number; durationMs?: number; action?: string; takes?: number } };
   try {
     if (Number.isInteger(body.select)) return NextResponse.json(await selectCharacterTake(g.projectId, g.userId, body.select as number));
     // A person adding character B-roll: the same record a skill recommendation makes (reference image as template).
     const c = body.create;
     if (c && Number.isInteger(c.sceneNumber) && Number.isInteger(c.assetId)) {
-      return NextResponse.json(await applyRecommendation(g.projectId, g.userId, { kind: 'character', sceneNumber: c.sceneNumber!, assetId: c.assetId!, startMs: c.startMs ?? 0, durationMs: c.durationMs ?? 4000, action: c.action }), { status: 202 });
+      return NextResponse.json(await applyRecommendation(g.projectId, g.userId, { kind: 'character', sceneNumber: c.sceneNumber!, assetId: c.assetId!, startMs: c.startMs ?? 0, durationMs: c.durationMs ?? 4000, action: c.action }, c.takes), { status: 202 });
     }
     if (Number.isInteger(body.more)) return NextResponse.json(await moreTakes(g.projectId, body.more as number), { status: 202 });
   } catch (err) {

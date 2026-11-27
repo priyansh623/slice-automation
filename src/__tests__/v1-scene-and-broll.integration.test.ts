@@ -112,6 +112,17 @@ describe('B-roll', () => {
     expect((await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'character', assetId: 999, startMs: 0, durationMs: 3000 })).status).toBe('missing');
     expect(await db.select().from(schema.videoOverlays)).toEqual([]);
   });
+  it('makes only as many videos as the person asked for, and shows nothing until one exists', async () => {
+    const { p } = await project();
+    const asset = await reference();
+    const before = (await db.select().from(schema.characterBrollTakes)).length;
+    const a = await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'character', assetId: asset, startMs: 0, durationMs: 4000 }, 1);
+    const made = (await db.select().from(schema.characterBrollTakes)).filter((t) => t.recommendationId === a.recommendationId);
+    expect(made).toHaveLength(1);
+    expect((await db.select().from(schema.characterBrollTakes)).length - before).toBe(1);
+    expect((await db.select().from(schema.videoOverlays)).filter((o) => o.videoProjectId === p.id)).toEqual([]);
+    await db.delete(schema.characterBrollTakes);
+  });
   it('makes three character takes once; places the first; another choice replaces it only when selected; more can be asked for', async () => {
     jobs.length = 0;
     const { p } = await project();

@@ -62,5 +62,7 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
   const notices = await db.select({ id: notifications.id, type: notifications.type, message: notifications.message }).from(notifications).where(and(eq(notifications.videoProjectId, projectId), isNull(notifications.readAt))).orderBy(desc(notifications.id)).limit(5);
   // Between the last scene finishing and the worker starting the first cut nothing is "running", yet a video is coming: screens must keep asking.
   const firstCutDue = !!project.productionStartedAt && !video && !tasks.some((t) => (t.row === 'script' || t.row === 'scenes') && (t.state === 'failed' || t.state === 'needs_confirmation'));
-  return { ...(notices.length ? { notices } : {}), active: firstCutDue || tasks.some((t) => ['queued', 'generating', 'saving'].includes(t.state) && t.row !== 'broll') || takes.some((t) => ['submitting', 'pending'].includes(t.status)), tasks };
+  return { ...(notices.length ? { notices } : {}), active: firstCutDue || tasks.some((t) => ['queued', 'generating', 'saving'].includes(t.state) && t.row !== 'broll') || takes.some((t) => ['submitting', 'pending'].includes(t.status))
+    // Character B-roll waiting for its image or videos will arrive by itself once a provider is connected: keep asking.
+    || (!!process.env.IDENTITY_PROVIDER && recs.some((r) => r.kind === 'character' && r.status === 'generating')), tasks };
 }

@@ -26,7 +26,7 @@ export const MAX_BROLL_ATTEMPTS = 3;
 const clampSeconds = (ms: number) => Math.min(15, Math.max(3, Math.round(ms / 1000)));
 
 /** Records one recommendation and acts on it. The same recommendation twice does nothing the second time. */
-export async function applyRecommendation(projectId: number, userId: string, r: BrollRecommendation): Promise<{ status: string; recommendationId?: number }> {
+export async function applyRecommendation(projectId: number, userId: string, r: BrollRecommendation, takeCount: number = CHARACTER_TAKES): Promise<{ status: string; recommendationId?: number }> {
   const [project] = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   if (!project || isDeletedProject(project)) return { status: 'not_found' };
   const [screen] = await db.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), eq(videoScreens.screenNumber, r.sceneNumber))).limit(1);
@@ -50,7 +50,8 @@ export async function applyRecommendation(projectId: number, userId: string, r: 
   if (!template || template.archivedAt) return set('missing', 'The recommended reference is not in the repository. No new scene is made.', { identityStatus: null });
   const [item] = await db.insert(characterBrollItems).values({ videoProjectId: projectId, studioAssetId: template.id, intendedAction: r.action ?? '', clipProvider: 'v1-omni', createdBy: userId, createdAt: now, updatedAt: now } as never).returning({ id: characterBrollItems.id });
   const seconds = clampSeconds(rec.durationMs);
-  await db.insert(characterBrollTakes).values(Array.from({ length: CHARACTER_TAKES }, (_, i) => ({ recommendationId: rec.id, takeNumber: i + 1, durationSeconds: seconds, model: flowModel(), createdAt: now, updatedAt: now })));
+  const count = Math.min(CHARACTER_TAKES, Math.max(1, Math.trunc(takeCount) || CHARACTER_TAKES));
+  await db.insert(characterBrollTakes).values(Array.from({ length: count }, (_, i) => ({ recommendationId: rec.id, takeNumber: i + 1, durationSeconds: seconds, model: flowModel(), createdAt: now, updatedAt: now })));
   return set('generating', null, { characterItemId: item.id });
 }
 

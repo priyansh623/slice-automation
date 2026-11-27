@@ -63,7 +63,7 @@ export const api = {
   characterTakeUrl: (id: string, takeId: number) => call<{ url: string }>(`${p(id)}/broll-takes?take=${takeId}`),
   chooseCharacterTake: (id: string, takeId: number) => call(`${p(id)}/broll-takes`, 'POST', { select: takeId }),
   moreCharacterTakes: (id: string, recommendationId: number) => call(`${p(id)}/broll-takes`, 'POST', { more: recommendationId }),
-  addCharacterBroll: (id: string, create: { sceneNumber: number; assetId: number; startMs: number; durationMs: number }) => call(`${p(id)}/broll-takes`, 'POST', { create }),
+  addCharacterBroll: (id: string, create: { sceneNumber: number; assetId: number; startMs: number; durationMs: number; takes?: number }) => call<{ status: string }>(`${p(id)}/broll-takes`, 'POST', { create }),
 };
 
 /** Which screen a project belongs on right now. */
