@@ -85,6 +85,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [available, setAvailable] = useState(false);
   const [referencePage, setReferencePage] = useState(0);   // 0 = no more to load
   const [references, setReferences] = useState<Array<{ id: number; thumbUrl?: string | null; originalFilename?: string }> | null>(null);
+  const [takeUrls, setTakeUrls] = useState<Record<number, string>>({});
   const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | null>(null);
   const [message, setMessage] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -97,12 +98,17 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   useEffect(() => { api.recommendations(id).then((r) => { setRecs(r.recommendations); setAvailable(r.characterAvailable); }).catch(() => {}); }, [id]);
 
   const generic = filter === 'Character' ? [] : filter === 'Recommended' ? clips.filter((c) => c.note) : clips;
-  const character = filter === 'Generic' || picking.replace ? [] : recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId).flatMap((r) => r.takes.filter((t) => t.status === 'ready'));
+  const character = filter === 'Generic' || picking.replace ? [] : recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId).flatMap((r) => r.takes.filter((t) => t.status === 'completed'));
   const choose = (f: File | undefined) => {
     if (!f) return;
     setPending(f); setMessage('');
     api.categories().then((tree) => setCategories(tree.flatMap((c) => [c, ...c.children.map((x) => ({ id: x.id, name: `${c.name} / ${x.name}` }))]))).catch((e) => setMessage(e.message));
   };
+  // A picture for each finished take of this scene; the links are asked for only while the pop-up is open.
+  const ready = character.map((t) => t.id).join();
+  useEffect(() => {
+    for (const takeId of ready ? ready.split(',').map(Number) : []) api.characterTakeUrl(id, takeId).then((r) => setTakeUrls((u) => ({ ...u, [takeId]: r.url }))).catch(() => {});
+  }, [id, ready]);
   const upload = async () => {
     if (!pending || !category) return;
     setUploading(true); setMessage('');
@@ -161,7 +167,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
         <div style={{ flex: 1, minWidth: 0, height: 440, overflow: 'auto', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 14, alignContent: 'start', padding: 4 }}>
           {character.map((t) => (
             <button key={`t${t.id}`} onClick={() => void api.characterTakeUrl(id, t.id).then((r) => setChosen({ takeId: t.id, url: r.url })).catch((e) => setMessage(e.message))} style={{ border: 'none', background: 'none', padding: 0, textAlign: 'left', ...outline(!!chosen && 'takeId' in chosen && chosen.takeId === t.id) }}>
-              <div style={{ aspectRatio: '9 / 16', background: '#ECECE8', borderTop: `4px solid ${COLOR.character}` }} />
+              <div style={{ aspectRatio: '9 / 16', background: '#ECECE8', borderTop: `4px solid ${COLOR.character}`, overflow: 'hidden' }}>{takeUrls[t.id] && <video src={takeUrls[t.id]} muted preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}</div>
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8 }}>Take {t.number}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: '#71717A' }}>Character</div>
             </button>
           ))}
@@ -171,7 +177,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: c.note ? '#5B3DF5' : '#71717A' }}>{c.note ? 'Generic · Recommended' : 'Generic'}</div>
             </button>
           ))}
-          {!character.length && !generic.length && <div style={{ gridColumn: '1 / -1', font: '400 14px/1.5 Satoshi', color: '#71717A' }}>{filter === 'Character' ? 'No Character B-roll for this scene yet.' : filter === 'Recommended' ? 'No recommendations for this scene. Look under All.' : 'No clips yet. Upload your own.'}</div>}
+          {!character.length && !generic.length && <div style={{ gridColumn: '1 / -1', font: '400 14px/1.5 Satoshi', color: '#71717A' }}>{filter === 'Character' ? picking.replace ? 'Character takes cannot replace a clip. Use Add another or Add B-roll here.' : 'No Character B-roll for this scene yet. Each take is listed under the scene it was made for.' : filter === 'Recommended' ? 'No recommendations for this scene. Look under All.' : 'No clips yet. Upload your own.'}</div>}
           {more && filter !== 'Character' && <button className="secondary" onClick={() => setPage((p) => p + 1)} style={{ ...small, gridColumn: '1 / -1' }}>Load more</button>}
         </div>
         <div style={{ width: 230, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
