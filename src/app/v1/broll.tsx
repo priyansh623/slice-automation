@@ -146,18 +146,37 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   };
   const pickCategory = (next: number | null) => { setLibraryCategory(next); setPage(1); setClips([]); setChosen(null); };
   const pickPack = (next: number | null) => { setPack(next); setReferences([]); setReferencePage(0); setChosen(null); void loadReferences(1, next); };
-  const chip = (key: string, label: string, on: boolean, click: () => void) => <button key={key} aria-pressed={on} onClick={click} style={{ height: 28, padding: '0 11px', borderRadius: 999, border: `1px solid ${on ? '#111113' : '#E2E2DD'}`, background: on ? '#111113' : '#fff', color: on ? '#fff' : '#111113', font: '500 12.5px/1 Satoshi', whiteSpace: 'nowrap' }}>{label}</button>;
   const chosenCategory = libraryCategories.find((c) => c.id === libraryCategory);
   const top = chosenCategory?.parentId ?? chosenCategory?.id ?? null;
-  const subCategories = libraryCategories.filter((c) => top !== null && c.parentId === top);
-  const chipRow = { display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 } as const;
+  // One row of the side list: name on the left, how many on the right. Sub-categories sit indented under their parent.
+  const row = (key: string, label: string, count: number | null, on: boolean, click: () => void, child = false) => (
+    <button key={key} aria-pressed={on} onClick={click} title={label} style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', minHeight: child ? 28 : 32, padding: child ? '0 8px 0 10px' : '0 8px 0 10px', border: 'none', borderRadius: 8, textAlign: 'left', background: on ? '#EFEBFF' : 'transparent', color: on ? '#5B3DF5' : child ? '#52525B' : '#111113', font: `${on || !child ? 500 : 400} ${child ? 12.5 : 13}px/1.3 Satoshi` }}>
+      <span style={{ flex: 1, minWidth: 0, whiteSpace: 'normal', padding: '6px 0' }}>{label}</span>
+      {count !== null && <span style={{ font: '400 12px/1 Satoshi', color: on ? '#5B3DF5' : '#A1A1AA' }}>{count}</span>}
+    </button>
+  );
+  const sidebar = filter === 'Generic' && libraryCategories.length > 0 ? <>
+    {row('all', 'All clips', null, libraryCategory === null, () => pickCategory(null))}
+    {libraryCategories.filter((c) => c.parentId === null).map((c) => {
+      const kids = top === c.id ? libraryCategories.filter((x) => x.parentId === c.id) : [];
+      return (
+        <div key={c.id}>
+          {row(String(c.id), c.name, c.count, libraryCategory === c.id, () => pickCategory(c.id))}
+          {kids.length > 0 && <div style={{ margin: '2px 0 4px 12px', paddingLeft: 6, borderLeft: '1px solid #E2E2DD' }}>{kids.map((x) => row(String(x.id), x.name, x.count, libraryCategory === x.id, () => pickCategory(x.id), true))}</div>}
+        </div>
+      );
+    })}
+  </> : filter === 'Character' && packs.length > 0 ? <>
+    {row('all', 'All scenes', null, pack === null, () => pickPack(null))}
+    {packs.map((x) => row(String(x.id), x.name.replace(/^Plain Backdrop: /, ''), x.count, pack === x.id, () => pickPack(x.id)))}
+  </> : null;
   const outline = (on: boolean) => ({ outline: on ? '3px solid #5B3DF5' : 'none', outlineOffset: 2 });
   const small = { height: 36, padding: '0 10px', whiteSpace: 'nowrap', borderRadius: 10, font: '500 13px/1 Satoshi' } as const;
   const reference = chosen && 'reference' in chosen ? chosen.reference : null;
   const preview = chosen && ('clip' in chosen ? chosen.clip.signedUrl : 'url' in chosen ? chosen.url : null);
 
   return (
-    <Dialog title={`${picking.replace ? 'Replace' : 'Add'} B-roll · Scene ${scene.sceneNumber}`} width={960} onClose={onClose}
+    <Dialog title={`${picking.replace ? 'Replace' : 'Add'} B-roll · Scene ${scene.sceneNumber}`} width={1100} onClose={onClose}
       head={<>
         <div style={{ display: 'flex', background: '#ECECE8', borderRadius: 10, padding: 3, gap: 2 }}>
           {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => { setFilter(f); setChosen(null); setMessage(''); setPage(1); }} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
@@ -177,19 +196,9 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
           <button className="secondary" disabled={uploading} onClick={() => setPending(null)} style={small}>Cancel</button>
         </div>
       )}
-      {filter === 'Generic' && libraryCategories.length > 0 && <>
-        <div style={chipRow}>
-          {chip('all', 'All', libraryCategory === null, () => pickCategory(null))}
-          {libraryCategories.filter((c) => c.parentId === null).map((c) => chip(String(c.id), `${c.name} ${c.count}`, top === c.id, () => pickCategory(c.id)))}
-        </div>
-        {subCategories.length > 0 && <div style={chipRow}>{subCategories.map((c) => chip(String(c.id), `${c.name} ${c.count}`, libraryCategory === c.id, () => pickCategory(libraryCategory === c.id ? top : c.id)))}</div>}
-      </>}
-      {filter === 'Character' && packs.length > 0 && <div style={chipRow}>
-        {chip('all', 'All', pack === null, () => pickPack(null))}
-        {packs.map((x) => chip(String(x.id), `${x.name} ${x.count}`, pack === x.id, () => pickPack(x.id)))}
-      </div>}
-      <div style={{ display: 'flex', gap: 24 }}>
-        <div style={{ flex: 1, minWidth: 0, height: 440, overflow: 'auto', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 14, alignContent: 'start', padding: 4 }}>
+      <div style={{ display: 'flex', gap: 20 }}>
+        {sidebar && <nav aria-label={filter === 'Character' ? 'Scene categories' : 'B-roll categories'} style={{ width: 178, flexShrink: 0, height: 448, overflow: 'auto', borderRight: '1px solid #ECECE8', paddingRight: 10, boxSizing: 'border-box' }}>{sidebar}</nav>}
+        <div style={{ flex: 1, minWidth: 0, height: 440, overflow: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(126px, 1fr))', gap: 14, alignContent: 'start', padding: 4 }}>
           {character.map((t) => (
             <button key={`t${t.id}`} onClick={() => void api.characterTakeUrl(id, t.id).then((r) => setChosen({ takeId: t.id, url: r.url })).catch((e) => setMessage(e.message))} style={{ border: 'none', background: 'none', padding: 0, textAlign: 'left', ...outline(!!chosen && 'takeId' in chosen && chosen.takeId === t.id) }}>
               <div style={{ aspectRatio: '9 / 16', background: '#ECECE8', borderTop: `4px solid ${COLOR.character}`, overflow: 'hidden' }}>{takeUrls[t.id] && <video src={takeUrls[t.id]} muted preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}</div>
