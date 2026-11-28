@@ -29,7 +29,7 @@ export const api = {
   state: (id: string) => call<V1State>(`${p(id)}/v1`),
   progress: (id: string) => call<Progress>(`${p(id)}/progress`),
   retryTask: (id: string, key: string) => call(`${p(id)}/v1`, 'POST', { retryTask: key }),
-  createProject: (body: { name: string; originalScript: string; baseImagePath: string; creatorDescription?: string }) => call<{ id: number }>('/api/v1/video-projects', 'POST', { ...body, skillVersion: 'v2' }),
+  createProject: (body: { name: string; originalScript: string; baseImagePath: string; creatorDescription?: string }) => call<{ id: number }>('/api/v1/video-projects', 'POST', { ...body, skillVersion: 'v4' }),
   characterImage: (id: string) => call<{ url: string | null }>(`${p(id)}/v1?image=1`),
   pending: (id: string) => call<{ changes: PendingChange[] }>(`${p(id)}/pending`),
   stage: (id: string, screenId: number, durationSeconds: number) => call<{ changes: PendingChange[] }>(`${p(id)}/pending`, 'POST', { stage: { screenId, durationSeconds } }),

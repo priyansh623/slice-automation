@@ -198,3 +198,5 @@ Projects list: V1 statuses and ready-scene counts (lib/v1/project-list.ts). Also
 ## Readiness phase
 Done: capped real-provider mode (`SOMA_REAL_PROVIDERS`, `SOMA_MAX_PAID_REQUESTS`); Nano Banana Pro adapter (unvalidated, off by default); character reference chooser; picture B-roll upload; export-outdated status; refresh while a clip is prepared; failure drills 10/10 (`local/drills.mjs`).
 Blocked: no provider keys, no test R2 bucket (also needed to import Scene Packs), no B-roll recommendation skill, no silence-removal skill or speech-timing source. No real provider call has been made.
+
+Skill v4 (owner, 28 Nov): src/lib/skills/. New V1 projects use it; ugc-skill.ts unchanged. App computes lengths from characters. Not run against Claude yet. Not covered: Extend for sentences over 15 s, per-take pacing text, B-roll handoff context.

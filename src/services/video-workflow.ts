@@ -17,7 +17,7 @@ import { isActiveStatus, queueSceneGeneration } from '@/services/video-jobs';
 import { and, desc, eq, gt, inArray, isNull, max, sql } from 'drizzle-orm';
 import { callClaude, encodeImageFromStorage, loadConversation } from './anthropic';
 import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
-import { getSkillContent } from '@/lib/ugc-skill';
+import { getSkill, v4BreakdownPrompt, v4Seconds } from '@/lib/skills';
 import { useapiProvider } from '@/providers/useapi/provider';
 import type { VideoGenerationProvider } from '@/providers/useapi/interface';
 import { RateLimitError } from '@/providers/useapi/errors';
@@ -192,7 +192,8 @@ export async function analyzeScript(videoProjectId: number): Promise<{
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
   const userMessage = `Script:\n${project.approvedScript ?? project.originalScript}`;
-  const response = await callClaude(videoProjectId, userMessage, ANALYSIS_SYSTEM_PROMPT, {
+  const v4 = project.skillVersion === 'v4';
+  const response = await callClaude(videoProjectId, userMessage, v4 ? v4BreakdownPrompt() : ANALYSIS_SYSTEM_PROMPT, {
     fresh: true,
     model: 'claude-sonnet-5-5',
     thinking: false,
@@ -207,7 +208,8 @@ export async function analyzeScript(videoProjectId: number): Promise<{
   };
 
   return {
-    screens: parsed.screens,
+    // v4 lengths come from counting characters, not from the model's estimate.
+    screens: v4 ? parsed.screens.map((x) => ({ ...x, durationSeconds: v4Seconds(x.dialogue), durationNote: `${x.dialogue.trim().length} characters` })) : parsed.screens,
     possibleTypos: parsed.possibleTypos ?? [],
   };
 }
@@ -405,7 +407,7 @@ export async function generateScreen1Prompt(
   if (!screen) throw new Error(`Screen ${videoScreenId} not found`);
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkillContent(project.skillVersion);
+  const skillContent = getSkill(project.skillVersion);
   const brief = parseBrief(project.creativeBrief);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());
 
@@ -484,7 +486,7 @@ export async function generateInitialScreenPrompt(
   if (!screen) throw new Error(`Screen ${videoScreenId} not found`);
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkillContent(project.skillVersion);
+  const skillContent = getSkill(project.skillVersion);
   const brief = parseBrief(project.creativeBrief);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());
   const screen1Info = await getScreen1ApprovedPromptInfo(videoProjectId);
@@ -527,7 +529,7 @@ export async function generateRemainingPrompts(
   const project = projectRows[0];
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkillContent(project.skillVersion);
+  const skillContent = getSkill(project.skillVersion);
   const brief = parseBrief(project.creativeBrief);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());
   const screen1Info = await getScreen1ApprovedPromptInfo(videoProjectId);
@@ -578,7 +580,7 @@ export async function revisePrompt(
   if (!screen) throw new Error(`Screen ${videoScreenId} not found`);
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkillContent(project.skillVersion);
+  const skillContent = getSkill(project.skillVersion);
   const brief = parseBrief(project.creativeBrief);
   const feedbackScope = detectFeedbackScope(nlFeedback);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());

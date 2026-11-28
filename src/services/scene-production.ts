@@ -9,7 +9,7 @@
 import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { promptGenerationTasks, screenPromptVersions, videoGenerations, videoProjects, videoScreens } from '@/db/schema.pg';
-import { getSkillContent } from '@/lib/ugc-skill';
+import { getSkill, v4Seconds, v4TakeDurations } from '@/lib/skills';
 import { isDeletedProject } from '@/lib/project-deletion';
 import { callClaude, encodeImageFromStorage } from '@/services/anthropic';
 import { queueCandidateBatch, queueSceneGeneration } from '@/services/video-jobs';
@@ -23,7 +23,8 @@ export const SKILL_DURATIONS = [4, 6, 8, 10] as const;
  * Three alternatives around the skill's recommendation, using only the skill's own lengths: the recommended one with its neighbours, or at either end the
  * three nearest. The skill recommends ONE length per scene; it does not itself define three.
  */
-export function scene1Durations(recommended: number | null): number[] {
+export function scene1Durations(recommended: number | null, version?: string): number[] {
+  if (version === 'v4') return v4TakeDurations(recommended ?? 8);
   const list = SKILL_DURATIONS as readonly number[];
   let at = list.indexOf(recommended ?? 8);
   if (at < 0) at = list.reduce((best, d, i) => (Math.abs(d - (recommended ?? 8)) < Math.abs(list[best] - (recommended ?? 8)) ? i : best), 0);
@@ -43,6 +44,7 @@ async function queueTask(projectId: number, screenId: number | null, taskType: s
   });
 }
 
+const skillVersionOf = async (projectId: number) => (await db.select({ v: videoProjects.skillVersion }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1))[0]?.v ?? undefined;
 const scenesOf = (projectId: number) => db.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position), asc(videoScreens.id));
 
 export async function queueScene1(projectId: number): Promise<boolean> {
@@ -68,7 +70,7 @@ export async function runScene1Candidates(projectId: number): Promise<{ generati
   const [prompt] = await db.select({ id: screenPromptVersions.id }).from(screenPromptVersions).where(eq(screenPromptVersions.videoScreenId, first.id)).orderBy(desc(screenPromptVersions.version)).limit(1);
   const done = await db.select({ id: videoGenerations.id }).from(videoGenerations).where(eq(videoGenerations.videoScreenId, first.id));
   if (done.length) return { generationIds: done.map((g) => g.id) };
-  const batch = await queueCandidateBatch({ screenId: first.id, promptVersionId: prompt.id, durations: scene1Durations(first.durationSeconds), recommendedSeconds: first.durationSeconds ?? undefined });
+  const batch = await queueCandidateBatch({ screenId: first.id, promptVersionId: prompt.id, durations: scene1Durations(first.durationSeconds, await skillVersionOf(projectId)), recommendedSeconds: first.durationSeconds ?? undefined });
   return { generationIds: batch.generationIds };
 }
 
@@ -76,14 +78,15 @@ export interface PlannedScene { dialogue: string; durationSeconds: number; promp
 const words = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 
 /** Checks the model's answer before anything is changed: complete scenes, skill durations, and every spoken word of the script accounted for. */
-export function parsePlan(answer: string, script: string, scene1Dialogue: string): PlannedScene[] {
+export function parsePlan(answer: string, script: string, scene1Dialogue: string, version?: string): PlannedScene[] {
   const json = answer.match(/\{[\s\S]*\}/);
   if (!json) throw new Error('The scene plan was not valid JSON.');
   const scenes = (JSON.parse(json[0]) as { scenes?: PlannedScene[] }).scenes;
   if (!Array.isArray(scenes)) throw new Error('The scene plan has no scenes.');
   for (const s of scenes) {
     if (!s.dialogue?.trim() || !s.prompt?.trim()) throw new Error('A planned scene is missing its dialogue or prompt.');
-    if (!(SKILL_DURATIONS as readonly number[]).includes(s.durationSeconds)) throw new Error(`A planned scene has a duration the skill does not use (${s.durationSeconds} s).`);
+    if (version === 'v4') s.durationSeconds = v4Seconds(s.dialogue);
+    else if (!(SKILL_DURATIONS as readonly number[]).includes(s.durationSeconds)) throw new Error(`A planned scene has a duration the skill does not use (${s.durationSeconds} s).`);
   }
   if (words([scene1Dialogue, ...scenes.map((s) => s.dialogue)].join(' ')) !== words(script)) throw new Error('The scene plan does not cover the script word for word.');
   return scenes;
@@ -107,12 +110,12 @@ export async function planRemaining(projectId: number): Promise<{ scenes: number
     const answer = await callClaude(projectId,
       `Using the UGC skill, re-read the whole script now that Scene 1 is approved, and plan every remaining scene in one answer.\n` +
       `Scene 1 is fixed: do not repeat or change it. Preserve the dialogue word for word and cover the rest of the script completely.\n` +
-      `For each remaining scene give its dialogue, its duration (4, 6, 8 or 10 seconds, chosen as the skill says) and the full Google Flow prompt, self-contained.\n` +
+      `For each remaining scene give its dialogue, its duration (${project.skillVersion === 'v4' ? '3 to 15 seconds, by the character-count guide; prefer fewer, longer scenes' : '4, 6, 8 or 10 seconds, chosen as the skill says'}) and the full Google Flow prompt, self-contained.\n` +
       `Reply with JSON only: {"scenes":[{"dialogue":"...","durationSeconds":6,"prompt":"..."}]}\n\n` +
       `Full script:\n${script}\n\nScene 1 dialogue (approved):\n${first.dialogue}\n\nScene 1 prompt (approved):\n${approved?.prompt ?? ''}` +
       (project.creatorDescription ? `\n\nCreator's character notes: ${project.creatorDescription}` : ''),
-      getSkillContent(project.skillVersion), { fresh: true, image });
-    const plan = parsePlan(answer, script, first.dialogue);
+      getSkill(project.skillVersion), { fresh: true, image });
+    const plan = parsePlan(answer, script, first.dialogue, project.skillVersion);
     await db.transaction(async (tx) => {
       await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
       const now = Date.now();

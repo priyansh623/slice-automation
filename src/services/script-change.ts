@@ -6,7 +6,7 @@
 import { and, asc, eq, gt, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { promptGenerationTasks, screenPromptVersions, videoProjects, videoScreens } from '@/db/schema.pg';
-import { getSkillContent } from '@/lib/ugc-skill';
+import { getSkill, v4Seconds } from '@/lib/skills';
 import { isDeletedProject } from '@/lib/project-deletion';
 import { callClaude, encodeImageFromStorage } from '@/services/anthropic';
 import { SKILL_DURATIONS } from '@/services/scene-production';
@@ -42,13 +42,14 @@ export async function applyScriptChange(projectId: number): Promise<{ unchanged:
   const image = await encodeImageFromStorage(project.baseImagePath, process.env.SUPABASE_BUCKET_UPLOADS || 'uploads');
   const answer = await callClaude(projectId,
     `Using the UGC skill, re-read the whole changed script and give the full scene breakdown.\n` +
-    `Keep a scene's dialogue exactly as it is where the script did not change it. For every scene give dialogue, duration (4, 6, 8 or 10) and the full self-contained Google Flow prompt.\n` +
+    `Keep a scene's dialogue exactly as it is where the script did not change it. For every scene give dialogue, duration (${project.skillVersion === 'v4' ? '3 to 15 seconds by the character-count guide' : '4, 6, 8 or 10'}) and the full self-contained Google Flow prompt.\n` +
     `Cover the script word for word. Reply with JSON only: {"scenes":[{"dialogue":"...","durationSeconds":6,"prompt":"..."}]}\n\n` +
     `Changed script:\n${script}\n\nCurrent scenes:\n${JSON.stringify(current.map((s) => ({ dialogue: s.dialogue, durationSeconds: s.durationSeconds })))}`,
-    getSkillContent(project.skillVersion), { fresh: true, image });
+    getSkill(project.skillVersion), { fresh: true, image });
   const json = answer.match(/\{[\s\S]*\}/);
   const plan = json ? (JSON.parse(json[0]) as { scenes?: Planned[] }).scenes : undefined;
-  if (!plan?.length || plan.some((s) => !s.dialogue?.trim() || !s.prompt?.trim() || !(SKILL_DURATIONS as readonly number[]).includes(s.durationSeconds))) throw new Error('The new breakdown was incomplete.');
+  if (project.skillVersion === 'v4') for (const x of plan ?? []) x.durationSeconds = v4Seconds(x.dialogue ?? '');
+  if (!plan?.length || plan.some((s) => !s.dialogue?.trim() || !s.prompt?.trim() || (project.skillVersion !== 'v4' && !(SKILL_DURATIONS as readonly number[]).includes(s.durationSeconds)))) throw new Error('The new breakdown was incomplete.');
   if (words(plan.map((s) => s.dialogue).join(' ')) !== words(script)) throw new Error('The new breakdown does not cover the script word for word.');
 
   return db.transaction(async (tx) => {
