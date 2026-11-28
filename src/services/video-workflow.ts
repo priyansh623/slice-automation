@@ -17,7 +17,7 @@ import { isActiveStatus, queueSceneGeneration } from '@/services/video-jobs';
 import { and, desc, eq, gt, inArray, isNull, max, sql } from 'drizzle-orm';
 import { callClaude, encodeImageFromStorage, loadConversation } from './anthropic';
 import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
-import { getSkill, v4BreakdownPrompt, v4Seconds } from '@/lib/skills';
+import { getSkill, oneTakePrompt, v4BreakdownPrompt, v4Seconds } from '@/lib/skills';
 import { useapiProvider } from '@/providers/useapi/provider';
 import type { VideoGenerationProvider } from '@/providers/useapi/interface';
 import { RateLimitError } from '@/providers/useapi/errors';
@@ -466,7 +466,8 @@ export async function generateScreen1Prompt(
       `\n\n${hookText}`;
   }
 
-  const promptText = stripNotesSection(await callClaude(videoProjectId, userMessage, skillContent, { videoScreenId, image }));
+  const answer = await callClaude(videoProjectId, project.skillVersion === 'v4' ? `${userMessage}\n\nWrite one prompt only, for the target duration. No other takes and no remarks.` : userMessage, skillContent, { videoScreenId, image });
+  const promptText = stripNotesSection(project.skillVersion === 'v4' ? oneTakePrompt(answer) : answer);
   const version = await insertPromptVersion(videoScreenId, promptText, 'claude', nlFeedback, feedbackScope);
   const validation = validatePrompt(promptText, screen.dialogue, screen.durationSeconds, brief);
 

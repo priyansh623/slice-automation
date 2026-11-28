@@ -138,7 +138,8 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   useEffect(() => { if (filter === 'Character' && !references) void loadReferences(1); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
   const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
   const total = count * scenesPicked.length;
-  const credits = total * (seconds <= 10 ? seconds * 3 : seconds * 6);
+  // The account's list: 3 a second up to 10 s, then 6 for each further second.
+  const credits = total * (seconds <= 10 ? seconds * 3 : 30 + (seconds - 10) * 6);
   // The pop-up closes and nothing is drawn on the timeline until a video exists; the first finished one is placed, the others are options for that spot.
   const create = () => {
     const from = scenesPicked.length > 1 ? ` from ${scenesPicked.length} scene images` : '';
