@@ -7,5 +7,5 @@ const cookie = `sb-127-auth-token=base64-${Buffer.from(JSON.stringify(session)).
 const type = image.endsWith('.png') ? 'image/png' : 'image/jpeg';
 const init = await (await fetch(`${APP}/api/v1/uploads/init?contentType=${encodeURIComponent(type)}`, { headers: { cookie } })).json();
 await fetch(init.signedUploadUrl, { method: 'PUT', headers: { 'content-type': type }, body: fs.readFileSync(image) });
-const r = await fetch(`${APP}/api/v1/video-projects`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ name, originalScript: script, baseImagePath: init.path, skillVersion: 'v2' }) });
+const r = await fetch(`${APP}/api/v1/video-projects`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ name, originalScript: script, baseImagePath: init.path, skillVersion: 'v4' }) });
 console.log('HTTP', r.status, await r.text());
