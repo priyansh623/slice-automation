@@ -27,12 +27,19 @@ export async function planningSpans(tx: Tx, projectId: number): Promise<{ spans:
   const screens = await tx.select({ id: videoScreens.id, screenNumber: videoScreens.screenNumber, position: videoScreens.position, durationSeconds: videoScreens.durationSeconds, selectedGenerationId: videoScreens.selectedGenerationId })
     .from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position));
   const ids = screens.map((s) => s.id);
-  const gens = ids.length === 0 ? [] : await tx.select({ screenId: videoGenerations.videoScreenId, durationSeconds: videoGenerations.durationSeconds, status: videoGenerations.status, id: videoGenerations.id })
+  const gens = ids.length === 0 ? [] : await tx.select({ screenId: videoGenerations.videoScreenId, durationSeconds: videoGenerations.durationSeconds, status: videoGenerations.status, id: videoGenerations.id, params: videoGenerations.params })
     .from(videoGenerations).where(inArray(videoGenerations.videoScreenId, ids)).orderBy(desc(videoGenerations.id));
   const genLen = new Map<number, number>();
   for (const g of gens) if (g.status === 'completed' && g.durationSeconds && !genLen.has(g.screenId)) genLen.set(g.screenId, g.durationSeconds);
   // A chosen take decides the length (V1); a newer take that was not chosen must not change the timeline.
-  for (const s of screens) { const chosen = gens.find((g) => g.id === s.selectedGenerationId); if (chosen?.durationSeconds) genLen.set(s.id, chosen.durationSeconds); }
+  // If the take was auto-edited, use the actual edited length rather than the requested duration.
+  for (const s of screens) {
+    const chosen = gens.find((g) => g.id === s.selectedGenerationId);
+    if (!chosen) continue;
+    const editedMs = (chosen.params as { edit?: { editedMs?: number } } | null)?.edit?.editedMs;
+    if (editedMs) { genLen.set(s.id, editedMs / 1000); continue; }
+    if (chosen.durationSeconds) genLen.set(s.id, chosen.durationSeconds);
+  }
   const known = new Map<number, boolean>();
   const clips = screens.map((s) => { const sec = genLen.get(s.id) ?? s.durationSeconds ?? null; known.set(s.id, sec != null); return { screenId: s.id, durationMs: (sec ?? FALLBACK_SCENE_MS / 1000) * 1000 }; });
   return { spans: buildSceneSpans(clips), sceneNumbers: new Map(screens.map((s) => [s.id, s.screenNumber])), durationsKnown: known };

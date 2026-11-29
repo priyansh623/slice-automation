@@ -28,6 +28,7 @@ import type { VideoGenerationProvider } from '@/providers/useapi/interface';
 import { AuthenticationError, ConfigurationError, OutputExpiredError, PermanentDownloadError, RateLimitError, SubmissionOutcomeUnknownError, UnexpectedProviderError } from '@/providers/useapi/errors';
 import { checkDuration, flowModel, flowResolution } from '@/providers/useapi/models';
 import { ACTIVE_STATUSES } from '@/lib/generation-status';
+import { reserveBudget } from '@/lib/studio/budget';
 
 // ── Configuration (provider-aware; every value can be set from the environment) ─────────────────────────────────────────
 
@@ -117,6 +118,13 @@ export async function queueSceneGeneration(input: { screenId: number; promptVers
         .where(and(eq(videoGenerations.videoScreenId, screen.id), eq(videoGenerations.promptVersionId, pv.id), inArray(videoGenerations.status, [...ACTIVE_STATUSES])));
       const same = live.find((g) => !(input.ignoreIds ?? []).includes(g.id) && ((g.params as { durationSeconds?: number } | null)?.durationSeconds ?? seconds) === seconds);
       if (same) return { generationId: same.id, deduped: true, params };
+    }
+    if (input.origin === 'edit_retry') {
+      const limit = parseInt(process.env.V1_GENERATION_BUDGET ?? '', 10);
+      if (Number.isFinite(limit) && limit > 0) {
+        const slot = await reserveBudget('v1_gen_retry', limit);
+        if (!slot.ok) throw new QueueError('The automatic retry budget for this hour has been used up. Try again later.', 429, 'budget_exceeded');
+      }
     }
     return { generationId: await insertQueued(h, screen, pv.id, params, null, Date.now()), deduped: false, params };
   };

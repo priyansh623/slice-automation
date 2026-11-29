@@ -13,7 +13,7 @@ import { and, asc, eq, gt, inArray, isNull, or } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, videoCompilationOverlays, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { decodePcm, frameLevels, whisperTranscriber, type Transcriber, type Word } from '@/lib/edit/audio';
-import { HOOK_MS, keepSegments, mapTime, MIN_INSERT_MS, placeInserts, snapEnd, type Segment } from '@/lib/edit/pauses';
+import { HOOK_MS, keepSegments, keptMs, mapTime, MIN_INSERT_MS, placeInserts, snapEnd, type Segment } from '@/lib/edit/pauses';
 import { addBroll, checkFinal, joinScenes, renderScene } from '@/lib/edit/render';
 import { clauseEnds, phraseStartMs, verifyDialogue, type Verification } from '@/lib/edit/verify';
 import { getStorage } from '@/lib/object-store';
@@ -23,7 +23,7 @@ import { makeWorkDir } from '@/worker/compilation-overlay';
 
 export const MAX_EDIT_RETRIES = 3;
 
-export interface TakeCheck extends Verification { line: string; words: Word[]; segments: Segment[]; durationMs: number; terminal?: string; error?: string }
+export interface TakeCheck extends Verification { line: string; words: Word[]; segments: Segment[]; durationMs: number; editedMs: number; terminal?: string; error?: string }
 type Params = { durationSeconds?: number; origin?: string; edit?: TakeCheck; editLine?: string } & Record<string, unknown>;
 type Gen = typeof videoGenerations.$inferSelect;
 
@@ -65,7 +65,8 @@ export async function checkTake(projectId: number, g: Gen, line: string, deps: E
       // Without a second opinion an uncertain take is held back, but nothing is paid for on a doubt.
       try { v.verdict = await deps.judge(projectId, line, v); } catch (err) { error = `The second check could not run: ${(err as Error).message.slice(0, 160)}`; }
     }
-    const check: TakeCheck = { ...v, line, words, segments: keepSegments(levels), durationMs: levels.length * 20, ...(error ? { error } : {}) };
+    const segs = keepSegments(levels);
+    const check: TakeCheck = { ...v, line, words, segments: segs, durationMs: levels.length * 20, editedMs: keptMs(segs), ...(error ? { error } : {}) };
     await save(g, check);
     return check;
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
@@ -99,6 +100,9 @@ async function settleScene(projectId: number, scene: typeof videoScreens.$inferS
   }
   if (newer.some((t) => ACTIVE.includes(t.status))) return;
   if (scene.screenNumber === 1) return stop(`${check.issues.join(' ')} Scene 1 is your choice: approve another take.`);
+
+  const failedWithReason = newer.find((t) => t.status === 'failed' && t.errorMessage);
+  if (failedWithReason) return stop(`${check.issues.join(' ')} The provider rejected a regeneration: ${failedWithReason.errorMessage!.slice(0, 200)}`);
 
   const retries = takes.filter((t) => (t.params as Params | null)?.origin === 'edit_retry' && (t.params as Params).editLine === scene.dialogue);
   if (retries.length >= MAX_EDIT_RETRIES) return stop(`${check.issues.join(' ')} It was generated ${MAX_EDIT_RETRIES} more times without success.`);
