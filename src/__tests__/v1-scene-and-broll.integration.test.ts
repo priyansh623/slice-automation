@@ -16,6 +16,9 @@ vi.mock('@/lib/object-store', () => ({ getStorage: () => ({ put: async () => und
 
 import { parsePlan, planRemaining, queueScene1, runScene1Candidates, scene1Durations, onTakeFailed, MAX_TAKE_ATTEMPTS } from '@/services/scene-production';
 import { approveScene, startProductionOnce } from '@/services/production-pipeline';
+import { setBrollRecommender } from '@/lib/broll-v1/skill';
+import { setIdentityReplacer } from '@/lib/broll-v1/identity';
+import { maybeFirstCut } from '@/services/first-cut';
 import { applyRecommendation, moreTakes, recommendBroll, runCharacterTakePass, selectCharacterTake, type BrollDeps } from '@/services/broll-v1';
 
 const USER = '00000000-0000-4000-8000-0000000000e1';
@@ -103,6 +106,92 @@ describe('B-roll', () => {
   const deps = (over: Partial<BrollDeps> = {}): BrollDeps => ({
     replacer: { name: 'fake', replace: async () => ({ image: Buffer.from('i'), contentType: 'image/png' }) }, now: () => Date.now(), store: async (_p, id) => `take-${id}.mp4`,
     provider: { uploadReferenceImage: async () => ({ mediaGenerationId: 'ref' }), submitGeneration: async (x: { model: string; aspectRatio: string }) => { jobs.push(`${x.model} ${x.aspectRatio}`); return { jobId: `j${jobs.length}` }; }, pollJob: async () => ({ status: 'completed' as const, videoUrl: 'https://x/v' }), downloadVideo: async () => ({ tempPath: path.join(tmp, 'v'), contentType: 'video/mp4' }) } as never, ...over,
+  });
+
+  it('the skill places library clips, only suggests character B-roll, and is asked once', async () => {
+    const { p } = await project();
+    const assetId = await reference();
+    let calls = 0;
+    setBrollRecommender({ recommend: async () => { calls++; return [{ sceneNumber: 2, kind: 'character', assetId, startMs: 0, durationMs: 3000, details: { source: 'skill' } }]; } });
+    try {
+      expect(await recommendBroll(p.id, USER)).toEqual({ applied: 1, skill: true });
+      expect(await recommendBroll(p.id, USER)).toEqual({ applied: 0, skill: true });
+      expect(calls).toBe(1);
+      const rows = () => db.select().from(schema.brollRecommendations).where(eq(schema.brollRecommendations.videoProjectId, p.id));
+      const [suggested] = await rows();
+      expect([suggested.status, suggested.identityStatus, suggested.characterItemId]).toEqual(['suggested', null, null]);
+      expect(await db.select().from(schema.characterBrollTakes).where(eq(schema.characterBrollTakes.recommendationId, suggested.id))).toHaveLength(0);
+      // The person asks for it: the suggestion becomes a real request.
+      expect((await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'character', assetId, startMs: 0, durationMs: 3000 }, 1)).status).toBe('generating');
+      expect((await rows()).map((r) => r.status)).toEqual(['generating']);
+    } finally { setBrollRecommender(null); }
+  });
+
+  it('a library clip is placed playing from the point the skill chose', async () => {
+    const { p } = await project();
+    const now = Date.now();
+    const [clip] = await db.insert(schema.brollClips).values({ userId: USER, title: 'c', storagePath: `c-${now}.mp4`, durationSeconds: 4, createdAt: now, updatedAt: now } as never).returning();
+    const [category] = await db.insert(schema.brollCategories).values({ name: `n${now}`, slug: `n${now}`, createdAt: now, updatedAt: now } as never).returning();
+    await db.insert(schema.brollClipCategories).values({ clipId: clip.id, categoryId: category.id, createdAt: now } as never);
+    const r = await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'generic', assetId: clip.id, startMs: 0, durationMs: 2000, details: { sourceStartMs: 2000 } });
+    expect(r.status).toBe('placed');
+    const [overlay] = await db.select().from(schema.videoOverlays).where(eq(schema.videoOverlays.videoProjectId, p.id));
+    expect([overlay.sourceStartMs, overlay.durationMs, overlay.placementSource]).toEqual([2000, 2000, 'manual']);
+    await applyRecommendation(p.id, USER, { sceneNumber: 2, kind: 'generic', assetId: clip.id, startMs: 3000, durationMs: 1000, details: { source: 'skill' } });
+    expect((await db.select().from(schema.videoOverlays).where(eq(schema.videoOverlays.videoProjectId, p.id))).map((o) => o.placementSource).sort()).toEqual(['auto', 'manual']);
+  });
+
+  it('with a generator connected, character B-roll is made by itself, one video, and the first cut waits for it', async () => {
+    const { p } = await project();
+    const assetId = await reference();
+    setBrollRecommender({ recommend: async () => [{ sceneNumber: 2, kind: 'character', assetId, startMs: 0, durationMs: 3000, details: { source: 'skill' } }] });
+    setIdentityReplacer(deps().replacer);
+    try {
+      await recommendBroll(p.id, USER);
+      const [rec] = await db.select().from(schema.brollRecommendations).where(eq(schema.brollRecommendations.videoProjectId, p.id));
+      expect([rec.status, rec.identityStatus]).toEqual(['generating', 'queued']);
+      expect(await db.select().from(schema.characterBrollTakes).where(eq(schema.characterBrollTakes.recommendationId, rec.id))).toHaveLength(1);
+      // Every scene has a finished take, and the cut still waits.
+      await db.update(schema.videoProjects).set({ productionStartedAt: Date.now() }).where(eq(schema.videoProjects.id, p.id));
+      await db.delete(schema.promptGenerationTasks).where(eq(schema.promptGenerationTasks.videoProjectId, p.id));
+      for (const s of await db.select().from(schema.videoScreens).where(eq(schema.videoScreens.videoProjectId, p.id))) {
+        const [v] = await db.insert(schema.screenPromptVersions).values({ videoScreenId: s.id, version: 99, promptText: 'x', source: 'manual', createdAt: Date.now() } as never).returning();
+        const [g] = await db.insert(schema.videoGenerations).values({ videoScreenId: s.id, promptVersionId: v.id, status: 'completed', createdAt: Date.now(), updatedAt: Date.now() } as never).returning();
+        await db.update(schema.videoScreens).set({ selectedGenerationId: g.id }).where(eq(schema.videoScreens.id, s.id));
+      }
+      expect(await maybeFirstCut(p.id)).toMatchObject({ queued: false, reason: 'broll' });
+      // A video that never arrives does not hold the cut for ever.
+      await db.update(schema.brollRecommendations).set({ createdAt: Date.now() - 31 * 60_000 }).where(eq(schema.brollRecommendations.id, rec.id));
+      expect((await maybeFirstCut(p.id)).reason).not.toBe('broll');
+      // An image request lost to a restart is given up, not sent again.
+      await db.update(schema.brollRecommendations).set({ identityStatus: 'working', updatedAt: Date.now() - 11 * 60_000 }).where(eq(schema.brollRecommendations.id, rec.id));
+      await runCharacterTakePass(deps());
+      const [after] = await db.select().from(schema.brollRecommendations).where(eq(schema.brollRecommendations.id, rec.id));
+      expect([after.status, after.identityStatus]).toEqual(['failed', 'failed']);
+    } finally { setBrollRecommender(null); setIdentityReplacer(null); }
+  });
+
+  it('the finished character video is part of the first cut', async () => {
+    const { p } = await project();
+    const assetId = await reference();
+    setBrollRecommender({ recommend: async () => [{ sceneNumber: 2, kind: 'character', assetId, startMs: 0, durationMs: 3000, details: { source: 'skill' } }] });
+    setIdentityReplacer(deps().replacer);
+    try {
+      await recommendBroll(p.id, USER);
+      fs.writeFileSync(path.join(tmp, 'v'), 'v');
+      for (let i = 0; i < 3; i++) { await db.update(schema.characterBrollTakes).set({ nextPollAt: 0 }); await runCharacterTakePass(deps()); }
+      await db.update(schema.videoProjects).set({ productionStartedAt: Date.now() }).where(eq(schema.videoProjects.id, p.id));
+      await db.delete(schema.promptGenerationTasks).where(eq(schema.promptGenerationTasks.videoProjectId, p.id));
+      for (const s of await db.select().from(schema.videoScreens).where(eq(schema.videoScreens.videoProjectId, p.id))) {
+        const [v] = await db.insert(schema.screenPromptVersions).values({ videoScreenId: s.id, version: 99, promptText: 'x', source: 'manual', createdAt: Date.now() } as never).returning();
+        const [g] = await db.insert(schema.videoGenerations).values({ videoScreenId: s.id, promptVersionId: v.id, status: 'completed', storagePath: `g-${s.id}.mp4`, durationSeconds: 8, createdAt: Date.now(), updatedAt: Date.now() } as never).returning();
+        await db.update(schema.videoScreens).set({ selectedGenerationId: g.id }).where(eq(schema.videoScreens.id, s.id));
+      }
+      vi.stubEnv('BROLL_OVERLAYS_ENABLED', 'true');
+      const cut = await maybeFirstCut(p.id);
+      expect(cut).toMatchObject({ queued: true });
+      expect(await db.select().from(schema.videoCompilationOverlays).where(eq(schema.videoCompilationOverlays.compilationId, cut.compilationId!))).toHaveLength(1);
+    } finally { setBrollRecommender(null); setIdentityReplacer(null); vi.unstubAllEnvs(); }
   });
 
   it('with no skill registered nothing is recommended; a missing asset is left empty', async () => {

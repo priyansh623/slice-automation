@@ -2,7 +2,7 @@
 //  - Anthropic, useapi and the Flow account are read from the main app's own env file, only those names;
 //  - if the main app has no readable Anthropic key, the one in the sibling soma-workflow project is used (approved by the owner);
 //  - R2 settings come from the linked Vercel project through `vercel env run`, only the five R2 names.
-// Database and sign-in stay local. Usage: node local/connected.mjs verify | web | worker | validate-omni <image>
+// Database and sign-in stay local. Usage: node local/connected.mjs verify | web | worker | validate-omni <image> | broll-skill <project> [--dry]
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,6 +35,7 @@ if (first !== '--inner') {
     SOMA_REAL_PROVIDERS: 'true', MOCK_USEAPI: '', SOMA_LOCAL_FLOW_URL: '', ANTHROPIC_BASE_URL: 'https://api.anthropic.com',
     R2_KEY_PREFIX: 'v1-local/', STORAGE_WRITE_PROVIDER: 'r2', STORAGE_WRITE_PROVIDER_BROLL: 'r2', STORAGE_FAILOVER: 'off',
     IDENTITY_PROVIDER: 'useapi-nano-banana-pro',
+    V1_AUTO_EDIT: 'true', ...(process.env.V1_AUTO_CHARACTER_BROLL ? { V1_AUTO_CHARACTER_BROLL: process.env.V1_AUTO_CHARACTER_BROLL } : {}),
     // Nothing paid can be sent until a number is given on the command line.
     SOMA_MAX_PAID_REQUESTS: process.env.SOMA_MAX_PAID_REQUESTS ?? '0', SOMA_MAX_MODEL_REQUESTS: process.env.SOMA_MAX_MODEL_REQUESTS ?? '0',
   });
@@ -43,7 +44,7 @@ if (first !== '--inner') {
   if (missing.length) console.log(`[connected] missing: ${missing.join(', ')}`);
   if (second === 'verify') { Object.assign(process.env, env); await import('./verify.mjs'); }
   else {
-    const cmd = second === 'r2-get' ? ['node_modules/.bin/tsx', ['local/r2-get.ts', ...process.argv.slice(4)]] : second === 'r2-check' ? ['node_modules/.bin/tsx', ['local/r2-check.ts']] : second === 'validate-omni' ? ['node_modules/.bin/tsx', ['local/validate-omni.ts', ...process.argv.slice(4)]] : second === 'worker' ? ['node_modules/.bin/tsx', ['src/worker/index.ts']] : ['node_modules/.bin/next', ['dev', '--hostname', '127.0.0.1', '--port', '3100']];
+    const cmd = second === 'r2-get' ? ['node_modules/.bin/tsx', ['local/r2-get.ts', ...process.argv.slice(4)]] : second === 'r2-check' ? ['node_modules/.bin/tsx', ['local/r2-check.ts']] : second === 'validate-omni' ? ['node_modules/.bin/tsx', ['local/validate-omni.ts', ...process.argv.slice(4)]] : second === 'edit-demo' ? ['node_modules/.bin/tsx', ['local/edit-demo.ts']]: second === 'seed-multi' ? ['node_modules/.bin/tsx', ['local/seed-multi.ts']]: second === 'fetch-video' ? ['node_modules/.bin/tsx', ['local/fetch-video.ts', ...process.argv.slice(4)]]: second === 'short-cut' ? ['node_modules/.bin/tsx', ['local/short-cut.ts']]: second === 'char-sheet' ? ['node_modules/.bin/tsx', ['local/char-sheet.ts']]: second === 'lookalike' ? ['node_modules/.bin/tsx', ['local/lookalike.ts']]: second === 'broll-skill' ? ['node_modules/.bin/tsx', ['local/broll-skill.ts', ...process.argv.slice(4)]]: second === 'worker' ? ['node_modules/.bin/tsx', ['src/worker/index.ts']] : ['node_modules/.bin/next', ['dev', '--hostname', '127.0.0.1', '--port', '3100']];
     const p = spawn(cmd[0], cmd[1], { cwd: V1, env, stdio: 'inherit' });
     for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => p.kill(s));
     p.on('exit', (code) => process.exit(code ?? 1));

@@ -152,6 +152,8 @@ export async function saveConversation(
 }
 
 export interface CallClaudeOptions {
+  /** For answers that do not fit the default (a whole script's scene prompts). */
+  maxTokens?: number;
   videoScreenId?: number;
   fresh?: boolean;
   image?: EncodedImage;
@@ -165,7 +167,7 @@ export async function callClaude(
   systemPrompt?: string,
   options?: CallClaudeOptions,
 ): Promise<string> {
-  const { videoScreenId, fresh = false, image, model, thinking = true } = options ?? {};
+  const { videoScreenId, fresh = false, image, model, thinking = true, maxTokens } = options ?? {};
 
   // `history` is exactly what is stored (legacy base64 blocks and/or image references). `apiHistory` is the same
   // conversation with every reference replaced by the image Claude originally saw.
@@ -199,13 +201,16 @@ export async function callClaude(
     { role: 'user', content: apiUserContent },
   ];
 
-  const response = await getClient().messages.create({
+  const request = {
     model: model ?? MODEL(),
-    max_tokens: 8192,
-    ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
+    max_tokens: maxTokens ?? 8192,
+    ...(thinking ? { thinking: { type: 'adaptive' as const } } : {}),
     system: systemPrompt,
     messages,
-  });
+  };
+  // A long answer is streamed, so the request does not time out while it is being written.
+  const response = maxTokens ? await getClient().messages.stream(request).finalMessage() : await getClient().messages.create(request);
+  if (maxTokens && response.stop_reason === 'max_tokens') throw new Error('The answer was too long and was cut off. Split the script or raise the limit.');
 
   const assistantText = response.content
     .filter((b) => b.type === 'text')

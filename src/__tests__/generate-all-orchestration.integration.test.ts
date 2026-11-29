@@ -158,7 +158,7 @@ describe('Generate all with the real worker queue', () => {
 
 describe('the script breakdown lifecycle on the real worker with a controlled model', () => {
   const create = async () => {
-    const res = await createProject(new NextRequest('http://localhost/api/v1/video-projects', { method: 'POST', body: JSON.stringify({ name: 'New', originalScript: 'A script long enough to split into scenes.', baseImagePath: `${USER}/x.png` }), headers: { 'content-type': 'application/json' } }));
+    const res = await createProject(new NextRequest('http://localhost/api/v1/video-projects', { method: 'POST', body: JSON.stringify({ name: 'New', originalScript: 'A script long enough to split into scenes.', baseImagePath: `${USER}/x.png`, workflow: 'v1' }), headers: { 'content-type': 'application/json' } }));
     expect(res.status).toBe(201); return (await res.json()) as { id: number };
   };
   const jobs = async (id: number) => db.select().from(schema.promptGenerationTasks).where(eq(schema.promptGenerationTasks.videoProjectId, id));
@@ -244,7 +244,7 @@ describe('the whole pipeline across projects, and existing data', () => {
   });
 
   it('a changed script is recognised as outdated, while an edit of one scene\'s words changes nothing about the project analysis and no asset or version is deleted', async () => {
-    const { id } = await createProject(new NextRequest('http://localhost/api/v1/video-projects', { method: 'POST', body: JSON.stringify({ name: 'N', originalScript: 'A script long enough to split into scenes.', baseImagePath: `${USER}/x.png` }), headers: { 'content-type': 'application/json' } })).then((r) => r.json() as Promise<{ id: number }>);
+    const { id } = await createProject(new NextRequest('http://localhost/api/v1/video-projects', { method: 'POST', body: JSON.stringify({ name: 'N', originalScript: 'A script long enough to split into scenes.', baseImagePath: `${USER}/x.png`, workflow: 'v1' }), headers: { 'content-type': 'application/json' } })).then((r) => r.json() as Promise<{ id: number }>);
     await processPromptTasks();
     let [proj] = await db.select().from(schema.videoProjects).where(eq(schema.videoProjects.id, id));
     expect(proj.analysisScriptHash).toBeTruthy(); expect(analysisOutdated(proj)).toBe(false);

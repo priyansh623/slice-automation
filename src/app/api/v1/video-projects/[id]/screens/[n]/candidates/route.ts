@@ -87,6 +87,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       status: productStatus(g.status), active: isActiveStatus(g.status), comparable: g.status === 'completed',
       mediaUrl: g.videoStoragePath ? signed.get(g.videoStoragePath) ?? null : null,
       resolution: '720p' as const, upscale: upscaleStatusOf(ups.filter((u) => u.generationId === g.id)),
+      // The automatic editor's dialogue check of this take, when it has run (words only, not pronunciation).
+      dialogueCheck: (g.params as { edit?: { verdict: string; issues: string[] } } | null)?.edit ? { verdict: (g.params as { edit: { verdict: string } }).edit.verdict, issues: (g.params as { edit: { issues: string[] } }).edit.issues } : null,
       approved: screen.approvedGenerationId === g.id, error: g.status === 'failed' || g.status === 'submit_unknown' ? publicError(g.errorMessage) : null,
       createdAt: g.createdAt, finishedAt: g.finishedAt,
     };

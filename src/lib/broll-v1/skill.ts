@@ -1,10 +1,14 @@
 /**
- * The boundary for the B-roll recommendation skill, which has NOT been provided yet. There is no default logic here on purpose: until a recommender is
- * registered, nothing is recommended. The skill decides what to place; this application only checks that what it names exists and places it.
+ * The boundary for the B-roll recommendation skill (./recommender.ts, registered by the worker). Until a recommender is registered, nothing is
+ * recommended. The skill decides what to place; this application only checks that what it names exists and places it.
  */
 export interface BrollSkillInput {
   script: string;
-  scenes: Array<{ sceneNumber: number; dialogue: string; durationMs: number }>;
+  scenes: Array<{ sceneNumber: number; dialogue: string; durationMs: number; context?: string }>;
+  /** The project's character, as the person described them. */
+  character?: string;
+  /** Where the project's character image is stored (uploads). Not part of what is written to the model as text. */
+  characterImagePath?: string;
 }
 export interface BrollRecommendation {
   sceneNumber: number;

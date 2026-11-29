@@ -14,6 +14,7 @@
  * Capacity: provider limits are shared by every worker because the in-flight count is read from the database under an advisory lock.
  * Fairness: queued rows are taken round-robin across projects (then oldest first), so one project cannot monopolise the capacity.
  */
+import { withStillCamera } from '@/lib/video/still-camera';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
@@ -254,7 +255,7 @@ export async function submitOne(id: number, deps: JobDeps = defaultJobDeps(), li
   const params = (gen.params as GenerationParams | null) ?? requestParams(gen.durationSeconds ?? defaultDuration(screen.durationSeconds));
   try {
     const referenceImageMediaId = process.env.MOCK_USEAPI === 'true' ? 'mock-media-id' : await deps.ensureReference(screen.videoProjectId, deps.provider);
-    const res = await deps.provider.submitGeneration({ prompt: pv.promptText, model: params.model, referenceImageMediaId, duration: params.durationSeconds, aspectRatio: params.aspectRatio, resolution: params.resolution, correlationId: `gen-${id}-a${gen.attempts}` });
+    const res = await deps.provider.submitGeneration({ prompt: withStillCamera(pv.promptText), model: params.model, referenceImageMediaId, duration: params.durationSeconds, aspectRatio: params.aspectRatio, resolution: params.resolution, correlationId: `gen-${id}-a${gen.attempts}` });
     const now = deps.now();
     await db.update(videoGenerations).set({
       jobId: res.jobId, status: 'pending', submittedAt: now, claimedAt: null, errorMessage: null, nextPollAt: now + nextPollDelayMs(0, 0), updatedAt: now,

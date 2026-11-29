@@ -122,6 +122,10 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
     setPending(f); setMessage('');
     api.categories().then((tree) => setCategories(tree.flatMap((c) => [c, ...c.children.map((x) => ({ id: x.id, name: `${c.name} / ${x.name}` }))]))).catch((e) => setMessage(e.message));
   };
+  // Scene images the skill suggests for this scene; nothing is made from them until the person asks.
+  const suggested = filter !== 'Recommended' || picking.replace ? [] : mine.filter((r) => r.status === 'suggested').flatMap((r) => r.images.map((a) => ({ ...a, rec: r })))
+    .filter((a, i, all) => all.findIndex((x) => x.id === a.id) === i);
+  const making = filter === 'Character' || (filter === 'Recommended' && scenesPicked.length > 0);
   // A picture for each finished take of this scene; the links are asked for only while the pop-up is open.
   const ready = character.map((t) => t.id).join();
   useEffect(() => {
@@ -193,7 +197,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
     <Dialog title={`${picking.replace ? 'Replace' : 'Add'} B-roll · Scene ${scene.sceneNumber}`} width={1100} onClose={onClose}
       head={<>
         <div style={{ display: 'flex', background: '#ECECE8', borderRadius: 10, padding: 3, gap: 2 }}>
-          {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => { setFilter(f); setChosen(null); setMessage(''); setPage(1); }} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
+          {FILTERS.map((f) => <button key={f} aria-pressed={filter === f} onClick={() => { setFilter(f); setChosen(null); setScenesPicked([]); setMessage(''); setPage(1); }} style={{ height: 30, padding: '0 10px', border: 'none', borderRadius: 7, background: filter === f ? '#fff' : 'transparent', font: '500 13px/1 Satoshi' }}>{f}</button>)}
         </div>
         <input ref={file} type="file" accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,image/jpeg,image/png,image/webp" hidden onChange={(e) => { choose(e.target.files?.[0]); e.target.value = ''; }} />
         <button className="secondary" disabled={uploading} onClick={() => file.current?.click()} style={{ ...small, marginLeft: 'auto' }}>Upload your own</button>
@@ -219,6 +223,12 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8 }}>Take {t.number}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: '#71717A' }}>Character</div>
             </button>
           ))}
+          {suggested.map((a) => (
+            <button key={`s${a.id}`} aria-label={`Suggested scene image ${a.id}`} aria-pressed={scenesPicked.includes(a.id)} title={a.rec.reason ?? undefined} onClick={() => toggleScene(a)} style={{ border: 'none', background: 'none', padding: 0, textAlign: 'left', ...outline(scenesPicked.includes(a.id)) }}>
+              <div style={{ aspectRatio: '9 / 16', borderTop: `4px solid ${COLOR.character}`, background: a.thumbUrl ? `#ECECE8 url('${a.thumbUrl}') center/cover` : '#ECECE8' }} />
+              <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8 }}>At {Math.round(a.rec.startMs / 1000)}s for {Math.round(a.rec.durationMs / 1000)}s</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: '#5B3DF5' }}>Character · Suggested</div>
+            </button>
+          ))}
           {filter === 'Character' && (references ?? []).map((a) => (
             <button key={`r${a.id}`} aria-label={a.originalFilename ?? `Reference ${a.id}`} aria-pressed={scenesPicked.includes(a.id)} onClick={() => toggleScene(a)} style={{ position: 'relative', border: 'none', background: 'none', padding: 0, ...outline(scenesPicked.includes(a.id)) }}>
               {scenesPicked.includes(a.id) && <span aria-hidden style={{ position: 'absolute', top: 10, right: 6, zIndex: 1, width: 20, height: 20, borderRadius: '50%', background: '#5B3DF5', color: '#fff', font: '500 12px/20px Satoshi', textAlign: 'center' }}>{scenesPicked.indexOf(a.id) + 1}</span>}
@@ -233,17 +243,17 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: c.note ? '#5B3DF5' : '#71717A' }}>{c.note ? 'Generic · Recommended' : 'Generic'}</div>
             </button>
           ))}
-          {filter !== 'Character' && !character.length && !generic.length && <div style={{ gridColumn: '1 / -1', ...hint }}>{filter === 'Recommended' ? 'Nothing recommended for this scene. Look under Generic or Character.' : 'No clips yet. Upload your own.'}</div>}
+          {filter !== 'Character' && !character.length && !generic.length && !suggested.length && <div style={{ gridColumn: '1 / -1', ...hint }}>{filter === 'Recommended' ? 'Nothing recommended for this scene. Look under Generic or Character.' : 'No clips yet. Upload your own.'}</div>}
           {more && filter !== 'Character' && <button className="secondary" onClick={() => setPage((p) => p + 1)} style={{ ...small, gridColumn: '1 / -1' }}>Load more</button>}
         </div>
         <div style={{ width: 230, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
           {reference?.thumbUrl ? <div style={{ width: 230, height: 300, background: `#ECECE8 url('${reference.thumbUrl}') center/contain no-repeat` }} /> : preview ? <Video key={preview} width={230} height={330} url={preview} /> : <div style={{ width: 230, height: 330, background: '#F4F4F1', display: 'grid', placeItems: 'center', padding: 20, boxSizing: 'border-box', textAlign: 'center', font: '400 13px/1.5 Satoshi', color: '#71717A' }}>Pick a clip to preview it in the scene.</div>}
           <div style={{ display: 'flex', height: 20, gap: 2, font: '500 11px/20px Satoshi', textAlign: 'center' }}>
             {picking.startMs > 0 && <span style={{ flex: Math.max(picking.startMs, 900), background: '#E4E4DE', overflow: 'hidden' }}>Original</span>}
-            <span style={{ flex: picking.durationMs, background: filter === 'Character' || (chosen && 'takeId' in chosen) ? COLOR.character : COLOR.generic, color: '#fff', overflow: 'hidden' }}>B-roll</span>
+            <span style={{ flex: picking.durationMs, background: making || (chosen && 'takeId' in chosen) ? COLOR.character : COLOR.generic, color: '#fff', overflow: 'hidden' }}>B-roll</span>
             {scene.durationMs > picking.startMs + picking.durationMs && <span style={{ flex: Math.max(scene.durationMs - picking.startMs - picking.durationMs, 900), background: '#E4E4DE', overflow: 'hidden' }}>Original</span>}
           </div>
-          {filter === 'Character' ? <>
+          {making ? <>
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, font: '500 13.5px/1.3 Satoshi' }}>Videos per scene
               <select value={count} onChange={(e) => setCount(Number(e.target.value))} style={{ height: 34, border: '1px solid #E2E2DD', borderRadius: 8, background: '#fff', font: '500 13.5px/1 Satoshi', padding: '0 8px' }}>
                 {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}

@@ -2,6 +2,7 @@
  * Scene video generation as persistent jobs (services/video-jobs.ts), on an in-memory Postgres built from the real migrations (0030 included).
  * The only fake is the video provider: every submitGeneration call is one PAID job, so these tests count them.
  */
+import { withStillCamera } from '@/lib/video/still-camera';
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -203,7 +204,7 @@ describe('claiming and concurrency', () => {
     await queueSceneGeneration({ screenId: scenes[1].screen.id, promptVersionId: scenes[1].pv.id, priority: 0, origin: 'generate_all' });
     await queueSceneGeneration({ screenId: scenes[2].screen.id, promptVersionId: scenes[2].pv.id, priority: 10, origin: 'single' });
     const f = fake(); await runVideoPass(depsOf(f), limits({ submitConcurrency: 1, maxInFlight: 20 }));
-    expect(f.calls).toHaveLength(1); expect(f.calls[0].prompt).toBe('prompt 3');
+    expect(f.calls).toHaveLength(1); expect(f.calls[0].prompt).toBe(withStillCamera('prompt 3'));
   });
 });
 
@@ -214,7 +215,7 @@ describe('submission', () => {
     await queueCandidateBatch({ screenId: a.screen.id, promptVersionId: a.pv.id, durations: [6, 8, 10] });
     const f = fake(); await runVideoPass(depsOf(f), limits({ submitConcurrency: 5 }));
     expect(f.calls.map((c) => c.duration).sort((a, b) => a - b)).toEqual([6, 8, 10]);
-    expect(new Set(f.calls.map((c) => c.prompt))).toEqual(new Set(['prompt 1']));          // one prompt, never rewritten per candidate
+    expect(new Set(f.calls.map((c) => c.prompt))).toEqual(new Set([withStillCamera('prompt 1')]));          // one prompt, never rewritten per candidate
     expect(new Set(f.calls.map((c) => c.ref))).toEqual(new Set(['media-1']));              // one master reference image
     expect(new Set(f.calls.map((c) => `${c.model}/${c.resolution}`))).toEqual(new Set(['omni-flash-1.2/720p']));
     expect(f.calls.every((c) => /^gen-\d+-a1$/.test(c.correlationId))).toBe(true);

@@ -22,3 +22,7 @@ docs/*.mp4
 docs/*.jpg
 docs/design-final/
 docs/*.png
+
+# Local runtime data (logs, models, media, state)
+local/data/
+local/stand-ins.log

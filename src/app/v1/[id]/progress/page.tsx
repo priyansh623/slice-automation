@@ -43,16 +43,23 @@ export default function Producing() {
     : planTask?.state === 'failed'
       ? { label: 'Generating scenes', status: 'Failed', done: 0, total: 1, state: 'failed', error: planTask.error, retry: () => void v1.run(() => api.retryTask(id, planTask.key)) }
       : { label: rest.length > 1 ? `Generating scenes 2 to ${scenes.length}` : 'Generating scene 2', done: ready, total: rest.length || 1, status: planned && !rest.length ? 'Nothing to add' : `${ready} of ${rest.length}`, state: planned && ready === rest.length ? 'done' : 'running' };
+  // The automatic editor's rows, present only when it is on.
+  const checks = tasks.filter((t) => t.row === 'check');
+  const stopped = checks.find((t) => t.state === 'failed');
+  const regenerating = checks.find((t) => t.state === 'generating');
+  const passed = checks.filter((t) => t.state === 'ready').length;
+  const checkRow: Row[] = checks.length ? [{ label: regenerating ? 'Regenerating failed scenes' : 'Verifying dialogue', done: passed, total: checks.length, status: stopped ? 'Failed' : `${passed} of ${checks.length}`, error: stopped?.error, state: stopped ? 'failed' : passed === checks.length ? 'done' : 'running' }] : [];
   const rows: Row[] = [
     sceneRow,
+    ...checkRow,
     group('Matching generic B-roll', broll.filter((t) => t.label !== 'Character B-roll'), planned ? 'Nothing to add' : 'Waiting'),
     group('Generating Character B-roll images', character, 'Not available yet'),
     group('Generating Character B-roll videos', character, 'Not available yet'),
-    { label: 'Assembling the complete video', retry: video?.state === 'failed' ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
+    { label: video?.state === 'generating' && checks.length ? video.label : checks.length ? 'Editing and rendering the video' : 'Assembling the complete video', retry: video?.state === 'failed' ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
   ];
 
   return (
-    <Stage width={880} height={760} overlay={<Notes v1={v1} />}>
+    <Stage width={880} height={checks.length ? 850 : 760} overlay={<Notes v1={v1} />}>
       <div style={{ width: 640, margin: '0 auto', padding: '24px 0', textAlign: 'center' }}>
         <h1 style={title(30)}>{latest ? 'Your first cut is ready' : 'Producing your video'}</h1>
         <div style={{ ...muted, fontSize: 15.5, margin: '12px -100px 0' }}>Scene 1 is approved. Soma is generating the remaining scenes and B-roll, then assembling the video.</div>
@@ -60,7 +67,7 @@ export default function Producing() {
           {rows.map((r, i) => (
             <div key={i} style={{ padding: '18px 0 16px', borderBottom: i < rows.length - 1 ? '1px solid #F0F0EC' : 'none' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                <span style={{ width: 38, height: 38, flexShrink: 0, borderRadius: '50%', boxSizing: 'border-box', display: 'flex', alignItems: 'center', justifyContent: 'center', background: r.state === 'done' ? '#111113' : r.state === 'running' ? '#EFEBFF' : '#F4F4F1', color: r.state === 'done' ? '#fff' : r.state === 'running' ? '#5B3DF5' : r.state === 'failed' ? '#B42318' : '#A1A1AA' }}><Icon name={r.state === 'done' ? 'check' : (['film', 'layers', 'image', 'camera', 'assemble'] as const)[i]} size={18} width={1.8} /></span>
+                <span style={{ width: 38, height: 38, flexShrink: 0, borderRadius: '50%', boxSizing: 'border-box', display: 'flex', alignItems: 'center', justifyContent: 'center', background: r.state === 'done' ? '#111113' : r.state === 'running' ? '#EFEBFF' : '#F4F4F1', color: r.state === 'done' ? '#fff' : r.state === 'running' ? '#5B3DF5' : r.state === 'failed' ? '#B42318' : '#A1A1AA' }}><Icon name={r.state === 'done' ? 'check' : (checks.length ? (['film', 'check', 'layers', 'image', 'camera', 'assemble'] as const) : (['film', 'layers', 'image', 'camera', 'assemble'] as const))[i]} size={18} width={1.8} /></span>
                 <span style={{ font: '500 16px/1.3 Satoshi', flex: 1, minWidth: 0, color: r.state === 'waiting' ? '#71717A' : '#111113' }}>{r.label}</span>
                 <span style={{ font: '500 14px/1 Satoshi', flexShrink: 0, color: r.state === 'failed' ? '#B42318' : r.state === 'running' ? '#5B3DF5' : '#71717A' }}>{r.status}</span>
               </div>

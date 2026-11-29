@@ -114,7 +114,7 @@ export async function planRemaining(projectId: number): Promise<{ scenes: number
       `Reply with JSON only: {"scenes":[{"dialogue":"...","durationSeconds":6,"prompt":"..."}]}\n\n` +
       `Full script:\n${script}\n\nScene 1 dialogue (approved):\n${first.dialogue}\n\nScene 1 prompt (approved):\n${approved?.prompt ?? ''}` +
       (project.creatorDescription ? `\n\nCreator's character notes: ${project.creatorDescription}` : ''),
-      getSkill(project.skillVersion), { fresh: true, image });
+      getSkill(project.skillVersion), { fresh: true, image, maxTokens: 32_000 });
     const plan = parsePlan(answer, script, first.dialogue, project.skillVersion);
     await db.transaction(async (tx) => {
       await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
@@ -148,7 +148,7 @@ export async function planRemaining(projectId: number): Promise<{ scenes: number
 
 export const MAX_TAKE_ATTEMPTS = 3;
 /** The provider refused what was asked. Repeating it would fail the same way: the person must change the prompt or image. */
-export const isInputProblem = (message: string): boolean => /polic|safety|prohibit|blocked|violat|prominent|minor|sexual|invalid|too long|unsupported/i.test(message);
+export const isInputProblem = (message: string): boolean => /polic|safety|prohibit|blocked|filtered|violat|prominent|minor|sexual|invalid|too long|unsupported/i.test(message);
 
 /**
  * The provider definitively failed a take. In the V1 flow it is queued again (same prompt, same length) until three attempts have been made. Never used

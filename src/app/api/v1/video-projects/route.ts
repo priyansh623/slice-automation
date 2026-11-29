@@ -158,7 +158,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  let body: { name: string; originalScript: string; baseImagePath: string; skillVersion?: string; creatorDescription?: string };
+  let body: { name: string; originalScript: string; baseImagePath: string; skillVersion?: string; creatorDescription?: string; workflow?: string };
   try {
     body = (await req.json()) as typeof body;
   } catch {
@@ -187,7 +187,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         skillVersion: body.skillVersion ?? 'v3',
         creatorDescription: body.creatorDescription?.trim() || null,
         scene1HookSnapshot,
-        workflow: 'v1',          // new projects use the first-cut flow; projects without this keep the earlier one
+        workflow: body.workflow === 'v1' ? 'v1' : null,   // only the New flow tab asks for it; everything else keeps the earlier workflow
         createdAt: now,
         updatedAt: now,
       })

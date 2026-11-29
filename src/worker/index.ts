@@ -34,6 +34,9 @@ import { registerIdentityProvider, type ImageProvider } from '../lib/broll-v1/na
 import { videoWorkDisabled } from '../lib/local-safety';
 import { useapiProvider } from '../providers/useapi/provider';
 import { defaultBrollDeps, recommendBroll, runCharacterTakePass } from '../services/broll-v1';
+import { editSweep } from '../services/auto-edit';
+import { setBrollRecommender } from '../lib/broll-v1/skill';
+import { createClaudeBrollRecommender } from '../lib/broll-v1/recommender';
 import { applyScriptChange } from '../services/script-change';
 import { planRemaining, retrySweep, runScene1Candidates, startScene1AfterAnalysis } from '../services/scene-production';
 import { applySweep, settleExports, v1Sweep } from '../services/first-cut';
@@ -61,6 +64,7 @@ const requestedRoles = (env: NodeJS.ProcessEnv = process.env): Role[] | 'all' =>
 export async function main(): Promise<void> {
   if (registerIdentityProvider(useapiProvider as unknown as ImageProvider)) console.log('[worker] character replacement: Nano Banana Pro (output not yet validated).');
   validateEnv();
+  if (process.env.ANTHROPIC_API_KEY) setBrollRecommender(createClaudeBrollRecommender());
 
   const wanted = requestedRoles();
   let roles: Role[];
@@ -165,6 +169,7 @@ const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, asyn
   if (videoWorkDisabled()) return;
   await productionSweep();
   await retrySweep();
+  await editSweep();
   await v1Sweep();
   await applySweep();
   await settleExports();

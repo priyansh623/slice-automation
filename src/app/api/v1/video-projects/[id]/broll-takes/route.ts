@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db';
-import { brollRecommendations, characterBrollTakes } from '@/db/schema.pg';
+import { brollRecommendations, characterBrollTakes, studioAssets } from '@/db/schema.pg';
 import { requireProject, requireUser } from '@/lib/api-auth';
 import { getStorage } from '@/lib/object-store';
 import { applyRecommendation, moreTakes, selectCharacterTake } from '@/services/broll-v1';
@@ -27,7 +27,14 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   }
   const recs = await db.select().from(brollRecommendations).where(eq(brollRecommendations.videoProjectId, g.projectId)).orderBy(asc(brollRecommendations.id));
   const takes = recs.length ? await db.select().from(characterBrollTakes).where(inArray(characterBrollTakes.recommendationId, recs.map((r) => r.id))).orderBy(asc(characterBrollTakes.takeNumber)) : [];
-  return NextResponse.json({ characterAvailable: process.env.IDENTITY_PROVIDER === 'useapi-nano-banana-pro', recommendations: recs.map((r) => ({ id: r.id, sceneId: r.videoScreenId, kind: r.kind, status: r.status, note: r.note, selectedTakeId: r.selectedTakeId, takes: takes.filter((t) => t.recommendationId === r.id).map((t) => ({ id: t.id, number: t.takeNumber, status: t.status, durationSeconds: t.durationSeconds })) })) });
+  // Suggested character B-roll: pictures of the proposed scene image and its alternatives, to choose from.
+  const suggested = recs.filter((r) => r.status === 'suggested');
+  const proposed = new Map(suggested.map((r) => [r.id, [Number(r.assetRef), ...((r.details as { alternativeAssetIds?: number[] } | null)?.alternativeAssetIds ?? [])]]));
+  const wantedIds = [...new Set([...proposed.values()].flat())];
+  const assets = wantedIds.length ? await db.select({ id: studioAssets.id, key: studioAssets.thumbKey }).from(studioAssets).where(inArray(studioAssets.id, wantedIds)) : [];
+  const thumbs = new Map(await Promise.all(assets.map(async (a) => [a.id, a.key ? await getStorage().signedReadUrl('uploads', a.key, 3600) : null] as const)));
+  const images = (id: number) => (proposed.get(id) ?? []).filter((a) => thumbs.has(a)).map((a) => ({ id: a, thumbUrl: thumbs.get(a) ?? null }));
+  return NextResponse.json({ characterAvailable: process.env.IDENTITY_PROVIDER === 'useapi-nano-banana-pro', recommendations: recs.map((r) => ({ id: r.id, sceneId: r.videoScreenId, kind: r.kind, status: r.status, note: r.note, selectedTakeId: r.selectedTakeId, startMs: r.startOffsetMs, durationMs: r.durationMs, reason: (r.details as { reason?: string } | null)?.reason ?? null, images: images(r.id), takes: takes.filter((t) => t.recommendationId === r.id).map((t) => ({ id: t.id, number: t.takeNumber, status: t.status, durationSeconds: t.durationSeconds })) })) });
 }
 
 /** { select: takeId } puts that take on the timeline; { more: recommendationId } asks for three more. */

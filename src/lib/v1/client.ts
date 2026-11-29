@@ -16,20 +16,20 @@ async function call<T>(url: string, method = 'GET', body?: unknown): Promise<T> 
 const p = (id: string | number) => `/api/v1/video-projects/${id}`;
 const scene = (id: string | number, n: number) => `${p(id)}/screens/${n}`;
 
-export interface Take { generationId: number; durationSeconds: number | null; status: string; mediaUrl: string | null; prompt: string | null; promptVersion: number | null; error: string | null }
+export interface Take { generationId: number; durationSeconds: number | null; status: string; mediaUrl: string | null; prompt: string | null; promptVersion: number | null; error: string | null; dialogueCheck?: { verdict: string; issues: string[] } | null }
 export interface Overlay { id: number; kind: 'generic' | 'character'; title: string; anchorScreenId: number; startOffsetMs: number; durationMs: number; sourceStartMs: number; status: string; errorMessage: string | null }
 export interface Composition { scenes: Array<{ screenId: number; sceneNumber: number; durationMs: number; startMs: number; clipUrl: string | null }>; overlays: Array<Overlay & { startMs: number | null; endMs: number | null; assetUrl: string | null }>; totalMs: number }
 export interface PendingChange { screenId: number; sceneNumber: number; promptVersionId: number; promptVersion: number; durationSeconds: number }
 export interface LibraryCategory { id: number; name: string; parentId: number | null; count: number }
 export interface Category { id: number; name: string; children: Category[] }
 export interface LibraryClip { id: number; title: string; signedUrl: string | null; durationSeconds: number | null; note?: string }
-export interface Recommendation { id: number; sceneId: number; kind: string; status: string; note: string | null; selectedTakeId: number | null; takes: Array<{ id: number; number: number; status: string; durationSeconds: number }> }
+export interface Recommendation { id: number; sceneId: number; kind: string; status: string; note: string | null; selectedTakeId: number | null; startMs: number; durationMs: number; reason: string | null; images: Array<{ id: number; thumbUrl: string | null }>; takes: Array<{ id: number; number: number; status: string; durationSeconds: number }> }
 
 export const api = {
   state: (id: string) => call<V1State>(`${p(id)}/v1`),
   progress: (id: string) => call<Progress>(`${p(id)}/progress`),
   retryTask: (id: string, key: string) => call(`${p(id)}/v1`, 'POST', { retryTask: key }),
-  createProject: (body: { name: string; originalScript: string; baseImagePath: string; creatorDescription?: string }) => call<{ id: number }>('/api/v1/video-projects', 'POST', { ...body, skillVersion: 'v4' }),
+  createProject: (body: { name: string; originalScript: string; baseImagePath: string; creatorDescription?: string }) => call<{ id: number }>('/api/v1/video-projects', 'POST', { ...body, skillVersion: 'v4', workflow: 'v1' }),
   characterImage: (id: string) => call<{ url: string | null }>(`${p(id)}/v1?image=1`),
   pending: (id: string) => call<{ changes: PendingChange[] }>(`${p(id)}/pending`),
   stage: (id: string, screenId: number, durationSeconds: number) => call<{ changes: PendingChange[] }>(`${p(id)}/pending`, 'POST', { stage: { screenId, durationSeconds } }),

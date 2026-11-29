@@ -1,0 +1,81 @@
+/**
+ * The finished video, made with FFmpeg. One scene per process (so memory does not grow with the number of scenes), each cut, brought to 720x1280/30
+ * and cleaned and levelled; the scenes are then joined without re-encoding the picture, and B-roll is drawn on top by the existing compositor.
+ */
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import ffmpegPath from 'ffmpeg-static';
+import { compositeOverlaysSync, probeClip, type CompositeOverlay } from '../../worker/compilation-overlay';
+import { runWithKillTimeout } from '../../worker/ffmpeg-utils';
+import type { Segment } from './pauses';
+
+export const LOUDNESS_LUFS = -16;
+const TIMEOUT_MS = 5 * 60_000;
+const s = (ms: number) => (ms / 1000).toFixed(6);
+
+function ffmpeg(args: string[], what: string): string {
+  const r = runWithKillTimeout(ffmpegPath!, ['-y', '-nostdin', '-nostats', ...args], TIMEOUT_MS);
+  if (r.timedOut || r.spawnError || r.status !== 0) throw new Error(`FFmpeg failed while ${what}: ${(r.spawnError ?? (r.timedOut ? 'timed out' : r.stderr)).toString().slice(-500)}`);
+  return r.stderr.toString();
+}
+
+/** Gentle on purpose: rumble, clicks and a little steady noise. */
+const CLEAN = 'highpass=f=70,adeclick,afftdn=nr=6:nf=-45';
+
+function cutGraph(segments: Segment[], audio: string): string {
+  const parts = segments.flatMap((g, i) => [
+    `[0:v]trim=${s(g.startMs)}:${s(g.endMs)},setpts=PTS-STARTPTS[v${i}]`,
+    // A few milliseconds of fade at every cut, so a join never clicks.
+    `[0:a]atrim=${s(g.startMs)}:${s(g.endMs)},asetpts=PTS-STARTPTS,afade=t=in:d=0.012,afade=t=out:st=${s(Math.max(0, g.endMs - g.startMs - 12))}:d=0.012[a${i}]`,
+  ]);
+  return [...parts, `${segments.map((_, i) => `[v${i}][a${i}]`).join('')}concat=n=${segments.length}:v=1:a=1[vc][ac]`,
+    `[vc]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=30,format=yuv420p[vout]`, `[ac]${audio}[aout]`].join(';');
+}
+
+export interface SceneRender { file: string; durationMs: number; inputLufs: number | null }
+
+/** Two passes: measure the cut and cleaned sound, then level it to the same loudness as every other scene. */
+export function renderScene(input: string, output: string, segments: Segment[]): SceneRender {
+  const target = `loudnorm=I=${LOUDNESS_LUFS}:TP=-1.5:LRA=11`;
+  const log = ffmpeg(['-i', input, '-filter_complex', cutGraph(segments, `${CLEAN},${target}:print_format=json`), '-map', '[vout]', '-map', '[aout]', '-f', 'null', '-'], 'measuring a scene');
+  const json = log.match(/\{[^{}]*"input_i"[^{}]*\}/);
+  const m = json ? (JSON.parse(json[0]) as Record<string, string>) : null;
+  const usable = m && Number.isFinite(Number(m.input_i)) && Number.isFinite(Number(m.input_tp));
+  const level = usable ? `${target}:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true` : target;
+  ffmpeg(['-loglevel', 'error', '-i', input, '-filter_complex', cutGraph(segments, `${CLEAN},${level},aresample=48000`), '-map', '[vout]', '-map', '[aout]',
+    '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast', '-threads', '2', '-c:a', 'pcm_s16le', '-ac', '2', '-shortest', output], 'cutting a scene');
+  return { file: output, durationMs: Math.round(probeClip(output).durationSec * 1000), inputLufs: usable ? Number(m.input_i) : null };
+}
+
+export function joinScenes(files: string[], output: string): void {
+  const list = `${output}.txt`;
+  fs.writeFileSync(list, files.map((f) => `file '${path.resolve(f).replace(/'/g, "'\\''")}'`).join('\n'));
+  ffmpeg(['-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', output], 'joining the scenes');
+  fs.rmSync(list, { force: true });
+}
+
+export function addBroll(base: string, output: string, overlays: CompositeOverlay[], crf: number): void {
+  if (overlays.length) compositeOverlaysSync(base, output, overlays, crf, TIMEOUT_MS);
+  else fs.copyFileSync(base, output);
+}
+
+export interface QualityCheck { name: string; ok: boolean; detail: string }
+/** What can be measured about the finished file. Black is a failure; a long still picture is only reported (a UGC shot can be very still). */
+export function checkFinal(file: string, expectedMs: number): { ok: boolean; checks: QualityCheck[]; warnings: string[] } {
+  const checks: QualityCheck[] = [];
+  const warnings: string[] = [];
+  const add = (name: string, ok: boolean, detail: string) => checks.push({ name, ok, detail });
+  const info = probeClip(file);
+  add('picture and sound', info.hasAudio, `${info.width}x${info.height}, ${Math.round(info.fps)} fps, audio ${info.audioCodec ?? 'missing'}`);
+  add('size', info.width === 720 && info.height === 1280, `${info.width}x${info.height}`);
+  add('duration', Math.abs(info.durationSec * 1000 - expectedMs) <= 500, `${info.durationSec.toFixed(2)} s, expected ${(expectedMs / 1000).toFixed(2)} s`);
+  const drift = Math.abs((info.audioDurationSec ?? 0) - info.durationSec);
+  add('sound matches picture', info.hasAudio && drift <= 0.15, `${Math.round(drift * 1000)} ms apart`);
+  const log = ffmpeg(['-v', 'info', '-i', file, '-vf', 'blackdetect=d=0.15:pix_th=0.05,freezedetect=n=-60dB:d=2', '-af', 'ebur128', '-f', 'null', '-'], 'checking the finished video');
+  const black = log.match(/black_start:[\d.]+/g) ?? [];
+  add('no black picture', black.length === 0, black.join(', ') || 'none found');
+  if (/freeze_start/.test(log)) warnings.push('A picture stays still for more than 2 seconds somewhere.');
+  const loudness = [...log.matchAll(/I:\s+(-?[\d.]+) LUFS/g)].pop();
+  add('loudness', !!loudness && Math.abs(Number(loudness[1]) - LOUDNESS_LUFS) <= 3, loudness ? `${loudness[1]} LUFS` : 'not measured');
+  return { ok: checks.every((c) => c.ok), checks, warnings };
+}

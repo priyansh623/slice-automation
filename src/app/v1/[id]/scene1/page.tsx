@@ -74,7 +74,12 @@ function Review({ id, v1, state }: { id: string; v1: V1; state: V1State }) {
     if (dirty) { await api.savePrompt(id, scene.number, text); promptId = (await api.state(id)).scenes[0].prompt!.id; }
     await api.generate(id, scene.number, promptId, take?.durationSeconds ?? scene.duration ?? 8);
   }).then(() => load());
-  const approve = () => void v1.run(() => api.approveTake(id, scene.number, take!.generationId)).then((ok) => { if (ok) router.push(`/v1/${id}/progress`); });
+  const flagged = take?.dialogueCheck && take.dialogueCheck.verdict !== 'passed' ? take.dialogueCheck : null;
+  const approve = () => {
+    // Approving does not skip the check: the video is not made from a take that failed it. Nothing is generated again without being asked.
+    if (flagged && !window.confirm(`This take did not pass the dialogue check: ${flagged.issues.join(' ')}\n\nThe video will not be made until a Scene 1 take passes. Approve it anyway?`)) return;
+    void v1.run(() => api.approveTake(id, scene.number, take!.generationId)).then((ok) => { if (ok) router.push(`/v1/${id}/progress`); });
+  };
   const retry = () => {
     const unconfirmed = take!.status === 'needs_confirmation';
     if (unconfirmed && !window.confirm('The last request may have been accepted. Generating again could be charged twice. Continue?')) return;
@@ -100,6 +105,7 @@ function Review({ id, v1, state }: { id: string; v1: V1; state: V1State }) {
                 <button aria-label="Next take" onClick={() => setIndex((index + 1) % shown.length)} style={arrow('right')}><Icon name="next" size={18} width={2.4} /></button>
               </>}
             </div>
+            {flagged && <div role="alert" style={{ alignSelf: 'stretch', marginTop: 10, font: '500 12.5px/1.4 Satoshi', color: '#B42318', maxHeight: 36, overflow: 'auto' }}>Dialogue check: {flagged.issues.join(' ')}</div>}
             <div style={{ display: 'flex', gap: 6, background: '#ECECE8', borderRadius: 14, padding: 3, marginTop: 16, alignSelf: 'stretch' }}>
               {shown.map((t, i) => { const on = t === take; return (
                 <button key={t.generationId} aria-pressed={on} onClick={() => setIndex(i)} className={on ? 'primary' : ''} style={{ flex: 1, height: 51, border: 'none', borderRadius: 10, ...(on ? {} : { background: 'transparent' }), display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 3, padding: 0 }}>

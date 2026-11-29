@@ -11,15 +11,29 @@
  */
 import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { compilationSceneSelections, generationUpscales, notifications, videoCompilationOverlayCounts, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
+import { brollRecommendations, compilationSceneSelections, generationUpscales, promptGenerationTasks, notifications, videoCompilationOverlayCounts, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { MAX_COMPILATION_CLIPS, MIN_COMPILATION_CLIPS } from '@/lib/compilation-versions';
 import { overlaysEnabled, snapshotOverlaysForCompilation } from '@/lib/overlays/service';
 import { isDeletedProject } from '@/lib/project-deletion';
 import { exportStrategy } from '@/lib/export-strategy';
 import { getSilenceEditSkill, planSilenceEdits, trimsFor } from '@/services/silence-edits';
+import { autoEditEnabled, dialogueState } from '@/services/auto-edit-gate';
 import { buildSnapshot, markStaleCompilations } from '@/services/compilation-snapshot';
 
 export class CutError extends Error { constructor(message: string, public readonly status = 409, public readonly code = 'not_ready') { super(message); } }
+
+/** How long the first cut waits for automatic B-roll before it is made without what is missing. */
+const brollHoldMs = () => { const n = Number(process.env.V1_BROLL_HOLD_MINUTES ?? 30); return (Number.isFinite(n) && n >= 0 ? n : 30) * 60_000; };
+
+/** Whether B-roll for the first cut is still on its way: the scenes are being planned (the skill runs then), or a character video is being made. */
+async function brollStillComing(tx: Tx, projectId: number): Promise<boolean> {
+  const planning = await tx.select({ id: promptGenerationTasks.id }).from(promptGenerationTasks)
+    .where(and(eq(promptGenerationTasks.videoProjectId, projectId), eq(promptGenerationTasks.taskType, 'plan_remaining'), inArray(promptGenerationTasks.status, ['pending', 'processing']))).limit(1);
+  if (planning.length) return true;
+  const making = await tx.select({ id: brollRecommendations.id }).from(brollRecommendations)
+    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'), gt(brollRecommendations.createdAt, Date.now() - brollHoldMs()), sql`${brollRecommendations.details}->>'auto' = 'true'`)).limit(1);
+  return making.length > 0;
+}
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -132,6 +146,8 @@ export async function maybeFirstCut(projectId: number): Promise<{ queued: boolea
       if (p.autoCompileQueuedAt) return { queued: false, reason: 'already_queued' };
       const sel = await selections(tx, projectId);
       if ('missing' in sel) return { queued: false, reason: 'scene_videos' };
+      if (autoEditEnabled() && !(await dialogueState(sel, tx)).ready) return { queued: false, reason: 'dialogue' };
+      if (await brollStillComing(tx, projectId)) return { queued: false, reason: 'broll' };
       const cut = await insertCut(tx, projectId, sel, 'first_cut');
       await tx.update(videoProjects).set({ autoCompileQueuedAt: Date.now() }).where(eq(videoProjects.id, projectId));
       return { queued: cut.created, compilationId: cut.compilationId };
@@ -169,6 +185,11 @@ export async function applyChanges(projectId: number): Promise<ApplyResult> {
       const stuck = scenes.filter((s) => !busy.some((b) => b.screenId === s.id)).map((s) => s.screenNumber);
       if (scenes.length === 0 || stuck.length) throw new CutError(`Scene ${(stuck.length ? stuck : sel.missing).join(', ')} needs a finished take that is selected.`, 409, 'scene_videos');
       return remember(sel.missing);
+    }
+    if (autoEditEnabled()) {
+      const spoken = await dialogueState(sel, tx);
+      if (spoken.stopped.length) throw new CutError(spoken.stopped.join(' '), 409, 'dialogue');
+      if (!spoken.ready) return remember([]);
     }
     try { return await done(await insertCut(tx, projectId, sel, 'revision')); }
     catch (err) {

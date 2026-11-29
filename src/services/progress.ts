@@ -5,10 +5,11 @@
 import { and, desc, eq, gt, inArray, isNull } from 'drizzle-orm';
 import { db } from '@/db';
 import { notifications, brollRecommendations, characterBrollTakes, promptGenerationTasks, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
+import { autoEditEnabled } from '@/services/auto-edit-gate';
 import { publicError } from '@/lib/production-state';
 
 export type TaskState = 'queued' | 'generating' | 'saving' | 'ready' | 'failed' | 'needs_confirmation';
-export interface ProgressTask { key: string; row: 'script' | 'scenes' | 'broll' | 'overlay' | 'video' | 'export'; label: string; state: TaskState; attempt: number; error: string | null }
+export interface ProgressTask { key: string; row: 'script' | 'scenes' | 'check' | 'broll' | 'overlay' | 'video' | 'export'; label: string; state: TaskState; attempt: number; error: string | null }
 
 const STATE: Record<string, TaskState> = { queued: 'queued', pending: 'queued', submitting: 'generating', processing: 'generating', working: 'generating', downloading: 'saving', completed: 'ready', ready: 'ready', placed: 'ready', generating: 'generating', failed: 'failed', missing: 'failed', unplaced: 'failed', cancelled: 'failed', submit_unknown: 'needs_confirmation' };
 const stateOf = (s: string): TaskState => STATE[s] ?? 'queued';
@@ -17,7 +18,7 @@ const TASK_LABEL: Record<string, string> = { analyze_script: 'Script breakdown',
 export interface Notice { id: number; type: string; message: string }
 export async function projectProgress(projectId: number): Promise<{ active: boolean; tasks: ProgressTask[]; notices?: Notice[] }> {
   const tasks: ProgressTask[] = [];
-  const [project] = await db.select({ workflow: videoProjects.workflow, applyRequestedAt: videoProjects.applyRequestedAt, productionStartedAt: videoProjects.productionStartedAt }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+  const [project] = await db.select({ workflow: videoProjects.workflow, applyRequestedAt: videoProjects.applyRequestedAt, productionStartedAt: videoProjects.productionStartedAt, autoCompileQueuedAt: videoProjects.autoCompileQueuedAt }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   if (project?.workflow !== 'v1') return { active: false, tasks };
 
   const jobs = await db.select().from(promptGenerationTasks).where(eq(promptGenerationTasks.videoProjectId, projectId)).orderBy(desc(promptGenerationTasks.id));
@@ -42,9 +43,21 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
     tasks.push({ key: `scene:${s.id}`, row: 'scenes', label: `Scene ${s.screenNumber}`, state: stateOf(shown.status), attempt: (shown.params as { attempt?: number } | null)?.attempt ?? 1, error: shown.status === 'failed' || shown.status === 'submit_unknown' ? publicError(shown.errorMessage) : null });
   }
 
+  // The automatic editor's dialogue check, one line per scene.
+  // A video made before the editor was switched on was never checked: no rows for it.
+  if (autoEditEnabled() && project.productionStartedAt && (!project.autoCompileQueuedAt || gens.some((g) => (g.params as { edit?: unknown } | null)?.edit))) {
+    for (const s of scenes.filter((x) => x.screenNumber > 0)) {
+      const chosen = gens.find((g) => g.id === (s.selectedGenerationId ?? s.approvedGenerationId));
+      const e = (chosen?.params as { edit?: { verdict: string; line: string; terminal?: string; issues: string[] } } | null)?.edit;
+      const current = e && e.line === s.dialogue ? e : undefined;
+      const state: TaskState = current?.verdict === 'passed' ? 'ready' : current?.terminal ? 'failed' : current ? 'generating' : 'queued';
+      tasks.push({ key: `check:${s.id}`, row: 'check', label: current && state === 'generating' ? `Scene ${s.screenNumber}: generating again` : `Scene ${s.screenNumber} dialogue`, state, attempt: 1, error: current?.terminal ? `Scene ${s.screenNumber}: ${current.terminal}` : null });
+    }
+  }
+
   const recs = await db.select().from(brollRecommendations).where(eq(brollRecommendations.videoProjectId, projectId)).orderBy(brollRecommendations.id);
   const takes = recs.length ? await db.select().from(characterBrollTakes).where(inArray(characterBrollTakes.recommendationId, recs.map((r) => r.id))) : [];
-  for (const r of recs) tasks.push({ key: `broll:${r.id}`, row: 'broll', label: r.kind === 'generic' ? 'Library B-roll' : 'Character B-roll', state: stateOf(r.status), attempt: Math.max(1, r.identityAttempts, ...takes.filter((t) => t.recommendationId === r.id).map((t) => t.attempts)), error: r.note });
+  for (const r of recs.filter((x) => x.status !== 'suggested')) tasks.push({ key: `broll:${r.id}`, row: 'broll', label: r.kind === 'generic' ? 'Library B-roll' : 'Character B-roll', state: stateOf(r.status), attempt: Math.max(1, r.identityAttempts, ...takes.filter((t) => t.recommendationId === r.id).map((t) => t.attempts)), error: r.note });
 
   // A clip being prepared for the timeline: screens keep asking until it is ready.
   const preparing = await db.select({ id: videoOverlays.id }).from(videoOverlays).where(and(eq(videoOverlays.videoProjectId, projectId), eq(videoOverlays.status, 'preparing')));
@@ -52,7 +65,7 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
 
   const cuts = await db.select().from(videoCompilations).where(eq(videoCompilations.videoProjectId, projectId)).orderBy(desc(videoCompilations.id));
   const video = cuts.find((c) => c.kind !== 'export');
-  if (video) tasks.push({ key: `video:${video.id}`, row: 'video', label: video.kind === 'first_cut' ? 'First cut' : 'Updated video', state: video.status === 'processing' ? 'generating' : stateOf(video.status), attempt: 1, error: video.status === 'failed' ? video.errorMessage : null });
+  if (video) tasks.push({ key: `video:${video.id}`, row: 'video', label: (video.status === 'processing' && (video.metrics as { stage?: string } | null)?.stage) || (video.kind === 'first_cut' ? 'First cut' : 'Updated video'), state: video.status === 'processing' ? 'generating' : stateOf(video.status), attempt: 1, error: video.status === 'failed' ? video.errorMessage : null });
   if (project.applyRequestedAt) tasks.push({ key: 'video:waiting', row: 'video', label: 'Updated video, waiting for the work it needs', state: 'queued', attempt: 1, error: null });
   const approved = cuts.find((c) => c.approvedAt);
   if (approved) tasks.push({ key: `export:${approved.id}`, row: 'export', label: 'Export', state: 'ready', attempt: 1, error: null });

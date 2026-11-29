@@ -12,6 +12,7 @@
  * 2–10 clips are supported.
  */
 
+import { autoEditEnabled } from '../services/auto-edit-gate';
 import { isVideoProjectDeleted, PROJECT_DELETED_MESSAGE } from '../lib/project-deletion';
 import { CompilationError } from './compilation-error';
 import { notify } from '../services/first-cut';
@@ -262,6 +263,14 @@ async function runCompilation(projectId: number, compilationId: number, options:
   const outputStoragePath = `compilations/${projectId}/${Date.now()}-compilation-${compilationId}.mp4`;
   const [settings] = await db.select({ crf: adminSettings.compilationCrf }).from(adminSettings).where(eq(adminSettings.id, 1)).limit(1);
   const crf = settings?.crf ?? 23;
+  // The automatic editor makes V1 videos itself: checked dialogue, cut pauses, levelled sound, B-roll, quality checks.
+  if (autoEditEnabled() && (kind === 'first_cut' || kind === 'revision')) {
+    // Loaded only here, on the worker, when a video is actually edited.
+    const { renderEdited, EditError } = await import('../services/auto-edit');
+    const edited = await renderEdited(projectId, compilationId, crf).catch((err) => { throw err instanceof EditError ? new CompilationError(err.message) : err; });
+    await uploadResult(outputStoragePath, edited.video, options.uploadTimeoutMs);
+    return { outputStoragePath, method: 'ffmpeg', sourceResolution: '720p', fallbackReason: null, metrics: { clips: clips.length, method: 'auto_edit', totalMs: deps.now() - t0, report: edited.report } };
+  }
   const metrics: Record<string, unknown> = { clips: clips.length, upscaledClips: clips.filter((c) => c.upscaled).length };
 
   let fallbackReason: string | null = null;
