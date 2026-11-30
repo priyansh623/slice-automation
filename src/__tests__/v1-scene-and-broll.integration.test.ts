@@ -160,8 +160,8 @@ describe('B-roll', () => {
         await db.update(schema.videoScreens).set({ selectedGenerationId: g.id }).where(eq(schema.videoScreens.id, s.id));
       }
       expect(await maybeFirstCut(p.id)).toMatchObject({ queued: false, reason: 'broll' });
-      // A video that never arrives does not hold the cut for ever.
-      await db.update(schema.brollRecommendations).set({ createdAt: Date.now() - 31 * 60_000 }).where(eq(schema.brollRecommendations.id, rec.id));
+      // A video that definitively failed unblocks the cut: status must settle to 'failed', not just age out.
+      await db.update(schema.brollRecommendations).set({ status: 'failed' }).where(eq(schema.brollRecommendations.id, rec.id));
       expect((await maybeFirstCut(p.id)).reason).not.toBe('broll');
       // An image request lost to a restart is given up, not sent again.
       await db.update(schema.brollRecommendations).set({ identityStatus: 'working', updatedAt: Date.now() - 11 * 60_000 }).where(eq(schema.brollRecommendations.id, rec.id));
