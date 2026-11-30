@@ -80,10 +80,11 @@ export default function VideoProjectsPage() {
     const abort = new AbortController();
     setLoading(true);
     setLoadError('');
-    fetchJson<VideoProject[]>('/api/v1/video-projects', { signal: abort.signal })
+    fetchJson<{ projects: VideoProject[] } | VideoProject[]>('/api/v1/video-projects', { signal: abort.signal })
       .then((data) => {
-        if (!Array.isArray(data)) throw new Error('Unexpected answer from the server.');
-        setProjects(data);
+        const list = Array.isArray(data) ? data : (data as { projects: VideoProject[] }).projects;
+        if (!Array.isArray(list)) throw new Error('Unexpected answer from the server.');
+        setProjects(list);
         setLoading(false);
       })
       .catch((err) => {
