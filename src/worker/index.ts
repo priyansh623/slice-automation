@@ -207,7 +207,14 @@ async function runBrollLoop(): Promise<void> {
 
 const PROMPT_CONCURRENCY = Math.max(1, parseInt(process.env.PROMPT_CONCURRENCY ?? '3', 10) || 3);
 
+let lastPromptRecoveryAt = 0;
 export async function processPromptTasks(): Promise<void> {
+  const now0 = Date.now();
+  if (now0 - lastPromptRecoveryAt >= PROMPT_TASK_LEASE_MS) {
+    lastPromptRecoveryAt = now0;
+    await recoverStalePromptTasks();
+  }
+
   const allPending = await db
     .select()
     .from(promptGenerationTasks)
