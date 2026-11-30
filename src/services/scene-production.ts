@@ -144,6 +144,7 @@ export async function planRemaining(projectId: number): Promise<{ scenes: number
     const q = await queueSceneGeneration({ screenId: s.id, promptVersionId: pv.id, durationSeconds: s.durationSeconds ?? undefined, origin: 'v1_production' });
     if (!q.deduped) queued++;
   }
+  if (queued > 0) await notify(db, projectId, 'production_started', projectId, `Scene 1 approved — ${queued} more scene${queued === 1 ? '' : 's'} now generating.`);
   return { scenes: (await scenesOf(projectId)).length - 1, queued };
 }
 

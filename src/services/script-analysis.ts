@@ -8,6 +8,7 @@ import { and, eq, gt, inArray } from 'drizzle-orm';
 import { db } from '@/db';
 import { promptGenerationTasks, videoProjects, videoScreens } from '@/db/schema.pg';
 import { analyzeScript } from '@/services/video-workflow';
+import { notify } from '@/services/first-cut';
 
 /** The script text the analysis is about (the approved script when there is one). */
 export const scriptOf = (p: { approvedScript: string | null; originalScript: string }): string => p.approvedScript ?? p.originalScript;
@@ -37,6 +38,7 @@ export async function runScriptAnalysis(projectId: number) {
     analysisScriptHash: scriptHash(scriptOf(project)), analysisAt: Date.now(),
   }).where(eq(videoProjects.id, projectId));
   const screens = (await db.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0)))).sort((a, b) => a.position - b.position);
+  await notify(db, projectId, 'analysis_complete', projectId, `Your script has been broken into ${screens.length} scene${screens.length === 1 ? '' : 's'}. Review and generate Scene 1.`);
   return { screens, possibleTypos: breakdown.possibleTypos };
 }
 

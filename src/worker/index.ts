@@ -36,6 +36,7 @@ import { useapiProvider } from '../providers/useapi/provider';
 import { defaultBrollDeps, recommendBroll, runCharacterTakePass } from '../services/broll-v1';
 import { editSweep } from '../services/auto-edit';
 import { preloadWhisper } from '../lib/edit/audio';
+import { autoEditEnabled } from '../services/auto-edit-gate';
 import { setBrollRecommender } from '../lib/broll-v1/skill';
 import { createClaudeBrollRecommender } from '../lib/broll-v1/recommender';
 import { applyScriptChange } from '../services/script-change';
@@ -96,7 +97,7 @@ export async function main(): Promise<void> {
   if (roles.includes('compile')) await recoverStaleCompilations();
   // Each kind of work has its own loop: a slow model call, a provider status check or an encode never holds up the others
   // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
-  if (roles.includes('compile') && process.env.V1_AUTO_EDIT !== 'false') void preloadWhisper();
+  if (roles.includes('compile') && autoEditEnabled()) void preloadWhisper();
   if (roles.includes('studio')) startStudioWorker();
   if (roles.includes('broll')) void runBrollLoop();
   if (roles.includes('video')) void runVideoLoop();

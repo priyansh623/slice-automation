@@ -9,7 +9,7 @@
  * A later 'upscale-takes' export exists behind a setting and is not enabled.
  * Every decision is made under the project row lock, so repeats and simultaneous calls change nothing twice.
  */
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, generationUpscales, promptGenerationTasks, notifications, videoCompilationOverlayCounts, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { MAX_COMPILATION_CLIPS, MIN_COMPILATION_CLIPS } from '@/lib/compilation-versions';
@@ -45,7 +45,8 @@ async function lockProject(tx: Tx, projectId: number) {
 const activeScenes = (tx: Tx, projectId: number) =>
   tx.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position), asc(videoScreens.id));
 
-export async function notify(h: Pick<typeof db, 'insert'>, projectId: number, type: 'first_cut_ready' | 'cut_ready' | 'cut_failed' | 'take_ready' | 'export_ready' | 'export_failed' | 'take_failed', subjectId: number, message: string): Promise<void> {
+export type NotificationType = 'first_cut_ready' | 'cut_ready' | 'cut_failed' | 'take_ready' | 'export_ready' | 'export_failed' | 'take_failed' | 'scene1_ready' | 'analysis_complete' | 'production_started' | 'broll_failed';
+export async function notify(h: Pick<typeof db, 'insert'>, projectId: number, type: NotificationType, subjectId: number, message: string): Promise<void> {
   await h.insert(notifications).values({ videoProjectId: projectId, type, subjectId, message, createdAt: Date.now() }).onConflictDoNothing();
 }
 
