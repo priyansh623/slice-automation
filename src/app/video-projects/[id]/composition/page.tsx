@@ -136,7 +136,7 @@ export default function CompositionPage() {
         </div>
       </div>
 
-      {picker && <LibraryPicker title={picker.mode === 'replace' ? 'Replace with another library clip' : 'Add library B-roll'} onPick={(cid) => void addLibrary(cid)} onClose={() => setPicker(null)} />}
+      {picker && <LibraryPicker base={base} title={picker.mode === 'replace' ? 'Replace with another library clip' : 'Add library B-roll'} onPick={(cid) => void addLibrary(cid)} onClose={() => setPicker(null)} />}
     </AppShell>
   );
 }
