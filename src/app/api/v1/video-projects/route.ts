@@ -14,7 +14,7 @@ import { ownerEmails } from '@/lib/owner-emails';
 // A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
 export const maxDuration = 60;
 
-const PROJECTS_PAGE_SIZE = 10;
+const PROJECTS_PAGE_SIZE = 50;
 type ProjectFilter = 'all' | 'needs-attention' | 'in-production' | 'compiled';
 
 // The Projects list: ONE page at a time, newest first, searched and filtered by the database. It returns only what a project card shows (no scripts,
@@ -51,21 +51,23 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const byFilter: SQL | undefined = filter === 'needs-attention' ? needsAttention : filter === 'in-production' ? inProduction : filter === 'compiled' ? compiled : undefined;
   const where = and(notDeleted(), nameMatch, byFilter);
 
-  const [countRow] = await db.select({
-    all: sql<number>`count(*)::int`,
-    needs: sql<number>`(count(*) filter (where ${needsAttention}))::int`,
-    prod: sql<number>`(count(*) filter (where ${inProduction}))::int`,
-    comp: sql<number>`(count(*) filter (where ${compiled}))::int`,
-  }).from(videoProjects).where(and(notDeleted(), nameMatch));
+  const [countResult, rows] = await Promise.all([
+    db.select({
+      all: sql<number>`count(*)::int`,
+      needs: sql<number>`(count(*) filter (where ${needsAttention}))::int`,
+      prod: sql<number>`(count(*) filter (where ${inProduction}))::int`,
+      comp: sql<number>`(count(*) filter (where ${compiled}))::int`,
+    }).from(videoProjects).where(and(notDeleted(), nameMatch)),
+    db.select({
+      id: videoProjects.id, userId: videoProjects.userId, name: videoProjects.name, createdAt: videoProjects.createdAt, breakdownApprovedAt: videoProjects.breakdownApprovedAt,
+      baseImagePath: videoProjects.baseImagePath, baseImageSignedUrl: videoProjects.baseImageSignedUrl, baseImageSignedUrlExpiresAt: videoProjects.baseImageSignedUrlExpiresAt,
+      totalScenes, approvedScenes,
+      workflow: videoProjects.workflow, v1Status, v1ReadyScenes,
+    }).from(videoProjects).where(where).orderBy(desc(videoProjects.createdAt), desc(videoProjects.id)).limit(pageSize).offset((page - 1) * pageSize),
+  ]);
+  const countRow = countResult[0];
   const counts = { all: countRow?.all ?? 0, 'needs-attention': countRow?.needs ?? 0, 'in-production': countRow?.prod ?? 0, compiled: countRow?.comp ?? 0 };
   const total = counts[filter];
-
-  const rows = await db.select({
-    id: videoProjects.id, userId: videoProjects.userId, name: videoProjects.name, createdAt: videoProjects.createdAt, breakdownApprovedAt: videoProjects.breakdownApprovedAt,
-    baseImagePath: videoProjects.baseImagePath, baseImageSignedUrl: videoProjects.baseImageSignedUrl, baseImageSignedUrlExpiresAt: videoProjects.baseImageSignedUrlExpiresAt,
-    totalScenes, approvedScenes,
-    workflow: videoProjects.workflow, v1Status, v1ReadyScenes,
-  }).from(videoProjects).where(where).orderBy(desc(videoProjects.createdAt), desc(videoProjects.id)).limit(pageSize).offset((page - 1) * pageSize);
 
   // DB-backed signed URL cache: only call Storage for projects whose cached URL has expired.
   // Projects whose image is on R2 never use the cache: signing there is a local computation, and a cached URL could
@@ -76,19 +78,23 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // (see project-thumbnail.ts). Signing is batched and only returns URLs for thumbnails that exist. Projects without
   // one (made before thumbnails, or a failed generation) fall back to the original below, exactly as before.
   const THUMB_TTL_S = 24 * 3600;
+  const ONE_HOUR_MS = 3_600_000;
+  const URL_TTL_S = 24 * 3600;
+  const now = Date.now();
   const thumbKeyById = new Map<number, string>();
   for (const p of rows) { const k = thumbnailKeyFor(p.baseImagePath); if (k) thumbKeyById.set(p.id, k); }
-  const thumbUrls = await storage.signedReadUrls('uploads', [...thumbKeyById.values()], THUMB_TTL_S).catch((err) => {
-    console.warn('[video-projects] thumbnail signing failed, using the original images:', (err as Error).message.slice(0, 120));
-    return new Map<string, string>();
-  });
+
+  const [thumbUrls, emails] = await Promise.all([
+    storage.signedReadUrls('uploads', [...thumbKeyById.values()], THUMB_TTL_S).catch((err) => {
+      console.warn('[video-projects] thumbnail signing failed, using the original images:', (err as Error).message.slice(0, 120));
+      return new Map<string, string>();
+    }),
+    ownerEmails(rows.map((p) => p.userId), user),
+  ]);
   const thumbUrlById = new Map<number, string>();
   for (const [id, key] of thumbKeyById) { const u = thumbUrls.get(key); if (u) thumbUrlById.set(id, u); }
   const needOriginal = rows.filter((p) => !thumbUrlById.has(p.id));
 
-  const ONE_HOUR_MS = 3_600_000;
-  const URL_TTL_S = 24 * 3600; // 24-hour TTL; refresh 1 h before expiry
-  const now = Date.now();
   const locations = await locate('uploads', needOriginal.map((p) => p.baseImagePath).filter(Boolean));
   const onR2 = new Set(needOriginal.filter((p) => locations.get(p.baseImagePath) === 'r2').map((p) => p.id));
 
@@ -136,8 +142,6 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       return [p.id, null];
     }),
   );
-
-  const emails = await ownerEmails(rows.map((p) => p.userId), user);
 
   return NextResponse.json({
     projects: rows.map((p) => ({
