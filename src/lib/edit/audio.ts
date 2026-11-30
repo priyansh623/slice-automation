@@ -39,12 +39,22 @@ export type Transcriber = (pcm: Float32Array) => Promise<Word[]>;
 type Asr = (pcm: Float32Array, opts: Record<string, unknown>) => Promise<{ chunks?: Array<{ text: string; timestamp: [number, number | null] }> }>;
 let model: Promise<Asr> | null = null;
 
-export const whisperTranscriber: Transcriber = async (pcm) => {
+function loadModel(): Promise<Asr> {
   model ??= (async () => {
     const { pipeline, env } = await import('@huggingface/transformers');
     env.cacheDir = process.env.SPEECH_MODEL_DIR || './local/data/models';
     return (await pipeline('automatic-speech-recognition', process.env.SPEECH_MODEL || 'onnx-community/whisper-small_timestamped', { dtype: 'q8' })) as unknown as Asr;
   })().catch((err) => { model = null; throw err; });
-  const r = await (await model)(pcm, { return_timestamps: 'word', task: 'transcribe', language: process.env.SPEECH_LANGUAGE || 'en', ...(pcm.length > SAMPLE_RATE * 29 ? { chunk_length_s: 29 } : {}) });
+  return model;
+}
+
+/** Eagerly load the Whisper model so the first transcription job has no cold-start penalty. */
+export async function preloadWhisper(): Promise<void> {
+  try { await loadModel(); console.log('[worker] Whisper model loaded.'); }
+  catch (err) { console.warn('[worker] Whisper preload failed — will retry on first use:', err); }
+}
+
+export const whisperTranscriber: Transcriber = async (pcm) => {
+  const r = await (await loadModel())(pcm, { return_timestamps: 'word', task: 'transcribe', language: process.env.SPEECH_LANGUAGE || 'en', ...(pcm.length > SAMPLE_RATE * 29 ? { chunk_length_s: 29 } : {}) });
   return (r.chunks ?? []).map((c) => ({ text: c.text.trim(), startMs: Math.round(c.timestamp[0] * 1000), endMs: Math.round((c.timestamp[1] ?? c.timestamp[0]) * 1000) })).filter((w) => w.text);
 };

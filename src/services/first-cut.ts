@@ -9,7 +9,7 @@
  * A later 'upscale-takes' export exists behind a setting and is not enabled.
  * Every decision is made under the project row lock, so repeats and simultaneous calls change nothing twice.
  */
-import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, generationUpscales, promptGenerationTasks, notifications, videoCompilationOverlayCounts, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { MAX_COMPILATION_CLIPS, MIN_COMPILATION_CLIPS } from '@/lib/compilation-versions';
@@ -22,16 +22,14 @@ import { buildSnapshot, markStaleCompilations } from '@/services/compilation-sna
 
 export class CutError extends Error { constructor(message: string, public readonly status = 409, public readonly code = 'not_ready') { super(message); } }
 
-/** How long the first cut waits for automatic B-roll before it is made without what is missing. */
-const brollHoldMs = () => { const n = Number(process.env.V1_BROLL_HOLD_MINUTES ?? 30); return (Number.isFinite(n) && n >= 0 ? n : 30) * 60_000; };
-
-/** Whether B-roll for the first cut is still on its way: the scenes are being planned (the skill runs then), or a character video is being made. */
+/** Whether B-roll for the first cut is still on its way: the scenes are being planned (the skill runs then), or a character video is still generating. */
 async function brollStillComing(tx: Tx, projectId: number): Promise<boolean> {
   const planning = await tx.select({ id: promptGenerationTasks.id }).from(promptGenerationTasks)
     .where(and(eq(promptGenerationTasks.videoProjectId, projectId), eq(promptGenerationTasks.taskType, 'plan_remaining'), inArray(promptGenerationTasks.status, ['pending', 'processing']))).limit(1);
   if (planning.length) return true;
+  // Block until every auto character B-roll has settled (completed or failed) — no time-based escape hatch.
   const making = await tx.select({ id: brollRecommendations.id }).from(brollRecommendations)
-    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'), gt(brollRecommendations.createdAt, Date.now() - brollHoldMs()), sql`${brollRecommendations.details}->>'auto' = 'true'`)).limit(1);
+    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'), sql`${brollRecommendations.details}->>'auto' = 'true'`)).limit(1);
   return making.length > 0;
 }
 

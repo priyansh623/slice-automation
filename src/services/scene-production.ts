@@ -71,6 +71,7 @@ export async function runScene1Candidates(projectId: number): Promise<{ generati
   const done = await db.select({ id: videoGenerations.id }).from(videoGenerations).where(eq(videoGenerations.videoScreenId, first.id));
   if (done.length) return { generationIds: done.map((g) => g.id) };
   const batch = await queueCandidateBatch({ screenId: first.id, promptVersionId: prompt.id, durations: scene1Durations(first.durationSeconds, await skillVersionOf(projectId)), recommendedSeconds: first.durationSeconds ?? undefined });
+  await notify(db, projectId, 'scene1_ready', first.id, 'Scene 1 is generating — pick a take when it finishes.');
   return { generationIds: batch.generationIds };
 }
 
