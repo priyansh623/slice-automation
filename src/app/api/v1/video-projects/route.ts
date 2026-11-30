@@ -14,7 +14,7 @@ import { ownerEmails } from '@/lib/owner-emails';
 // A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
 export const maxDuration = 60;
 
-const PROJECTS_PAGE_SIZE = 50;
+const PROJECTS_PAGE_SIZE = 10;
 type ProjectFilter = 'all' | 'needs-attention' | 'in-production' | 'compiled';
 
 // The Projects list: ONE page at a time, newest first, searched and filtered by the database. It returns only what a project card shows (no scripts,

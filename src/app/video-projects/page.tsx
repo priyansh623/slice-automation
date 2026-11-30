@@ -64,27 +64,53 @@ function toneColor(id: number): string {
   return tones[id % tones.length];
 }
 
+interface PaginatedResponse {
+  projects: VideoProject[];
+  page: number;
+  pageSize: number;
+  total: number;
+  hasMore: boolean;
+  counts: Record<FilterKey, number>;
+}
+
 export default function VideoProjectsPage() {
   const router = useRouter();
   const [projects, setProjects] = useState<VideoProject[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [pageSize, setPageSize] = useState(10);
+  const [counts, setCounts] = useState<Record<FilterKey, number>>({ all: 0, 'needs-attention': 0, 'in-production': 0, compiled: 0 });
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
 
+  // Debounce search so we don't fire on every keystroke
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  // Reset to page 1 when search or filter changes
+  useEffect(() => { setPage(1); }, [debouncedSearch, filter]);
+
   useEffect(() => {
     const abort = new AbortController();
     setLoading(true);
     setLoadError('');
-    fetchJson<{ projects: VideoProject[] } | VideoProject[]>('/api/v1/video-projects', { signal: abort.signal })
+    const params = new URLSearchParams({ page: String(page), filter });
+    if (debouncedSearch) params.set('q', debouncedSearch);
+    fetchJson<PaginatedResponse>(`/api/v1/video-projects?${params}`, { signal: abort.signal })
       .then((data) => {
-        const list = Array.isArray(data) ? data : (data as { projects: VideoProject[] }).projects;
-        if (!Array.isArray(list)) throw new Error('Unexpected answer from the server.');
-        setProjects(list);
+        setProjects(data.projects);
+        setTotal(data.total);
+        setPageSize(data.pageSize);
+        setCounts(data.counts as Record<FilterKey, number>);
         setLoading(false);
       })
       .catch((err) => {
@@ -94,15 +120,12 @@ export default function VideoProjectsPage() {
         setLoading(false);
       });
     return () => abort.abort();
-  }, [attempt, router]);
+  }, [page, debouncedSearch, filter, attempt, router]);
 
-  const filtered = projects.filter((p) => {
-    const matchSearch = !search || p.name.toLowerCase().includes(search.toLowerCase()) || (p.ownerEmail || '').toLowerCase().includes(search.toLowerCase());
-    const matchFilter = filter === 'all' || getFilterKey(getStatus(p)) === filter;
-    return matchSearch && matchFilter;
-  });
+  const filtered = projects; // filtering is now server-side
+  const totalPages = Math.ceil(total / pageSize);
 
-  const countFor = (key: FilterKey) => key === 'all' ? projects.length : projects.filter(p => getFilterKey(getStatus(p)) === key).length;
+  const countFor = (key: FilterKey) => counts[key] ?? 0;
 
   async function handleDelete(projectId: number) {
     setDeletingId(projectId);
@@ -238,7 +261,7 @@ export default function VideoProjectsPage() {
                 </div>
 
                 {/* Data rows */}
-                {filtered.length === 0 ? (
+                {!loading && filtered.length === 0 ? (
                   <div style={{ padding: '48px 20px', textAlign: 'center', color: '#75757C', font: '400 14px/1.5 Satoshi' }}>
                     No projects match your search or filter.
                   </div>
@@ -351,6 +374,31 @@ export default function VideoProjectsPage() {
                   })
                 )}
               </div>
+
+              {/* Pagination */}
+              {totalPages > 1 && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 16 }}>
+                  <span style={{ font: '400 13px/1 Satoshi', color: '#75757C' }}>
+                    Page {page} of {totalPages} &nbsp;·&nbsp; {total} project{total !== 1 ? 's' : ''}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      disabled={page === 1}
+                      style={{ height: 32, padding: '0 14px', borderRadius: 8, border: '1px solid #E4E4E0', background: '#fff', font: '500 13px/1 Satoshi', cursor: page === 1 ? 'not-allowed' : 'pointer', color: page === 1 ? '#C4C4CC' : '#111113' }}
+                    >
+                      ← Prev
+                    </button>
+                    <button
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      disabled={page === totalPages}
+                      style={{ height: 32, padding: '0 14px', borderRadius: 8, border: '1px solid #E4E4E0', background: '#fff', font: '500 13px/1 Satoshi', cursor: page === totalPages ? 'not-allowed' : 'pointer', color: page === totalPages ? '#C4C4CC' : '#111113' }}
+                    >
+                      Next →
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
