@@ -14,7 +14,7 @@
  */
 type Env = Record<string, string | undefined>;
 
-export const isHostedRuntime = (env: Env = process.env): boolean => !!(env.RENDER_SERVICE_ID || env.VERCEL_REGION);
+export const isHostedRuntime = (env: Env = process.env): boolean => !!(env.RENDER_SERVICE_ID || env.VERCEL_REGION || env.VERCEL);
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 export function isLocalUrl(url: string): boolean {
