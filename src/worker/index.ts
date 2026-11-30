@@ -97,7 +97,7 @@ export async function main(): Promise<void> {
   if (roles.includes('compile')) await recoverStaleCompilations();
   // Each kind of work has its own loop: a slow model call, a provider status check or an encode never holds up the others
   // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
-  if (roles.includes('compile') && autoEditEnabled()) void preloadWhisper();
+  // Whisper (~150-200 MB) is loaded on first use, not at startup, to stay within the 512 MB instance limit.
   if (roles.includes('studio')) startStudioWorker();
   if (roles.includes('broll')) void runBrollLoop();
   if (roles.includes('video')) void runVideoLoop();
