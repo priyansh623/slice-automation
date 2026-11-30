@@ -9,12 +9,10 @@ import { Plus, Clapperboard, Search, ChevronRight, Trash2 } from 'lucide-react';
 interface VideoProject {
   id: number;
   name: string;
-  originalScript: string;
   breakdownApprovedAt: number | null;
   createdAt: number;
   approvedSceneCount: number;
   totalSceneCount: number;
-  ownerEmail: string | null;
   baseImagePreviewUrl?: string | null;
 }
 
@@ -43,19 +41,6 @@ function getStatusPill(key: StatusKey) {
   if (key === 'breakdown-review') return { label: 'Breakdown review', bg: '#F0F0EC', fg: '#111113' };
   if (key === 'ready-to-compile') return { label: 'Ready to compile', bg: '#6C47FF', fg: '#FFFFFF' };
   return { label: 'In production', bg: '#EFEFEC', fg: '#5E5E65' };
-}
-
-function initials(email: string | null): string {
-  if (!email) return '?';
-  const name = email.split('@')[0];
-  const parts = name.split(/[._-]/);
-  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-  return name.slice(0, 2).toUpperCase();
-}
-
-function ownerName(email: string | null): string {
-  if (!email) return '-';
-  return email.split('@')[0];
 }
 
 // Deterministic tone color per project id
@@ -251,11 +236,10 @@ export default function VideoProjectsPage() {
               {/* Table */}
               <div style={{ background: '#fff', border: '1px solid #ECECE8', borderRadius: 14, overflow: 'hidden' }}>
                 {/* Header row */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,2.4fr) minmax(0,1.2fr) minmax(0,1.5fr) minmax(0,1.3fr) 20px 32px', gap: 20, padding: '12px 20px', borderBottom: '1px solid #F0F0EE', font: '500 12px/1 Satoshi', color: '#9A9AA0' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,2.6fr) minmax(0,2fr) minmax(0,1.2fr) 20px 32px', gap: 20, padding: '12px 20px', borderBottom: '1px solid #F0F0EE', font: '500 12px/1 Satoshi', color: '#9A9AA0' }}>
                   <span>Project</span>
-                  <span>Owner</span>
-                  <span>Progress</span>
                   <span>Status</span>
+                  <span>Created</span>
                   <span />
                   <span />
                 </div>
@@ -278,7 +262,7 @@ export default function VideoProjectsPage() {
                         onClick={() => router.push(`/video-projects/${p.id}`)}
                         style={{
                           display: 'grid',
-                          gridTemplateColumns: 'minmax(0,2.4fr) minmax(0,1.2fr) minmax(0,1.5fr) minmax(0,1.3fr) 20px 32px',
+                          gridTemplateColumns: 'minmax(0,2.6fr) minmax(0,2fr) minmax(0,1.2fr) 20px 32px',
                           gap: 20,
                           alignItems: 'center',
                           padding: '16px 20px',
@@ -312,43 +296,33 @@ export default function VideoProjectsPage() {
                           </div>
                         </div>
 
-                        {/* Owner col */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                          <span style={{
-                            width: 24, height: 24, flexShrink: 0, borderRadius: '50%',
-                            background: '#F0F0EC',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            font: '700 10px/1 Satoshi', color: '#3A3A3F',
-                          }}>
-                            {initials(p.ownerEmail)}
-                          </span>
-                          <span style={{ font: '500 13px/1.3 Satoshi', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {ownerName(p.ownerEmail)}
-                          </span>
-                        </div>
-
-                        {/* Progress col: text + bar */}
+                        {/* Status + progress combined */}
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                          <div style={{ font: '500 13px/1 Satoshi' }}>
-                            {p.totalSceneCount > 0 ? `${p.approvedSceneCount} / ${p.totalSceneCount} approved` : '-'}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span style={{
+                              display: 'inline-flex', alignItems: 'center',
+                              height: 22, padding: '0 9px', borderRadius: 999,
+                              font: '500 12px/1 Satoshi',
+                              background: pill.bg, color: pill.fg,
+                            }}>
+                              {pill.label}
+                            </span>
+                            {p.totalSceneCount > 0 && (
+                              <span style={{ font: '400 12px/1 Satoshi', color: '#75757C' }}>
+                                {p.approvedSceneCount}/{p.totalSceneCount}
+                              </span>
+                            )}
                           </div>
                           {p.totalSceneCount > 0 && (
-                            <div style={{ height: 4, borderRadius: 2, background: '#EFEFEC', overflow: 'hidden' }}>
+                            <div style={{ height: 3, borderRadius: 2, background: '#EFEFEC', overflow: 'hidden', maxWidth: 160 }}>
                               <div style={{ height: '100%', width: `${pct}%`, background: barColor, borderRadius: 2 }} />
                             </div>
                           )}
                         </div>
 
-                        {/* Status col */}
-                        <div>
-                          <span style={{
-                            display: 'inline-flex', alignItems: 'center',
-                            height: 22, padding: '0 9px', borderRadius: 999,
-                            font: '500 12px/1 Satoshi',
-                            background: pill.bg, color: pill.fg,
-                          }}>
-                            {pill.label}
-                          </span>
+                        {/* Created col */}
+                        <div style={{ font: '400 13px/1 Satoshi', color: '#75757C' }}>
+                          {new Date(p.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: '2-digit' })}
                         </div>
 
                         {/* Chevron */}

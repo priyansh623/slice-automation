@@ -9,7 +9,6 @@ import { ensureThumbnail, thumbnailKeyFor } from '@/lib/project-thumbnail';
 import { queueScriptAnalysis } from '@/services/script-analysis';
 import { v1ReadyScenes, v1Status, V1_IN_PRODUCTION, V1_NEEDS_ATTENTION } from '@/lib/v1/project-list';
 import { notDeleted } from '@/lib/project-deletion';
-import { ownerEmails } from '@/lib/owner-emails';
 
 // A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
 export const maxDuration = 60;
@@ -59,7 +58,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       comp: sql<number>`(count(*) filter (where ${compiled}))::int`,
     }).from(videoProjects).where(and(notDeleted(), nameMatch)),
     db.select({
-      id: videoProjects.id, userId: videoProjects.userId, name: videoProjects.name, createdAt: videoProjects.createdAt, breakdownApprovedAt: videoProjects.breakdownApprovedAt,
+      id: videoProjects.id, name: videoProjects.name, createdAt: videoProjects.createdAt, breakdownApprovedAt: videoProjects.breakdownApprovedAt,
       baseImagePath: videoProjects.baseImagePath, baseImageSignedUrl: videoProjects.baseImageSignedUrl, baseImageSignedUrlExpiresAt: videoProjects.baseImageSignedUrlExpiresAt,
       totalScenes, approvedScenes,
       workflow: videoProjects.workflow, v1Status, v1ReadyScenes,
@@ -84,12 +83,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const thumbKeyById = new Map<number, string>();
   for (const p of rows) { const k = thumbnailKeyFor(p.baseImagePath); if (k) thumbKeyById.set(p.id, k); }
 
-  const [thumbUrls, emails] = await Promise.all([
+  const [thumbUrls] = await Promise.all([
     storage.signedReadUrls('uploads', [...thumbKeyById.values()], THUMB_TTL_S).catch((err) => {
       console.warn('[video-projects] thumbnail signing failed, using the original images:', (err as Error).message.slice(0, 120));
       return new Map<string, string>();
     }),
-    ownerEmails(rows.map((p) => p.userId), user),
   ]);
   const thumbUrlById = new Map<number, string>();
   for (const [id, key] of thumbKeyById) { const u = thumbUrls.get(key); if (u) thumbUrlById.set(id, u); }
@@ -148,7 +146,6 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       id: p.id, name: p.name, createdAt: p.createdAt, breakdownApprovedAt: p.breakdownApprovedAt,
       approvedSceneCount: p.approvedScenes, totalSceneCount: p.totalScenes,
       ...(p.workflow === 'v1' ? { v1: { status: p.v1Status, readyScenes: p.v1ReadyScenes } } : {}),
-      ownerEmail: emails.get(p.userId) ?? null,
       baseImagePreviewUrl: thumbUrlById.get(p.id) ?? signedUrlById.get(p.id) ?? null,
       baseImageIsThumbnail: thumbUrlById.has(p.id),
     })),
