@@ -1,5 +1,6 @@
 'use client';
 
+import { visibleInterval } from '@/lib/client/visible-interval';
 import { workflowSteps } from '@/lib/steps';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
@@ -12,7 +13,6 @@ import LibraryPicker from '@/components/composition/LibraryPicker';
 import { api, C, patch, post, type Composition, type FillResult } from '@/components/composition/types';
 import { makeUrlStabiliser } from '@/lib/overlays/ui-math';
 import { AlertTriangle, ChevronRight, Pause, Play, SkipBack } from 'lucide-react';
-import LoadError from '@/components/LoadError';
 
 /**
  * Composition: the Flow sequence (primary timeline, in compile order) with B-roll overlays placed on top of it. Overlays are silent and
@@ -58,18 +58,16 @@ export default function CompositionPage() {
 
   // Keep fresh while something is being prepared or generated.
   const busy = !!data && (data.overlays.some((o) => o.status === 'preparing') || data.items.some((i) => i.imageStatus === 'generating' || ['queued', 'submitting', 'submit_unknown', 'processing'].includes(i.clipStatus)));
-  // The refresh only READS the composition (no write, no project lock). Filling the timeline happens once on entering, and once more when a Character
-  // clip that finished while this page was open has no overlay yet (each finished item is tried at most once).
-  useEffect(() => { if (!busy) return; const t = setInterval(() => void load(false), 4000); return () => clearInterval(t); }, [busy, load]);
-  const filledFor = useRef(new Set<number>());
+  // The refresh only READS. Placing a clip on the timeline (populate, which writes) runs on open and once whenever something has just become ready.
+  useEffect(() => { if (!busy) return; return visibleInterval(() => load(false), 4000); }, [busy, load]);
+  const readyKey = data ? [...data.items.filter((i) => i.clipStatus === 'ready').map((i) => `c${i.id}`), ...data.overlays.filter((o) => o.status === 'ready').map((o) => `o${o.id}`)].sort().join(',') : null;
+  const seenReady = useRef<string | null>(null);
   useEffect(() => {
-    if (!data) return;
-    const placed = new Set(data.overlays.map((o) => o.characterItemId).filter((x): x is number => x != null));
-    const fresh = data.items.filter((i) => i.clipStatus === 'ready' && !placed.has(i.id) && !filledFor.current.has(i.id));
-    if (fresh.length === 0) return;
-    for (const i of fresh) filledFor.current.add(i.id);
-    void load(true);
-  }, [data, load]);
+    if (readyKey === null) return;
+    const before = seenReady.current;
+    seenReady.current = readyKey;
+    if (before !== null && readyKey.split(',').some((k) => k && !before.split(',').includes(k))) void load(true);
+  }, [readyKey, load]);
 
   const run = async (fn: () => Promise<{ ok: boolean; data: { error?: string } }>): Promise<string | null> => {
     setMessage('');
@@ -79,9 +77,6 @@ export default function CompositionPage() {
   };
 
   if (state === 'loading') return <AppShell><div className="page-body"><div className="skeleton" style={{ height: 28, width: '40%' }} /></div></AppShell>;
-  if (state === 'error' && !data) {
-    return <AppShell><LoadError message="The composition could not be loaded." onRetry={() => { void load(false); }} /></AppShell>;
-  }
   if (state === 'off' || state === 'error' || !data) {
     return <AppShell><div className="page-body" style={{ maxWidth: 560 }}><h1 style={{ font: '700 22px/1.2 Satoshi' }}>{state === 'off' ? 'B-roll overlays are not turned on' : 'Could not load the composition'}</h1><p style={{ font: '400 14px/1.5 Satoshi', color: C.muted }}>{state === 'off' ? 'This feature is switched off for now. Your Flow video and compile work as before.' : 'Reload the page to try again.'}</p><Link href={`/video-projects/${id}/compile`}>Back to Compile</Link></div></AppShell>;
   }
@@ -141,7 +136,7 @@ export default function CompositionPage() {
         </div>
       </div>
 
-      {picker && <LibraryPicker base={base} title={picker.mode === 'replace' ? 'Replace with another library clip' : 'Add library B-roll'} onPick={(cid) => void addLibrary(cid)} onClose={() => setPicker(null)} />}
+      {picker && <LibraryPicker title={picker.mode === 'replace' ? 'Replace with another library clip' : 'Add library B-roll'} onPick={(cid) => void addLibrary(cid)} onClose={() => setPicker(null)} />}
     </AppShell>
   );
 }

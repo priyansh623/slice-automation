@@ -1,7 +1,10 @@
 'use client';
 
+import LoadError from '@/components/LoadError';
+import { fetchJson } from '@/lib/client/fetch-json';
+import { visibleInterval } from '@/lib/client/visible-interval';
 import { workflowSteps } from '@/lib/steps';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import AppShell from '@/components/AppShell';
@@ -9,7 +12,6 @@ import ProjectHeader from '@/components/ProjectHeader';
 import { Play, RotateCcw, ChevronRight } from 'lucide-react';
 import { compilationView, describeActiveCompilation } from '@/lib/compilation-versions';
 import { summarizeApproval } from '@/lib/scene-approval';
-import LoadError from '@/components/LoadError';
 
 interface Screen {
   id: number;
@@ -51,26 +53,19 @@ export default function CompilePage() {
   const [error, setError] = useState('');
   // B-roll overlays (feature flag): null when the feature is off, so nothing about this page changes.
   const [overlayCount, setOverlayCount] = useState<number | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const [loadFailed, setLoadFailed] = useState(false);
-
+  const [loadError, setLoadError] = useState('');
   async function loadData() {
+    setLoadError('');
     try {
-      await loadAll();
-    } catch { setLoadFailed(true); }
-  }
-
-  async function loadAll() {
-    const [projRes, compsRes] = await Promise.all([
-      fetch(`/api/v1/video-projects/${id}/summary`),
-      fetch(`/api/v1/video-projects/${id}/compilations`),
-    ]);
-    setLoadFailed(!projRes.ok || !compsRes.ok);
-    if (projRes.ok) setProject(await projRes.json());
-    if (compsRes.ok) {
-      const comps = await compsRes.json();
+      const [proj, comps] = await Promise.all([
+        fetchJson<VideoProject>(`/api/v1/video-projects/${id}`),
+        fetchJson<Compilation[]>(`/api/v1/video-projects/${id}/compilations`),
+      ]);
+      setProject(proj);
       setCompilations(Array.isArray(comps) ? comps : []);
+    } catch (err) {
+      setLoadError((err as Error).message);
     }
   }
 
@@ -88,20 +83,11 @@ export default function CompilePage() {
   const hasVersions = view.versions.length > 0;
 
   useEffect(() => {
-    if (!isRunning) {
-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-      return;
-    }
-    pollRef.current = setInterval(async () => {
-      const res = await fetch(`/api/v1/video-projects/${id}/compilations`);
-      if (res.ok) {
-        const comps = await res.json();
-        setCompilations(Array.isArray(comps) ? comps : []);
-      }
+    if (!isRunning) return;
+    return visibleInterval(async () => {
+      const comps = await fetchJson<Compilation[]>(`/api/v1/video-projects/${id}/compilations`);
+      setCompilations(Array.isArray(comps) ? comps : []);
     }, 5000);
-    return () => {
-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
-    };
   }, [isRunning, id]);
 
   async function handleCompile() {
@@ -139,8 +125,12 @@ export default function CompilePage() {
     setSubmitting(false);
   }
 
-  if (!project && loadFailed) {
-    return <AppShell><LoadError message="The compile page could not be loaded." onRetry={() => { void loadData(); }} /></AppShell>;
+  if (!project && loadError) {
+    return (
+      <AppShell>
+        <LoadError message={loadError} onRetry={() => void loadData()} />
+      </AppShell>
+    );
   }
 
   if (!project) {

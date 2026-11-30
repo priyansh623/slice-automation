@@ -1,15 +1,13 @@
 'use client';
 
+import LoadError from '@/components/LoadError';
+import { READ_TIMEOUT_MS } from '@/lib/client/fetch-json';
 import { workflowSteps } from '@/lib/steps';
 import { useEffect, useRef, useState } from 'react';
-import { cachedGet } from '@/lib/client-cache';
-import { useProjectStatus } from '@/lib/useProjectStatus';
-import { isActiveStatus, isGeneratingStatus } from '@/lib/generation-status';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import AppShell from '@/components/AppShell';
 import ProjectHeader from '@/components/ProjectHeader';
-import LoadError from '@/components/LoadError';
 
 interface GenSummary {
   id: number;
@@ -35,10 +33,9 @@ interface Screen {
 interface PromptTask {
   id: number;
   videoScreenId: number | null;
-  taskType: 'extract_brief' | 'generate_prompt' | 'generate_prompt_video' | 'analyze_script';
+  taskType: 'extract_brief' | 'generate_prompt';
   status: 'pending' | 'processing' | 'completed' | 'failed';
   errorMessage: string | null;
-  updatedAt?: number;
 }
 
 const SUPPORTED_DURATIONS = [4, 6, 8, 10];
@@ -128,8 +125,8 @@ function sceneStatus(s: Screen, promptTask: PromptTask | undefined, isNext: bool
   const g = s.latestGen;
   // Active work takes priority
   if (promptTask?.status === 'processing') return { kind: 'generating-prompt' };
-  if (isGeneratingStatus(g?.status)) return { kind: 'generating-video' };
-  if (g?.status === 'queued' || g?.status === 'submit_unknown') return { kind: 'queued-video' };
+  if (g?.status === 'pending' || g?.status === 'processing') return { kind: 'generating-video' };
+  if (g?.status === 'queued') return { kind: 'queued-video' };
   if (promptTask?.status === 'pending') return { kind: 'queued-prompt' };
   // Failures
   if (promptTask?.status === 'failed') return { kind: 'failed-prompt' };
@@ -166,21 +163,18 @@ export default function VideoProjectPage() {
   const [showReanalyzeConfirm, setShowReanalyzeConfirm] = useState(false);
   const [infoMsg, setInfoMsg] = useState('');
 
-  const [loadFailed, setLoadFailed] = useState(false);
-
+  const [loadError, setLoadError] = useState('');
   async function load() {
+    setLoadError('');
+    let res: Response; let tasksRes: Response;
     try {
-      await loadProject();
-    } catch { setLoadFailed(true); setLoading(false); }
-  }
-
-  async function loadProject() {
-    const [res, tasksRes] = await Promise.all([
-      fetch(`/api/v1/video-projects/${id}`),
-      fetch(`/api/v1/video-projects/${id}/prompt-tasks`),
-    ]);
-    if (!res.ok) { setLoadFailed(res.status !== 404); setLoading(false); return; }
-    setLoadFailed(false);
+      [res, tasksRes] = await Promise.all([
+        fetch(`/api/v1/video-projects/${id}`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) }),
+        fetch(`/api/v1/video-projects/${id}/prompt-tasks`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) }),
+      ]);
+    } catch { setLoadError('Could not reach the server.'); setLoading(false); return; }
+    // 404 keeps the page's own "not found"; anything else is a failure to load, which is not the same thing.
+    if (!res.ok) { if (res.status !== 404) setLoadError(`The server answered ${res.status}.`); setLoading(false); return; }
     const data = await res.json();
     setProject(data);
     setEditedScreens(data.screens ?? []);
@@ -202,34 +196,92 @@ export default function VideoProjectPage() {
 
   useEffect(() => { load(); }, [id]);
 
-  // The script breakdown is started when the project is CREATED (a queued job the worker runs); this screen only shows its progress and fills in when it is
-  // done. Opening it again never starts the breakdown: a job that is queued, running or finished is never queued twice. Only a project that never had a
-  // breakdown job at all (made before this changed) has one queued here, once.
-  const analysisJob = [...promptTasks].filter((t) => t.taskType === 'analyze_script').sort((a, b) => b.id - a.id)[0] ?? null;
-  const analysisActive = !!analysisJob && (analysisJob.status === 'pending' || analysisJob.status === 'processing');
+  // Auto-trigger analysis when project loads with no scenes yet
   useEffect(() => {
     if (loading || autoAnalyzedRef.current) return;
-    if (editedScreens.length === 0 && project && !project.breakdownApprovedAt && !analysisJob) {
+    if (editedScreens.length === 0 && project) {
       autoAnalyzedRef.current = true;
-      fetch(`/api/v1/video-projects/${id}/analysis`, { method: 'POST' }).then(() => load()).catch(() => setError('Analysis could not be started. Please try again.'));
+      setAnalyzing(true);
+      setError('');
+      fetch(`/api/v1/video-projects/${id}/analyze`, { method: 'POST' })
+        .then(async (res) => {
+          if (!res.ok) { setError('Analysis failed. Please try again.'); return; }
+          const data = await res.json();
+          if (Array.isArray(data.possibleTypos) && data.possibleTypos.length > 0) {
+            setPossibleTypos(data.possibleTypos);
+          }
+          await load();
+        })
+        .catch(() => setError('Analysis failed. Please try again.'))
+        .finally(() => setAnalyzing(false));
     }
-  }, [loading, editedScreens.length, project, id, analysisJob]);
-  useEffect(() => { if (analysisActive) setAnalyzing(true); else if (analysisJob) setAnalyzing(false); }, [analysisActive, analysisJob?.id]);
-  // The possible typos the breakdown found are part of the persisted analysis (shown once, while the breakdown is not approved yet).
-  const typosShownRef = useRef(false);
-  useEffect(() => {
-    const a = project as unknown as { analysis?: { possibleTypos?: TypoCandidate[] } | null; analysisAt?: number | null; breakdownApprovedAt?: number | null } | null;
-    if (typosShownRef.current || !a?.analysis || a.breakdownApprovedAt) return;
-    typosShownRef.current = true;
-    const found = a.analysis.possibleTypos;
-    if (Array.isArray(found) && found.length > 0 && Date.now() - (a.analysisAt ?? 0) < 30 * 60_000) setPossibleTypos(found);
-  }, [project]);
+  }, [loading, editedScreens.length, project, id]);
 
-  // Work in progress (the breakdown, prompts being written, videos generating) is followed with the lightweight status read, only while something is
-  // active and until it stops; when it reports a change this screen reads its project once.
-  const hasActiveTasks = promptTasks.some((t) => t.status === 'pending' || t.status === 'processing');
-  const hasActiveGens = project?.screens.some((s) => { const g = s.latestGen; return !!g && isActiveStatus(g.status); }) ?? false;
-  useProjectStatus(id, hasActiveTasks || hasActiveGens || analysisActive, () => { void load(); });
+  // Poll while prompt tasks are in-flight or video gens are active.
+  // When only tasks are active (no active gens) we use a lightweight path: poll tasks only and
+  // fetch the full project only when a task transitions to completed/failed — this avoids the
+  // heavy project fetch on every 4-second tick while prompts are being written.
+  useEffect(() => {
+    const hasActiveTasks = promptTasks.some((t) => t.status === 'pending' || t.status === 'processing');
+    const hasActiveGens = project?.screens.some((s) => {
+      const g = s.latestGen;
+      return g && (g.status === 'queued' || g.status === 'pending' || g.status === 'processing');
+    });
+    if (!hasActiveTasks && !hasActiveGens) return;
+
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      if (document.hidden) { timer = setTimeout(tick, 4000); return; }       // nothing is being looked at; the worker carries on regardless
+      if (hasActiveGens) {
+        // Full refresh: gen status lives on the project response.
+        const [tasksRes, projectRes] = await Promise.all([
+          fetch(`/api/v1/video-projects/${id}/prompt-tasks`),
+          fetch(`/api/v1/video-projects/${id}`),
+        ]);
+        if (tasksRes.ok) {
+          const data = await tasksRes.json();
+          const newTasks: PromptTask[] = data.tasks ?? [];
+          setPromptTasks(newTasks);
+          const statusMap: Record<number, string> = {};
+          for (const t of newTasks) statusMap[t.id] = t.status;
+          prevTaskStatusesRef.current = statusMap;
+        }
+        if (projectRes.ok) {
+          const data = await projectRes.json();
+          setProject(data);
+          setEditedScreens(data.screens ?? []);
+        }
+      } else {
+        // Lightweight path: only task statuses matter, skip the heavy project fetch.
+        const tasksRes = await fetch(`/api/v1/video-projects/${id}/prompt-tasks`);
+        if (!tasksRes.ok) return;
+        const data = await tasksRes.json();
+        const newTasks: PromptTask[] = data.tasks ?? [];
+        // Detect any task transitioning from active to terminal.
+        const prev = prevTaskStatusesRef.current;
+        const anyTransitioned = newTasks.some(
+          (t) =>
+            (t.status === 'completed' || t.status === 'failed') &&
+            prev[t.id] !== undefined &&
+            (prev[t.id] === 'pending' || prev[t.id] === 'processing'),
+        );
+        const statusMap: Record<number, string> = {};
+        for (const t of newTasks) statusMap[t.id] = t.status;
+        prevTaskStatusesRef.current = statusMap;
+        setPromptTasks(newTasks);
+        if (anyTransitioned) {
+          const projectRes = await fetch(`/api/v1/video-projects/${id}`);
+          if (projectRes.ok) {
+            const projectData = await projectRes.json();
+            setProject(projectData);
+            setEditedScreens(projectData.screens ?? []);
+          }
+        }
+      }
+    };
+    timer = setTimeout(tick, 4000);
+    return () => clearTimeout(timer);
+  }, [promptTasks, project, id]);
 
   async function handleAnalyze() {
     // Loss aversion: warn before discarding unsaved manual edits
@@ -397,8 +449,12 @@ export default function VideoProjectPage() {
     );
   }
 
-  if (!project && loadFailed) {
-    return <AppShell><LoadError message="The project could not be loaded." onRetry={() => { setLoading(true); void load(); }} /></AppShell>;
+  if (!project && loadError) {
+    return (
+      <AppShell>
+        <LoadError message={loadError} onRetry={() => { setLoading(true); void load(); }} />
+      </AppShell>
+    );
   }
 
   if (!project) {
@@ -419,7 +475,7 @@ export default function VideoProjectPage() {
     if (s.approvedGenerationId) return false;
     if (!s.hasPrompt) return false;
     const g = s.latestGen;
-    if (g && isActiveStatus(g.status)) return false;
+    if (g && (g.status === 'pending' || g.status === 'processing' || g.status === 'queued')) return false;
     return true;
   }).length;
 
@@ -431,7 +487,7 @@ export default function VideoProjectPage() {
       redirecting.add(String(id)); setTimeout(() => redirecting.delete(String(id)), 3000);
       const toScenes = () => router.replace(`/video-projects/${id}/screens/1`);
       if (!nothingGenerated) toScenes();
-      else cachedGet(`/api/v1/video-projects/${id}/broll-selection`, 8000).then((r) => (r.ok ? router.replace(`/video-projects/${id}/broll`) : toScenes())).catch(toScenes);   // the B-roll page reuses this answer (shared, not requested twice)
+      else fetch(`/api/v1/video-projects/${id}/broll-selection`).then((r) => (r.ok ? router.replace(`/video-projects/${id}/broll`) : toScenes())).catch(toScenes);
     }
     return null;
   }
@@ -445,11 +501,6 @@ export default function VideoProjectPage() {
             <div style={{ maxWidth: 400, padding: '12px 14px', background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 10, font: '400 13px/1.4 Satoshi', color: '#991B1B', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
               <span>{error}</span>
               <button onClick={() => setError('')} style={{ marginLeft: 12, flexShrink: 0, background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: 'inherit', lineHeight: 1, padding: 0 }}>×</button>
-            </div>
-          ) : analysisJob?.status === 'failed' ? (
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, maxWidth: 420, textAlign: 'center' }}>
-              <div style={{ font: '500 14px/1.4 Satoshi', color: '#991B1B' }}>Analysing the script did not finish. Your script is saved.</div>
-              <button className="btn btn-primary btn-sm" onClick={() => { void fetch(`/api/v1/video-projects/${id}/analysis`, { method: 'POST' }).then(() => load()); }}>Try again</button>
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14 }}>
