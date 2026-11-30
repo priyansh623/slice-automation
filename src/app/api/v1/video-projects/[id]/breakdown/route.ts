@@ -29,6 +29,10 @@ export async function PUT(
   const projectResult = await requireProject(projectId);
   if (projectResult instanceof NextResponse) return projectResult;
 
+  if (projectResult.project.workflow === 'v1' && projectResult.project.productionStartedAt) {
+    return NextResponse.json({ error: 'The script cannot be changed after Scene 1 is approved. Edit the scene prompts instead.', code: 'script_locked' }, { status: 409 });
+  }
+
   const body = (await req.json()) as {
     screens: Array<{
       screenNumber: number;

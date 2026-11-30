@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+@font-face{font-family:'Satoshi';src:url('./fonts/satoshi-400.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Satoshi';src:url('./fonts/satoshi-500.woff2') format('woff2');font-weight:500 900;font-style:normal;font-display:swap}
+body{margin:0;background:#F6F6F4;font-family:'Satoshi',-apple-system,BlinkMacSystemFont,sans-serif;font-size:14px;line-height:1.5;color:#111113;-webkit-font-smoothing:antialiased}
+button,input,textarea,select{font-family:inherit}
+button{white-space:nowrap;flex-shrink:0}
+header div,header span{white-space:nowrap}
+a{color:#6C47FF;text-decoration:none}a:hover{color:#5A36E8}
+::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-thumb{background:#ECECE8;border-radius:3px}
+@keyframes pulse-dot{0%,80%,100%{opacity:.3;transform:scale(.8)}40%{opacity:1;transform:scale(1)}}
+@keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
+.pd{width:7px;height:7px;border-radius:50%;background:#6C47FF;animation:pulse-dot 1.4s ease-in-out infinite}
+.pd:nth-child(2){animation-delay:.2s}.pd:nth-child(3){animation-delay:.4s}
+.sk{background:linear-gradient(90deg,#F4F4F5 25%,#E4E4E7 50%,#F4F4F5 75%);background-size:200% 100%;animation:shimmer 1.5s infinite}
+</style>
+</helmet>
+<div style="display:flex;min-height:100vh;background:#F6F6F4">
+<nav style="width:76px;flex-shrink:0;background:#fff;border-right:1px solid #ECECE8;display:flex;flex-direction:column;align-items:center;position:fixed;top:0;left:0;bottom:0;z-index:40;padding:20px 0 14px;gap:4px">
+<div style="font:700 20px/1 Satoshi;letter-spacing:-0.04em;color:#6C47FF;margin-bottom:22px">soma</div>
+<button onClick="{{ goProjects }}" style="width:60px;padding:9px 0 8px;border:none;border-radius:10px;background:transparent;color:#75757C;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;font:500 11px/1 Satoshi" style-hover="background:#F6F6F4;color:#111113"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></svg>Projects</button>
+<button style="width:60px;padding:9px 0 8px;border:none;border-radius:10px;background:transparent;color:#75757C;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;font:500 11px/1 Satoshi" style-hover="background:#F6F6F4;color:#111113"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"></path></svg>B-roll</button>
+<button onClick="{{ goProjects }}" style="width:60px;padding:9px 0 8px;border:none;border-radius:10px;background:#F0F0EC;color:#111113;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;font:500 11px/1 Satoshi"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="8" width="18" height="13" rx="2"></rect><path d="m3 8 3-5h4L7 8M11 8l3-5h4l-3 5"></path></svg>Studio</button>
+<button style="width:60px;padding:9px 0 8px;border:none;border-radius:10px;background:transparent;color:#75757C;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;font:500 11px/1 Satoshi" style-hover="background:#F6F6F4;color:#111113"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 7h-9M14 17H5"></path><circle cx="17" cy="17" r="3"></circle><circle cx="7" cy="7" r="3"></circle></svg>Settings</button>
+<div style="flex:1"></div>
+<button style="width:60px;padding:9px 0 8px;border:none;border-radius:10px;background:transparent;color:#75757C;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;font:500 11px/1 Satoshi" style-hover="background:#F6F6F4;color:#111113"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>Feedback</button>
+<div style="margin-top:10px;width:32px;height:32px;border-radius:50%;background:#6C47FF;color:#fff;display:flex;align-items:center;justify-content:center;font:700 12px/1 Satoshi">AR</div>
+</nav>
+
+<main style="margin-left:76px;flex:1;min-width:0;height:100vh;display:flex;flex-direction:column">
+
+<sc-if value="{{ notFlow }}" hint-placeholder-val="{{ true }}">
+<header style="height:64px;flex-shrink:0;background:#fff;border-bottom:1px solid #ECECE8;display:flex;align-items:center;justify-content:space-between;padding:0 24px">
+<div style="display:flex;align-items:center;gap:28px;height:100%">
+<div style="font:700 18px/1 Satoshi;letter-spacing:-0.3px">Character B-roll Studio</div>
+<div style="display:flex;gap:24px;height:100%">
+<button onClick="{{ goProjects }}" style="border:none;background:transparent;cursor:pointer;height:100%;padding:0;font:500 14px/1 Satoshi;color:{{ tabPColor }};border-bottom:2px solid {{ tabPBorder }}">Projects</button>
+<button onClick="{{ goRepo }}" style="border:none;background:transparent;cursor:pointer;height:100%;padding:0;font:500 14px/1 Satoshi;color:{{ tabRColor }};border-bottom:2px solid {{ tabRBorder }}">Repository</button>
+</div></div>
+<button onClick="{{ hdrAction }}" style="display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer" style-hover="background:#5A36E8"><span style="font-size:18px;line-height:1">{{ hdrIcon }}</span>{{ hdrLabel }}</button>
+</header>
+</sc-if>
+
+<sc-if value="{{ isFlow }}" hint-placeholder-val="{{ false }}">
+<header style="height:64px;flex-shrink:0;background:#fff;border-bottom:1px solid #ECECE8;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:16px;padding:0 20px">
+<div style="display:flex;align-items:center;gap:12px;min-width:0">
+<button onClick="{{ goProjects }}" title="All projects" style="width:32px;height:32px;flex-shrink:0;border-radius:8px;border:1px solid #E4E4E0;background:#fff;cursor:pointer;font-size:16px">←</button>
+<div style="min-width:0"><div style="font:700 15px/1.25 Satoshi;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ projName }}</div><div style="font:400 12px/1.3 Satoshi;color:#75757C;margin-top:2px">Ana Ruiz · Character B-roll</div></div>
+</div>
+<div style="display:flex;align-items:center;gap:2px">
+<sc-for list="{{ stepper }}" as="st" hint-placeholder-count="5">
+<div style="display:flex;align-items:center;gap:2px">
+<button onClick="{{ st.go }}" style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:none;background:transparent;border-radius:8px;cursor:{{ st.cursor }};font:{{ st.weight }} 13px/1 Satoshi;color:{{ st.fg }}"><span style="width:20px;height:20px;border-radius:50%;background:{{ st.cbg }};color:{{ st.cfg }};display:flex;align-items:center;justify-content:center;font:700 11px/1 Satoshi">{{ st.mark }}</span>{{ st.label }}</button>
+<span style="color:#C4C4C9;font-size:14px">{{ st.sep }}</span>
+</div>
+</sc-for>
+</div>
+<div style="display:flex;justify-content:flex-end"><span style="display:inline-flex;align-items:center;height:24px;padding:0 9px;border-radius:999px;font:500 12px/1 Satoshi;background:{{ statusBg }};color:{{ statusFg }}">{{ statusLabel }}</span></div>
+</header>
+</sc-if>
+
+<div style="flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column">
+
+<sc-if value="{{ isProj }}" hint-placeholder-val="{{ true }}">
+<div data-screen-label="Projects" style="max-width:1160px;width:100%;margin:0 auto;padding:44px 40px 140px;box-sizing:border-box">
+<h1 style="margin:0;font:700 30px/1.1 Satoshi;letter-spacing:-0.025em">Projects</h1>
+<p style="margin:8px 0 28px;color:#75757C;font:400 15px/1.4 Satoshi">Swap your character into Scene Pack images.</p>
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:14px">
+<input value="{{ pq }}" onChange="{{ onPq }}" placeholder="Search projects or creators" style="width:300px;height:36px;border:1px solid #E4E4E0;border-radius:9px;padding:0 12px;font:400 14px/1 Satoshi;background:#fff;outline:none;box-sizing:border-box" style-focus="border-color:#6C47FF;box-shadow:0 0 0 3px rgba(108,71,255,0.1)">
+<div style="display:flex;gap:4px;padding:3px;border-radius:10px;background:#EFEFEC">
+<sc-for list="{{ pFilters }}" as="f" hint-placeholder-count="4"><button onClick="{{ f.go }}" style="height:30px;padding:0 12px;border:none;border-radius:7px;background:{{ f.bg }};color:{{ f.fg }};font:500 13px/1 Satoshi;cursor:pointer;display:flex;align-items:center;gap:6px">{{ f.label }}<span style="color:{{ f.cc }}">{{ f.count }}</span></button></sc-for>
+</div></div>
+<div style="background:#fff;border:1px solid #ECECE8;border-radius:14px;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,0.04)">
+<div style="display:grid;grid-template-columns:minmax(0,2.4fr) minmax(0,1.2fr) minmax(0,1.5fr) minmax(130px,1.3fr) 20px 32px;gap:20px;padding:12px 20px;border-bottom:1px solid #F0F0EE;font:500 12px/1 Satoshi;color:#9A9AA0"><span>Project</span><span>Owner</span><span>Progress</span><span>Status</span><span></span><span></span></div>
+<sc-for list="{{ projRows }}" as="r" hint-placeholder-count="3">
+<div onClick="{{ r.open }}" style="display:grid;grid-template-columns:minmax(0,2.4fr) minmax(0,1.2fr) minmax(0,1.5fr) minmax(130px,1.3fr) 20px 32px;gap:20px;align-items:center;padding:16px 20px;border-bottom:1px solid #F3F3F1;cursor:pointer" style-hover="background:#FAFAF8">
+<div style="display:flex;align-items:center;gap:14px;min-width:0"><div style="width:34px;height:50px;flex-shrink:0;border-radius:6px;background:{{ r.bg0 }}"></div><div style="font:700 15px/1.3 Satoshi;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ r.name }}</div></div>
+<div style="display:flex;align-items:center;gap:8px"><span style="width:24px;height:24px;border-radius:50%;background:#F0F0EC;display:flex;align-items:center;justify-content:center;font:700 10px/1 Satoshi;color:#3A3A3F">{{ r.ini }}</span><span style="font:500 13px/1.3 Satoshi;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ r.owner }}</span></div>
+<div style="display:flex;flex-direction:column;gap:7px"><div style="font:500 13px/1 Satoshi;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ r.prog }}</div><div style="height:4px;border-radius:2px;background:#EFEFEC;overflow:hidden"><div style="height:100%;width:{{ r.pct }}%;background:{{ r.bar }}"></div></div></div>
+<div><span style="display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:999px;font:500 12px/1 Satoshi;white-space:nowrap;background:{{ r.bg }};color:{{ r.fg }}">{{ r.pill }}</span></div>
+<span style="color:#A3A3A9">›</span>
+<button onClick="{{ r.askDelete }}" title="Delete project" style="width:32px;height:32px;border-radius:8px;background:transparent;border:1px solid transparent;color:#C4C4CC;cursor:pointer;font-size:15px;padding:0" style-hover="background:#FEF2F2;border-color:#FECACA;color:#DC2626">🗑</button>
+</div>
+</sc-for>
+</div></div>
+</sc-if>
+
+<sc-if value="{{ s0 }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Setup" style="max-width:600px;width:100%;margin:0 auto;padding:48px 24px 80px;box-sizing:border-box">
+<h1 style="margin:0 0 24px;font:700 24px/1.3 Satoshi">New project</h1>
+<div style="background:#fff;border:1px solid #ECECE8;border-radius:14px;padding:24px;display:flex;flex-direction:column;gap:22px">
+<div style="display:flex;flex-direction:column;gap:6px"><label style="font:500 13px/1 Satoshi">Project name</label>
+<input value="{{ name }}" onChange="{{ onName }}" placeholder="e.g. Super Slicer: Card Launch" style="height:38px;border:1px solid #E4E4E0;border-radius:8px;padding:0 12px;font:400 14px/1 Satoshi;outline:none" style-focus="border-color:#6C47FF;box-shadow:0 0 0 3px rgba(108,71,255,0.1)"></div>
+<div style="display:flex;flex-direction:column;gap:6px"><label style="font:500 13px/1 Satoshi">Character</label>
+<sc-if value="{{ noRef }}" hint-placeholder-val="{{ true }}">
+<button onClick="{{ uploadRef }}" style="border:1px dashed #6C47FF;background:#F5F3FF;border-radius:12px;padding:40px 20px;cursor:pointer;color:#6C47FF;font:700 14px/1 Satoshi" style-hover="background:#EFEBFF">Upload character image</button>
+</sc-if>
+<sc-if value="{{ hasRef }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;gap:16px;align-items:center;border:1px solid #ECECE8;border-radius:12px;padding:12px"><div style="width:90px;height:160px;border-radius:8px;background:{{ refBg }};flex-shrink:0"></div>
+<div style="flex:1;font:500 13px/1.4 Satoshi">main_image.png<div style="font:400 12px/1.5 Satoshi;color:#75757C">Used for every image in this project</div></div>
+<button onClick="{{ removeRef }}" style="height:32px;padding:0 12px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 13px/1 Satoshi;cursor:pointer">Replace</button></div>
+</sc-if></div>
+</div>
+<div style="display:flex;justify-content:flex-end;margin-top:20px"><button onClick="{{ toScript }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ s0Op }}">Continue</button></div>
+</div>
+</sc-if>
+
+<sc-if value="{{ s1 }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Script" style="max-width:720px;width:100%;margin:0 auto;padding:48px 24px 80px;box-sizing:border-box">
+<h1 style="margin:0 0 20px;font:700 24px/1.3 Satoshi">Paste your script</h1>
+<sc-if value="{{ aIdleOrFailed }}" hint-placeholder-val="{{ true }}">
+<div style="background:#fff;border:1px solid #ECECE8;border-radius:14px;padding:16px">
+<textarea value="{{ script }}" onChange="{{ onScript }}" placeholder="Paste the complete video script" style="width:100%;min-height:300px;border:1px solid #E4E4E0;border-radius:8px;padding:12px;font:400 14px/1.55 Satoshi;resize:vertical;outline:none;box-sizing:border-box" style-focus="border-color:#6C47FF;box-shadow:0 0 0 3px rgba(108,71,255,0.1)"></textarea>
+<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px"><span style="font:400 12px/1 Satoshi;color:#75757C">{{ wordCount }}</span><button onClick="{{ useSample }}" style="border:none;background:transparent;color:#6C47FF;font:500 13px/1 Satoshi;cursor:pointer">Use sample script</button></div>
+</div>
+<sc-if value="{{ aFailed }}" hint-placeholder-val="{{ false }}"><div style="margin-top:14px;padding:12px 16px;border-radius:10px;background:#FEF2F2;border:1px solid #FECACA;color:#DC2626;font:500 13px/1.5 Satoshi">The script could not be analysed. Your script is saved; try again.</div></sc-if>
+<div style="display:flex;justify-content:flex-end;margin-top:20px"><button onClick="{{ analyse }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ s1Op }}">{{ analyseLabel }}</button></div>
+</sc-if>
+<sc-if value="{{ aRunning }}" hint-placeholder-val="{{ false }}">
+<div style="background:#fff;border:1px solid #ECECE8;border-radius:14px;padding:28px">
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:18px"><div style="display:flex;gap:5px"><span class="pd"></span><span class="pd"></span><span class="pd"></span></div><div style="font:700 16px/1.3 Satoshi">{{ aLabel }}</div></div>
+<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px"><div class="sk" style="aspect-ratio:9/16;border-radius:12px"></div><div class="sk" style="aspect-ratio:9/16;border-radius:12px"></div><div class="sk" style="aspect-ratio:9/16;border-radius:12px"></div><div class="sk" style="aspect-ratio:9/16;border-radius:12px"></div></div>
+</div>
+</sc-if>
+</div>
+</sc-if>
+
+<sc-if value="{{ s2 }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Select" style="flex:1;min-height:0;display:flex;flex-direction:column">
+<div style="flex:1;min-height:0;display:flex">
+<aside style="width:300px;flex-shrink:0;border-right:1px solid #ECECE8;background:#fff;display:flex;flex-direction:column;min-height:0">
+<div style="padding:16px 18px 8px;font:700 15px/1.3 Satoshi">Script</div>
+<div style="flex:1;overflow:auto;padding:0 12px 16px;display:flex;flex-direction:column;gap:6px"><sc-for list="{{ beats }}" as="b"><div onClick="{{ b.go }}" style="padding:10px 12px;border-radius:10px;cursor:pointer;background:{{ b.bg }};font:400 14px/1.55 Satoshi;color:#111113">{{ b.text }}</div></sc-for></div>
+</aside>
+<div id="sel-scroll" style="flex:1;min-width:0;overflow:auto;padding:16px 20px 40px;position:relative">
+<sc-for list="{{ sections }}" as="sec" hint-placeholder-count="3">
+<div id="sec-{{ sec.id }}" style="margin-bottom:12px;background:{{ sec.hl }};border-radius:14px;padding:12px">
+<sc-if value="{{ sec.otherHead }}"><div style="font:600 11px/1 Satoshi;letter-spacing:0.06em;text-transform:uppercase;color:#9A9AA0;margin:4px 0 18px">Other packs</div></sc-if>
+<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+<div style="font:700 16px/1.3 Satoshi;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0">{{ sec.name }}</div>
+<sc-if value="{{ sec.rec }}"><span style="height:20px;padding:0 8px;border-radius:999px;background:#EFEBFF;color:#6C47FF;font:500 11px/20px Satoshi;white-space:nowrap">Recommended</span></sc-if>
+<div style="flex:1"></div>
+<button onClick="{{ sec.toggleAll }}" style="height:28px;padding:0 10px;border-radius:8px;background:#fff;border:1px solid #E4E4E0;font:500 12px/1 Satoshi;cursor:pointer" style-hover="background:#F6F6F4">{{ sec.allLabel }}</button></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:12px">
+<sc-for list="{{ sec.items }}" as="g">
+<div onClick="{{ g.toggle }}" style="position:relative;aspect-ratio:9/16;border-radius:14px;background:{{ g.bg }};border:2px solid {{ g.border }};box-sizing:border-box;overflow:hidden;cursor:pointer" style-hover="box-shadow:0 4px 20px rgba(0,0,0,0.1)">
+<span style="position:absolute;top:8px;left:8px;width:22px;height:22px;border-radius:6px;background:{{ g.cbBg }};border:1.5px solid {{ g.cbBd }};color:#fff;font:700 13px/19px Satoshi;text-align:center;box-sizing:border-box">{{ g.mark }}</span>
+<sc-if value="{{ g.hasChip }}"><span style="position:absolute;top:8px;right:8px;height:20px;padding:0 8px;border-radius:999px;background:{{ g.chipBg }};color:{{ g.chipFg }};font:500 10px/20px Satoshi">{{ g.chip }}</span></sc-if>
+<span style="position:absolute;bottom:8px;left:8px;background:rgba(0,0,0,0.5);color:#fff;font:500 11px/1 Satoshi;padding:4px 7px;border-radius:6px">{{ g.code }}</span>
+</div>
+</sc-for></div>
+</div>
+</sc-for>
+</div>
+</div>
+<div style="flex-shrink:0;background:#fff;border-top:1px solid #ECECE8;padding:10px 20px;display:flex;align-items:center;gap:14px">
+<div style="flex:1;min-width:0;display:flex;gap:8px;overflow-x:auto;align-items:center;min-height:64px"><sc-if value="{{ noSel }}" hint-placeholder-val="{{ true }}"><span style="font:400 13px/1.5 Satoshi;color:#A3A3A9">Tap images to select them.</span></sc-if><sc-for list="{{ selThumbs }}" as="it"><div style="position:relative;width:36px;height:64px;border-radius:6px;background:{{ it.bg }};flex-shrink:0"><button onClick="{{ it.remove }}" style="position:absolute;top:2px;right:2px;width:16px;height:16px;border:none;border-radius:50%;background:rgba(0,0,0,0.6);color:#fff;cursor:pointer;font:700 10px/16px Satoshi;padding:0">×</button></div></sc-for></div>
+<button onClick="{{ clearSel }}" style="height:38px;padding:0 14px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">Clear</button><button onClick="{{ startGen }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ s2Op }}">{{ genLabel }}</button>
+</div>
+</div>
+</sc-if>
+
+<sc-if value="{{ s3 }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Generate" style="max-width:820px;width:100%;margin:0 auto;padding:40px 24px 80px;box-sizing:border-box">
+<h1 style="margin:0 0 16px;font:700 24px/1.3 Satoshi">{{ gTitle }}</h1>
+<div style="background:#fff;border:1px solid #ECECE8;border-radius:14px;padding:16px 20px;margin-bottom:16px">
+<div style="display:flex;justify-content:space-between;font:500 13px/1 Satoshi;margin-bottom:10px"><span>{{ gCounts }}</span><span style="color:#75757C">{{ gPct }}%</span></div>
+<div style="height:4px;border-radius:2px;background:#EFEFEC;overflow:hidden"><div style="height:100%;width:{{ gPct }}%;background:#6C47FF;transition:width 0.4s"></div></div></div>
+<div style="background:#fff;border:1px solid #ECECE8;border-radius:14px;overflow:hidden">
+<sc-for list="{{ genRows }}" as="r" hint-placeholder-count="5">
+<div style="border-bottom:1px solid #F3F3F1">
+<div style="display:flex;gap:14px;align-items:center;padding:10px 20px">
+<div style="width:40px;height:72px;border-radius:6px;background:{{ r.bg }};flex-shrink:0"></div>
+<span style="color:#A3A3A9">→</span>
+<div style="position:relative;width:40px;height:72px;border-radius:6px;background:{{ r.outBg }};border:1px dashed {{ r.outBd }};box-sizing:border-box;flex-shrink:0;overflow:hidden"><div style="position:absolute;inset:0;background:{{ r.tint }}"></div></div>
+<div style="flex:1;min-width:0"><div style="font:600 13px/1.3 Satoshi">{{ r.code }}</div><div style="font:400 12px/1.4 Satoshi;color:#B91C1C">{{ r.msg }}</div></div>
+<div style="display:flex;align-items:center;gap:8px">
+<sc-if value="{{ r.running }}"><span style="display:flex;gap:4px"><span class="pd"></span><span class="pd"></span><span class="pd"></span></span></sc-if>
+<span style="display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:999px;font:500 12px/1 Satoshi;background:{{ r.pbg }};color:{{ r.pfg }}">{{ r.pill }}</span>
+<sc-if value="{{ r.failed }}"><button onClick="{{ r.retry }}" style="height:30px;padding:0 10px;border-radius:8px;background:#fff;border:1px solid #E4E4E0;font:500 12px/1 Satoshi;cursor:pointer" style-hover="background:#F6F6F4">Retry</button><button onClick="{{ r.noteToggle }}" style="height:30px;padding:0 10px;border-radius:8px;background:#fff;border:1px solid #E4E4E0;font:500 12px/1 Satoshi;cursor:pointer" style-hover="background:#F6F6F4">Retry with note</button></sc-if>
+</div></div>
+<sc-if value="{{ r.noteOpen }}"><div style="display:flex;gap:8px;padding:0 20px 14px 114px"><input value="{{ retryNote }}" onChange="{{ onRetryNote }}" placeholder="What should change?" style="flex:1;height:34px;border:1px solid #E4E4E0;border-radius:8px;padding:0 12px;font:400 13px/1 Satoshi;outline:none" style-focus="border-color:#6C47FF"><button onClick="{{ r.sendNote }}" style="height:34px;padding:0 14px;border-radius:8px;background:#6C47FF;color:#fff;border:none;font:500 13px/1 Satoshi;cursor:pointer">Retry</button></div></sc-if>
+</div>
+</sc-for></div>
+<div style="display:flex;justify-content:space-between;align-items:center;margin-top:20px"><button onClick="{{ backSelect }}" style="height:38px;padding:0 16px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">Edit selection</button><button onClick="{{ toReview }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ s3Op }}">{{ reviewLabel }}</button></div>
+</div>
+</sc-if>
+
+<sc-if value="{{ s4 }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Review" style="flex:1;min-height:0;display:flex;flex-direction:column">
+<div style="flex:1;overflow:auto;padding:24px 28px">
+<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;gap:16px"><h1 style="margin:0;font:700 24px/1.3 Satoshi">Review</h1>
+<div style="display:flex;gap:4px;padding:3px;border-radius:10px;background:#EFEFEC"><sc-for list="{{ rFilters }}" as="f"><button onClick="{{ f.go }}" style="height:30px;padding:0 12px;border:none;border-radius:7px;background:{{ f.bg }};color:{{ f.fg }};font:500 13px/1 Satoshi;cursor:pointer;display:flex;align-items:center;gap:6px">{{ f.label }}<span style="color:{{ f.cc }}">{{ f.count }}</span></button></sc-for></div></div>
+<sc-if value="{{ hasSaved }}"><div style="margin-bottom:16px;padding:12px 16px;border-radius:10px;background:#F0FDF4;border:1px solid #BBF7D0;color:#16A34A;font:500 13px/1.5 Satoshi">{{ savedText }}</div></sc-if>
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:16px">
+<sc-for list="{{ outCards }}" as="o" hint-placeholder-count="6">
+<div style="position:relative;aspect-ratio:9/16;border-radius:14px;overflow:hidden;background:{{ o.bg }};border:2px solid {{ o.border }};box-sizing:border-box">
+<div style="position:absolute;inset:0;background:{{ o.tint }}"></div>
+<span style="position:absolute;top:8px;left:8px;background:rgba(0,0,0,0.5);color:#fff;font:500 11px/1 Satoshi;padding:4px 7px;border-radius:6px">{{ o.tag }}</span>
+<sc-if value="{{ o.isDone }}"><button onMouseDown="{{ o.srcOn }}" onMouseUp="{{ o.srcOff }}" onMouseLeave="{{ o.srcOff }}" style="position:absolute;top:8px;right:8px;height:26px;padding:0 9px;border-radius:7px;background:#fff;border:none;font:500 11px/1 Satoshi;cursor:pointer">Compare</button>
+<div style="position:absolute;bottom:10px;left:10px;right:10px;display:flex;gap:8px"><button onClick="{{ o.approve }}" style="flex:1;height:34px;border-radius:9px;background:{{ o.aBg }};color:{{ o.aFg }};border:none;font:700 15px/1 Satoshi;cursor:pointer">{{ o.aLabel }}</button><button onClick="{{ o.reject }}" style="width:34px;height:34px;border-radius:9px;background:{{ o.rBg }};color:{{ o.rFg }};border:none;font:700 15px/1 Satoshi;cursor:pointer;padding:0">✕</button></div></sc-if>
+<sc-if value="{{ o.isFailed }}"><div style="position:absolute;inset:0;background:rgba(17,17,19,0.7);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:16px;text-align:center"><span style="font:500 12px/1.4 Satoshi;color:#FECACA">{{ o.msg }}</span><button onClick="{{ o.retry }}" style="height:30px;padding:0 12px;border-radius:8px;background:#fff;border:none;font:500 12px/1 Satoshi;cursor:pointer">Retry</button></div></sc-if>
+</div>
+</sc-for></div>
+</div>
+<div style="flex-shrink:0;background:#fff;border-top:1px solid #ECECE8;padding:12px 28px;display:flex;align-items:center;justify-content:space-between"><span style="font:500 13px/1 Satoshi">{{ approvedCountText }}</span><div style="display:flex;gap:8px"><button onClick="{{ approveAll }}" style="height:38px;padding:0 16px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">Approve all</button><button onClick="{{ openSave }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ s4Op }}">Save approved</button></div></div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isRepo }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Repository" style="max-width:1160px;width:100%;margin:0 auto;padding:36px 40px 140px;box-sizing:border-box">
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+<input value="{{ rq }}" onChange="{{ onRq }}" placeholder="Search packs" style="width:300px;height:36px;border:1px solid #E4E4E0;border-radius:9px;padding:0 12px;font:400 14px/1 Satoshi;background:#fff;outline:none" style-focus="border-color:#6C47FF;box-shadow:0 0 0 3px rgba(108,71,255,0.1)">
+<div style="display:flex;gap:4px;padding:3px;border-radius:10px;background:#EFEFEC"><sc-for list="{{ rpFilters }}" as="f"><button onClick="{{ f.go }}" style="height:30px;padding:0 12px;border:none;border-radius:7px;background:{{ f.bg }};color:{{ f.fg }};font:500 13px/1 Satoshi;cursor:pointer;display:flex;align-items:center;gap:6px">{{ f.label }}<span style="color:{{ f.cc }}">{{ f.count }}</span></button></sc-for></div></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px">
+<sc-for list="{{ repoCards }}" as="c" hint-placeholder-count="4">
+<div onClick="{{ c.open }}" style="background:#fff;border:1px solid #ECECE8;border-radius:14px;overflow:hidden;cursor:pointer;opacity:{{ c.op }};box-shadow:0 1px 2px rgba(0,0,0,0.04)" style-hover="border-color:#6C47FF;box-shadow:0 4px 12px rgba(0,0,0,0.08)">
+<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:2px;height:230px;background:#F4F4F0"><sc-for list="{{ c.tiles }}" as="t"><div style="background:{{ t }}"></div></sc-for></div>
+<div style="padding:12px 16px 14px;display:flex;align-items:center;gap:8px"><div style="font:700 15px/1.3 Satoshi;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ c.name }}</div>
+<sc-if value="{{ c.proc }}"><span style="height:22px;padding:0 9px;border-radius:999px;background:#EDE9FE;color:#6D28D9;font:500 11px/22px Satoshi">{{ c.procText }}</span></sc-if><sc-if value="{{ c.rev }}"><span style="height:22px;padding:0 9px;border-radius:999px;background:#FEF3C7;color:#92400E;font:500 11px/22px Satoshi">{{ c.revText }}</span></sc-if>
+<span style="font:400 12px/1 Satoshi;color:#75757C">{{ c.count }}</span></div>
+</div>
+</sc-for></div>
+</div>
+</sc-if>
+
+<sc-if value="{{ isPack }}" hint-placeholder-val="{{ false }}">
+<div data-screen-label="Pack detail" style="flex:1;min-height:0;display:flex">
+<div style="width:250px;flex-shrink:0;border-right:1px solid #ECECE8;background:#fff;display:flex;flex-direction:column">
+<div style="padding:16px 16px 10px"><button onClick="{{ openNewPack }}" style="width:100%;height:36px;border:1px dashed #6C47FF;border-radius:8px;background:#F5F3FF;color:#6C47FF;font:600 13px/1 Satoshi;cursor:pointer">+ New pack</button></div>
+<div style="flex:1;overflow:auto"><sc-for list="{{ sideItems }}" as="s"><button onClick="{{ s.go }}" style="width:100%;text-align:left;border:none;border-bottom:1px solid #F4F4F0;background:{{ s.bg }};padding:10px 16px;cursor:pointer;opacity:{{ s.op }};display:flex;align-items:center;gap:10px"><span style="width:30px;height:44px;border-radius:5px;background:{{ s.thumb }};flex-shrink:0"></span><span style="min-width:0"><span style="display:block;font:600 13px/1.3 Satoshi;color:#111113;white-space:normal">{{ s.name }}</span><span style="display:block;font:400 12px/1.4 Satoshi;color:#75757C">{{ s.meta }}</span></span></button></sc-for></div>
+<label style="padding:10px 16px;border-top:1px solid #ECECE8;font:400 12px/1 Satoshi;color:#5E5E65;display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" checked="{{ showArchPacks }}" onChange="{{ toggleArchPacks }}">Show archived</label>
+</div>
+<div style="flex:1;min-width:0;overflow:auto;display:flex;flex-direction:column">
+<div style="padding:18px 24px 12px;display:flex;justify-content:space-between;align-items:center;gap:16px"><div><div style="font:700 22px/1.3 Satoshi">{{ pk.name }}</div><div style="font:400 13px/1.4 Satoshi;color:#75757C">{{ pk.line }}</div></div>
+<button onClick="{{ startUpload }}" style="display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer" style-hover="background:#5A36E8">Upload images</button></div>
+<sc-if value="{{ hasUpload }}"><div style="margin:0 24px 12px;border:1px solid #ECECE8;border-radius:12px;background:#fff;padding:14px 16px"><div style="display:flex;justify-content:space-between;font:500 13px/1 Satoshi;margin-bottom:10px"><span>{{ upText }}</span><span style="color:#75757C">{{ upPct }}%</span></div><div style="height:4px;border-radius:2px;background:#EFEFEC;overflow:hidden"><div style="height:100%;width:{{ upPct }}%;background:#6C47FF;transition:width 0.2s"></div></div></div></sc-if>
+<div style="padding:0 24px 14px;display:flex;gap:8px"><sc-for list="{{ imgFilters }}" as="f"><button onClick="{{ f.go }}" style="height:30px;padding:0 12px;border-radius:8px;border:1px solid {{ f.bd }};background:{{ f.bg }};color:{{ f.fg }};font:500 13px/1 Satoshi;cursor:pointer">{{ f.label }} {{ f.count }}</button></sc-for></div>
+<sc-if value="{{ packEmpty }}"><div style="margin:24px;background:#fff;border:1px dashed #6C47FF;border-radius:14px;padding:64px 32px;text-align:center"><button onClick="{{ startUpload }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer">Upload images</button></div></sc-if>
+<div style="padding:0 24px 32px;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px">
+<sc-for list="{{ assetCards }}" as="a" hint-placeholder-count="6"><div onClick="{{ a.open }}" style="position:relative;aspect-ratio:9/16;border:2px solid {{ a.border }};border-radius:12px;background:{{ a.bg }};overflow:hidden;cursor:pointer;opacity:{{ a.op }};box-sizing:border-box" style-hover="box-shadow:0 4px 20px rgba(0,0,0,0.1)"><span style="position:absolute;bottom:8px;left:8px;background:rgba(0,0,0,0.5);color:#fff;font:500 11px/1 Satoshi;padding:4px 7px;border-radius:6px">{{ a.code }}</span><sc-if value="{{ a.hasChip }}"><span style="position:absolute;top:8px;right:8px;padding:0 8px;height:20px;border-radius:999px;background:{{ a.cbg }};color:{{ a.cfg }};font:500 10px/20px Satoshi">{{ a.chip }}</span></sc-if></div></sc-for></div>
+</div>
+<sc-if value="{{ hasActive }}">
+<div style="width:380px;flex-shrink:0;border-left:1px solid #ECECE8;background:#fff;overflow:auto;display:flex;flex-direction:column">
+<div style="padding:14px 16px 8px;display:flex;justify-content:space-between;align-items:center"><div style="font:700 15px/1.3 Satoshi">{{ act.code }}</div><button onClick="{{ closeActive }}" style="width:28px;height:28px;border:none;background:transparent;border-radius:6px;cursor:pointer;font-size:18px;color:#75757C">×</button></div>
+<div style="padding:0 16px"><div style="height:320px;border-radius:10px;background:{{ act.bg }}"></div><div style="padding:9px 11px;border:1px solid #ECECE8;border-radius:10px;background:#FAFAF8;font:500 12px/1.4 Satoshi;margin:10px 0 14px">{{ act.analysis }}</div></div>
+<div style="padding:0 16px;display:flex;flex-direction:column;gap:12px;flex:1">
+<sc-for list="{{ fields }}" as="f"><div><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><span style="font:600 12px/1 Satoshi">{{ f.label }} <span style="padding:1px 7px;border-radius:999px;background:{{ f.cbg }};color:{{ f.cfg }};font:500 10px/1.5 Satoshi;margin-left:4px">{{ f.chip }}</span></span><sc-if value="{{ f.canRevert }}"><button onClick="{{ f.revert }}" style="border:none;background:transparent;color:#6C47FF;font:500 11px/1 Satoshi;cursor:pointer">Use AI value</button></sc-if></div><input value="{{ f.value }}" onChange="{{ f.onChange }}" style="width:100%;border:1px solid #E4E4E0;border-radius:8px;padding:7px 9px;font:400 13px/1.4 Satoshi;outline:none;box-sizing:border-box" style-focus="border-color:#6C47FF;box-shadow:0 0 0 3px rgba(108,71,255,0.1)"></div></sc-for></div>
+<div style="position:sticky;bottom:0;background:#fff;padding:12px 16px;border-top:1px solid #ECECE8;margin-top:12px"><button onClick="{{ toggleArchive }}" style="width:100%;height:38px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">{{ archLabel }}</button></div>
+</div>
+</sc-if>
+</div>
+</sc-if>
+
+</div>
+</main>
+
+<div style="position:fixed;right:12px;bottom:{{ ctlBottom }}px;z-index:900;font:500 12px/1 Satoshi">
+<sc-if value="{{ panelOpen }}"><div style="width:250px;background:#fff;border:1px solid #ECECE8;border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,0.10);padding:14px;margin-bottom:8px;display:flex;flex-direction:column;gap:10px">
+<div style="font:600 11px/1 Satoshi;letter-spacing:0.06em;text-transform:uppercase;color:#9A9AA0">Prototype states</div>
+<label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" checked="{{ failAnalysis }}" onChange="{{ toggleFailA }}">Analysis fails once</label>
+<label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" checked="{{ failGen }}" onChange="{{ toggleFailG }}">Two generations fail</label>
+<div style="display:flex;flex-wrap:wrap;gap:6px"><sc-for list="{{ jumps }}" as="j"><button onClick="{{ j.go }}" style="height:26px;padding:0 9px;border-radius:7px;background:#fff;border:1px solid #E4E4E0;font:500 12px/1 Satoshi;cursor:pointer" style-hover="background:#F6F6F4">{{ j.label }}</button></sc-for></div>
+<button onClick="{{ openAssump }}" style="height:30px;border-radius:8px;background:#EFEBFF;color:#6C47FF;border:none;font:600 12px/1 Satoshi;cursor:pointer">Assumptions to confirm</button>
+</div></sc-if>
+<div style="display:flex;justify-content:flex-end"><button onClick="{{ togglePanel }}" style="height:32px;padding:0 14px;border-radius:999px;background:#111113;color:#fff;border:none;font:500 12px/1 Satoshi;cursor:pointer">Prototype controls</button></div>
+</div>
+
+<sc-if value="{{ mDelete }}"><div onClick="{{ closeDelete }}" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;padding:24px"><div onClick="{{ stop }}" style="background:#fff;border-radius:16px;padding:28px 28px 24px;width:100%;max-width:380px;box-shadow:0 16px 48px rgba(0,0,0,0.18)"><div style="font:700 18px/1.3 Satoshi;margin-bottom:8px">Delete project?</div><div style="font:400 14px/1.55 Satoshi;color:#5E5E65;margin-bottom:24px">{{ delName }} and its selections and generated outputs will be deleted. Source images in the Repository are not affected. This cannot be undone.</div><div style="display:flex;gap:8px;justify-content:flex-end"><button onClick="{{ closeDelete }}" style="height:38px;padding:0 16px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">Cancel</button><button onClick="{{ confirmDelete }}" style="height:38px;padding:0 16px;border-radius:9px;background:#DC2626;color:#fff;border:none;font:700 14px/1 Satoshi;cursor:pointer">Delete</button></div></div></div></sc-if>
+
+<sc-if value="{{ mNewPack }}"><div onClick="{{ closeModal }}" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;padding:24px"><div onClick="{{ stop }}" style="background:#fff;border-radius:16px;padding:28px 28px 24px;width:100%;max-width:440px;box-shadow:0 16px 48px rgba(0,0,0,0.18)">
+<div style="font:700 18px/1.3 Satoshi;margin-bottom:16px">New Scene Pack</div>
+<div style="display:flex;flex-direction:column;gap:12px;margin-bottom:22px">
+<input value="{{ npName }}" onChange="{{ onNpName }}" placeholder="Pack name" style="height:38px;border:1px solid #E4E4E0;border-radius:8px;padding:0 12px;font:400 14px/1 Satoshi;outline:none" style-focus="border-color:#6C47FF">
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><select value="{{ npEnv }}" onChange="{{ onNpEnv }}" style="height:38px;border:1px solid #E4E4E0;border-radius:8px;padding:0 10px;font:400 14px/1 Satoshi;background:#fff"><option>Indoor</option><option>Outdoor</option></select><input value="{{ npSetting }}" onChange="{{ onNpSetting }}" placeholder="Setting" style="height:38px;border:1px solid #E4E4E0;border-radius:8px;padding:0 12px;font:400 14px/1 Satoshi;outline:none" style-focus="border-color:#6C47FF"></div>
+<input value="{{ npAct }}" onChange="{{ onNpAct }}" placeholder="Activity" style="height:38px;border:1px solid #E4E4E0;border-radius:8px;padding:0 12px;font:400 14px/1 Satoshi;outline:none" style-focus="border-color:#6C47FF"></div>
+<div style="display:flex;gap:8px;justify-content:flex-end"><button onClick="{{ closeModal }}" style="height:38px;padding:0 16px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">Cancel</button><button onClick="{{ createPack }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ npOp }}">Create pack</button></div>
+</div></div></sc-if>
+
+<sc-if value="{{ mSave }}"><div onClick="{{ closeModal }}" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;padding:24px"><div onClick="{{ stop }}" style="background:#fff;border-radius:16px;padding:28px 28px 24px;width:100%;max-width:420px;box-shadow:0 16px 48px rgba(0,0,0,0.18)">
+<div style="font:700 18px/1.3 Satoshi;margin-bottom:16px">Save {{ approvedN }} approved images</div>
+<label style="display:flex;gap:10px;align-items:center;padding:12px;border:1px solid #ECECE8;border-radius:10px;margin-bottom:8px;cursor:pointer;font:600 14px/1.3 Satoshi"><input type="checkbox" checked="{{ saveDl }}" onChange="{{ toggleDl }}">Download</label>
+<label style="display:flex;gap:10px;align-items:center;padding:12px;border:1px solid #ECECE8;border-radius:10px;margin-bottom:22px;cursor:pointer;font:600 14px/1.3 Satoshi"><input type="checkbox" checked="{{ saveLib }}" onChange="{{ toggleLib }}">Add to B-roll Library</label>
+<div style="display:flex;gap:8px;justify-content:flex-end"><button onClick="{{ closeModal }}" style="height:38px;padding:0 16px;border-radius:9px;background:#fff;border:1px solid #E4E4E0;font:500 14px/1 Satoshi;cursor:pointer">Cancel</button><button onClick="{{ confirmSave }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer;opacity:{{ saveOp }}">Save</button></div>
+</div></div></sc-if>
+
+<sc-if value="{{ mAssump }}"><div onClick="{{ closeModal }}" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;padding:24px"><div onClick="{{ stop }}" style="background:#fff;border-radius:16px;padding:28px 28px 24px;width:100%;max-width:560px;max-height:84vh;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,0.18)">
+<div style="font:700 18px/1.3 Satoshi;margin-bottom:12px">Assumptions to confirm</div>
+<div style="display:flex;flex-direction:column;gap:10px"><sc-for list="{{ assumptions }}" as="a"><div style="font:400 13px/1.5 Satoshi;color:#3A3A3F"><span style="font-weight:700;color:#111113">{{ a.t }}.</span> {{ a.d }}</div></sc-for></div>
+<div style="display:flex;justify-content:flex-end;margin-top:20px"><button onClick="{{ closeModal }}" style="height:38px;padding:0 16px;border-radius:9px;background:#6C47FF;color:#fff;border:none;font:500 14px/1 Satoshi;cursor:pointer">Close</button></div>
+</div></div></sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props="{&quot;failGeneration&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:true,&quot;tsType&quot;:&quot;boolean&quot;,&quot;section&quot;:&quot;Edge states&quot;},&quot;failAnalysis&quot;:{&quot;editor&quot;:&quot;boolean&quot;,&quot;default&quot;:false,&quot;tsType&quot;:&quot;boolean&quot;,&quot;section&quot;:&quot;Edge states&quot;}}">
+class Component extends DCLogic {
+  timers = [];
+  D = (() => {
+    const P = [
+      [1,'CAF','Cafe, shops and lobbies','Indoor','Cafe counter','Paying and eating out','Evening','Warm shop lighting','Phone, card reader, ice cream','cafe, payment, evening'],
+      [2,'SOF','Living room sofa','Indoor','Living room','Relaxing on a sofa','Daytime','Window daylight','Laptop, coffee, card','sofa, home, window'],
+      [3,'BAL','Bedroom and balcony','Indoor','Bedroom and balcony','Using a phone','Morning','Soft natural light','Phone, bedding, card','bed, balcony, phone'],
+      [4,'ENT','Entrance wall','Indoor','Textured wall entrance','Standing and showing','Daytime','Even indoor light','Phone, card','entrance, wall, plain'],
+      [5,'ROA','Open road','Outdoor','Roadside','Riding a motorbike','Sunset','Golden hour','Motorbike','road, outdoor, bike']
+    ];
+    const I = [
+      ['PAY-01','paying_at_counter',1,'Paying at the counter'],['ICE-01','eating_icecream',1,'Eating ice cream outdoors'],['PHN-01','looking_at_phone',1,'Smiling at phone','processing'],
+      ['COF-01','drinking_coffee',2,'Coffee on the sofa'],['SOF-01','relaxing_on_sofa',2,'Scrolling on the sofa'],['MIC-01','holding_mic',2,'Holding a mic by the window'],['CRD-01','showing_credit_card',2,'Showing card by the window','review'],
+      ['BED-01','scrolling_on_bed',3,'Scrolling in bed'],['BAL-01','looking_at_phone-e24e5eaa',3,'Checking phone on balcony'],['CRD-02','showing_card',3,'Showing card on balcony'],
+      ['ENT-01','main_image',4,'Standing at entrance','ready',true],['CRD-03','showing_card-e8e593d1',4,'Showing card at entrance'],['PHN-02','watching_phone',4,'Checking phone at entrance'],
+      ['BIK-01','on_a_bike',5,'On a motorbike']
+    ];
+    const F = ['Wide','Medium','Close-up','Overhead'];
+    const packs = P.map(p => ({ id:p[0], code:p[1], name:p[2], env:p[3], setting:p[4], activity:p[5], time:p[6], light:p[7], props:p[8], tags:p[9], archived:false }));
+    const images = I.map((x,k) => { const p = P.find(q => q[0]===x[2]); return { id:x[0], file:x[1], packId:x[2], code:x[0], title:x[3], status:x[4]||'ready', archived:!!x[5], meta:{ scene:x[3], setting:p[4], environment:p[3], activity:p[5], time:p[6], lighting:p[7], framing:F[k%4], props:p[8], tags:p[9], notes:'' } }; });
+    return { packs, images };
+  })();
+  FIELDS = [['scene','Scene'],['setting','Setting'],['environment','Environment (indoor / outdoor)'],['activity','Activity'],['time','Time of day'],['lighting','Lighting'],['framing','Camera framing'],['props','Props / objects'],['tags','Free tags'],['notes','Notes']];
+  RECS = [1,2,3,4];
+  SAMPLE = "I used to scroll my phone in bed until late, never really tracking where my money went.\n\nLast month I picked up the Super Slicer card. At the cafe counter I just tapped and paid, no cash, no fuss.\n\nBack home I sat on the sofa with my coffee and checked my spends on the laptop.\n\nNow I show it to everyone. This is the card I carry.";
+  SEL = ['PAY-01','ICE-01','COF-01','SOF-01','CRD-02','CRD-03','BED-01'];
+  state = {
+    view:'projects', step:0, modal:null, panelOpen:false,
+    images:null, packs:null, edits:{}, activePack:2, activeImg:null, imgFilter:'all', showArchPacks:false, upload:null, rq:'', rpFilter:'all',
+    pq:'', pFilter:'all', focus:-1, deleted:{}, delId:null,
+    name:'', ref:false, script:'', aStatus:'idle', aStage:0, sel:[], gen:{}, rev:{}, retryOpen:null, retryNote:'', rFilter:'all', srcShow:null, saved:null, saveDl:true, saveLib:true,
+    failA:false, failG:true, npName:'', npEnv:'Indoor', npSetting:'', npAct:''
+  };
+  componentDidMount() { this.setState({ images:this.D.images, packs:this.D.packs, failA: !!(this.props && this.props.failAnalysis), failG: this.props && this.props.failGeneration!==undefined ? !!this.props.failGeneration : true }); }
+  componentWillUnmount() { this.clear(); }
+  clear() { this.timers.forEach(t => { clearTimeout(t); clearInterval(t); }); this.timers = []; }
+  later(fn, ms) { const t = setTimeout(fn, ms); this.timers.push(t); return t; }
+  pic(file) { return `#E4E4E0 url('./thumbs/${file}.png') center top/cover no-repeat`; }
+  pillBtn(a) { return { bg: a?'#6C47FF':'transparent', fg: a?'#fff':'#5E5E65', cc: a?'#CFC2FF':'#A3A3A9' }; }
+  imgs(pid, incl) { return (this.state.images||[]).filter(i => i.packId===pid && (incl || !i.archived)); }
+  packOf(id) { return (this.state.packs||[]).find(p => p.id===id) || {}; }
+  imgOf(id) { return (this.state.images||[]).find(i => i.id===id); }
+  chipFor(i) { if (i.archived) return ['Archived','#F3F4F6','#6B7280']; if (i.status==='processing') return ['Analysing','#EDE9FE','#6D28D9']; if (i.status==='review') return ['Needs review','#FEF3C7','#92400E']; return null; }
+  jump(n, name) {
+    this.clear();
+    const s = { view:'flow', step:n, modal:null, retryOpen:null, rFilter:'all', saved:null, gen:{}, rev:{} };
+    if (n>0) Object.assign(s, { ref:true, script:this.SAMPLE, aStatus:'done' }, this.state.name ? {} : { name:'Super Slicer: Card Launch' });
+    if (n>=2) s.sel = this.SEL.slice();
+    if (name) s.name = name;
+    if (n===4) { const g = {}; this.SEL.forEach(id => { g[id] = { status:'done' }; }); if (this.state.failG) g['CRD-02'] = { status:'failed', msg:'Provider timeout after 60s' }; s.gen = g; }
+    this.setState(s, () => { if (n===3) this.startGen(); });
+  }
+  startGen() {
+    this.clear();
+    const ids = this.state.sel; const g = {}; ids.forEach(id => { g[id] = { status:'queued' }; });
+    const failAt = this.state.failG && ids.length>1 ? [1, Math.min(4, ids.length-1)] : [];
+    const msgs = ['Provider timeout after 60s','Output blocked by content check'];
+    this.setState({ gen:g, step:3, view:'flow', rev:{}, retryOpen:null });
+    ids.forEach((id,i) => {
+      this.later(() => this.setGen(id, { status:'running' }), 500+i*450);
+      this.later(() => this.setGen(id, failAt.indexOf(i)>=0 ? { status:'failed', msg:msgs[failAt.indexOf(i)] } : { status:'done' }), 2300+i*450);
+    });
+  }
+  setGen(id, patch) { this.setState(s => ({ gen:Object.assign({}, s.gen, { [id]:Object.assign({}, s.gen[id], patch) }) })); }
+  retry(id, note) { this.setGen(id, { status:'running', msg:'', note:note||'' }); this.setState({ retryOpen:null, retryNote:'' }); this.later(() => this.setGen(id, { status:'done' }), 1700); }
+  startUpload() {
+    if (this.state.upload) return;
+    const pid = this.state.activePack; let pct = 0;
+    this.setState({ upload:{ phase:'uploading', pct:0 } });
+    const t = setInterval(() => {
+      pct += 12;
+      if (pct >= 100) {
+        clearInterval(t);
+        const pk = this.packOf(pid); const ex = this.imgs(pid, true).length; const pool = this.D.images; const add = [];
+        for (let k=1;k<=6;k++) { const n = ex+k; const src = pool[(k*3+ex)%pool.length]; add.push({ id:pk.code+'-U'+String(n).padStart(2,'0'), file:src.file, packId:pid, code:pk.code+'-U'+String(n).padStart(2,'0'), title:'New upload '+k, status:'processing', archived:false, meta:{ scene:'', setting:pk.setting, environment:pk.env, activity:pk.activity, time:pk.time, lighting:'', framing:'', props:'', tags:'', notes:'' } }); }
+        this.setState(s => ({ images:s.images.concat(add), upload:{ phase:'analysing', pct:100 } }));
+        this.later(() => this.setState(s => ({ images:s.images.map(i => add.some(a => a.id===i.id) ? Object.assign({}, i, { status: add[3].id===i.id ? 'review' : 'ready', title:i.title.replace('New upload','Shot') }) : i), upload:null })), 3200);
+      } else this.setState({ upload:{ phase:'uploading', pct } });
+    }, 220);
+    this.timers.push(t);
+  }
+  analyse() {
+    if (!this.state.script.trim()) return;
+    this.clear(); this.setState({ aStatus:'running', aStage:0 });
+    this.later(() => this.setState({ aStage:1 }), 900);
+    this.later(() => { if (this.state.failA) this.setState({ aStatus:'failed', failA:false }); else this.setState({ aStatus:'done', step:2 }); }, 2200);
+  }
+  metaVal(img, k) { const e = this.state.edits[img.id]; return e && k in e ? e[k] : img.meta[k]; }
+  renderVals() {
+    const S = this.state; const packs = S.packs || []; const images = S.images || [];
+    const isProj = S.view==='projects', isRepo = S.view==='repo', isPack = S.view==='pack', isFlow = S.view==='flow';
+    const v = { isProj, isRepo, isPack, isFlow, notFlow:!isFlow };
+    const tabR = isRepo || isPack;
+    v.tabPColor = isProj?'#111113':'#75757C'; v.tabPBorder = isProj?'#6C47FF':'transparent'; v.tabRColor = tabR?'#111113':'#75757C'; v.tabRBorder = tabR?'#6C47FF':'transparent';
+    const hdr = isProj ? ['New project','+'] : isRepo ? ['New pack','+'] : ['Upload images','↑']; v.hdrLabel = hdr[0]; v.hdrIcon = hdr[1];
+    v.goProjects = () => this.setState({ view:'projects' }); v.goRepo = () => this.setState({ view:'repo' });
+    v.hdrAction = () => { if (isProj) { this.clear(); this.setState({ view:'flow', step:0, name:'', ref:false, script:'', aStatus:'idle', sel:[], gen:{}, rev:{}, saved:null }); } else if (isRepo) this.setState({ modal:'newpack' }); else this.startUpload(); };
+    v.stop = e => e.stopPropagation(); v.closeModal = () => this.setState({ modal:null }); v.togglePanel = () => this.setState(s => ({ panelOpen:!s.panelOpen }));
+
+    const stepNames = ['Setup','Script','Selecting images','Generating','Ready to review'];
+    const cur = S.name ? [{ id:'cur', name:S.name, bg0:this.pic('main_image'), owner:'Ana Ruiz', ini:'AR', prog:['Not started','Script pending',S.sel.length+' selected','Generating '+S.sel.length,'Review outputs'][S.step], pct:[0,15,40,70,90][S.step], bar:'#111113', pill:stepNames[S.step], bg: S.step===4?'#6C47FF':'#EFEFEC', fg: S.step===4?'#fff':'#5E5E65', step:S.step, key:'prod' }] : [];
+    const mock = [
+      { id:'m1', name:'Haven Card: Weekend Spend', bg0:this.pic('drinking_coffee'), owner:'Ana Ruiz', ini:'AR', prog:'14 of 14 approved', pct:100, bar:'#6C47FF', pill:'Saved', bg:'#EFEBFF', fg:'#6C47FF', step:4, key:'saved' },
+      { id:'m2', name:'Northfield: Ride Rewards', bg0:this.pic('on_a_bike'), owner:'Leo Park', ini:'LP', prog:'9 of 12 approved', pct:75, bar:'#111113', pill:'Ready to review', bg:'#6C47FF', fg:'#fff', step:4, key:'prod' },
+      { id:'m3', name:'Halo Pay: Cafe Cashback', bg0:this.pic('scrolling_on_bed'), owner:'Sam Ortiz', ini:'SO', prog:'0 of 8 approved', pct:0, bar:'#111113', pill:'Selecting images', bg:'#F0F0EC', fg:'#111113', step:2, key:'attn' }
+    ];
+    const all = cur.concat(mock).filter(r => !S.deleted[r.id]);
+    const rows = all.filter(r => (S.pFilter==='all' || (S.pFilter==='attn' && (r.key==='attn'||r.pill==='Ready to review')) || r.key===S.pFilter) && (!S.pq || (r.name+r.owner).toLowerCase().includes(S.pq.toLowerCase())));
+    v.projRows = rows.map(r => Object.assign({}, r, { open:() => this.jump(r.step, r.id==='cur'?S.name:r.name), askDelete:e => { e.stopPropagation(); this.setState({ delId:r.id }); } }));
+    const dr = [].concat(cur, mock).find(r => r.id===S.delId); v.mDelete = !!S.delId; v.delName = dr ? '“'+dr.name+'”' : ''; v.closeDelete = () => this.setState({ delId:null });
+    v.confirmDelete = () => { const id = S.delId; if (id==='cur') { this.clear(); this.setState({ delId:null, name:'', ref:false, script:'', aStatus:'idle', step:0, sel:[], gen:{}, rev:{}, saved:null }); } else this.setState(s => ({ delId:null, deleted:Object.assign({}, s.deleted, { [id]:true }) })); };
+    v.pq = S.pq; v.onPq = e => this.setState({ pq:e.target.value });
+    v.pFilters = [['all','All'],['attn','Needs attention'],['prod','In production'],['saved','Saved']].map(f => { const c = f[0]==='all' ? all.length : all.filter(r => f[0]==='attn' ? (r.key==='attn'||r.pill==='Ready to review') : r.key===f[0]).length; const p = this.pillBtn(S.pFilter===f[0]); return { label:f[1], count:c, bg:p.bg, fg:p.fg, cc:p.cc, go:() => this.setState({ pFilter:f[0] }) }; });
+
+    v.stepper = ['Setup','Script','Select','Generate','Review'].map((l,i) => { const done = i<S.step, act = i===S.step; return { label:l, mark: done?'✓':(i+1), sep:i<4?'›':'', cbg:act?'#6C47FF':done?'#EFEBFF':'#EFEFEC', cfg:act?'#fff':done?'#6C47FF':'#9A9AA0', fg:act||done?'#111113':'#9A9AA0', weight:act?700:done?500:400, cursor:done?'pointer':'default', go:() => { if (done) this.setState({ step:i }); } }; });
+    v.projName = S.name || 'New project'; v.statusLabel = stepNames[S.step]; v.statusBg = S.step===4?'#6C47FF':'#EFEFEC'; v.statusFg = S.step===4?'#fff':'#5E5E65';
+    v.s0 = isFlow&&S.step===0; v.s1 = isFlow&&S.step===1; v.s2 = isFlow&&S.step===2; v.s3 = isFlow&&S.step===3; v.s4 = isFlow&&S.step===4;
+
+    v.name = S.name; v.onName = e => this.setState({ name:e.target.value });
+    v.hasRef = S.ref; v.noRef = !S.ref; v.refBg = this.pic('main_image'); v.uploadRef = () => this.setState({ ref:true }); v.removeRef = () => this.setState({ ref:false });
+    const s0ok = S.name.trim() && S.ref; v.s0Op = s0ok?1:0.45; v.toScript = () => { if (s0ok) this.setState({ step:1 }); };
+
+    v.script = S.script; v.onScript = e => this.setState({ script:e.target.value });
+    v.wordCount = S.script.trim().split(/\s+/).filter(Boolean).length+' words'; v.useSample = () => this.setState({ script:this.SAMPLE });
+    v.aIdleOrFailed = S.aStatus!=='running'; v.aRunning = S.aStatus==='running'; v.aFailed = S.aStatus==='failed';
+    v.s1Op = S.script.trim()?1:0.45; v.analyse = () => this.analyse(); v.analyseLabel = S.aStatus==='failed'?'Try again':'Analyse script';
+    v.aLabel = ['Reading your script','Finding matching scenes'][Math.min(S.aStage,1)];
+
+    // merged select
+    const live = packs.filter(p => !p.archived);
+    const ordered = this.RECS.map(id => live.find(p => p.id===id)).filter(Boolean).concat(live.filter(p => this.RECS.indexOf(p.id)<0));
+    const BM = [[3],[1],[2],[4]]; const fb = S.focus; const hlIds = fb>=0 ? (BM[fb]||[]) : [];
+    v.beats = S.script.split(/\n\s*\n/).filter(t => t.trim()).map((t,i) => ({ text:t, bg: fb===i?'#EFEBFF':'transparent', go:() => { this.setState({ focus:i }); const ids = BM[i]||[]; const el = ids.length && document.getElementById('sec-'+ids[0]); const sc = document.getElementById('sel-scroll'); if (el && sc) sc.scrollTo({ top:el.offsetTop-12, behavior:'smooth' }); } }));
+    v.sections = ordered.map((p,idx) => { const list = this.imgs(p.id); const rec = this.RECS.indexOf(p.id)>=0; const allOn = list.length>0 && list.every(i => S.sel.indexOf(i.id)>=0);
+      return { id:p.id, hl: hlIds.indexOf(p.id)>=0?'#F5F3FF':'transparent', name:p.name, rec, count:list.length+' images', otherHead:!rec && (idx===0 || this.RECS.indexOf(ordered[idx-1].id)>=0), mb:'36px', allLabel: allOn?'Clear':'Select all',
+        toggleAll:() => this.setState(s => { const ids = list.map(i => i.id); return { sel: allOn ? s.sel.filter(x => ids.indexOf(x)<0) : s.sel.concat(ids.filter(x => s.sel.indexOf(x)<0)) }; }),
+        items:list.map(i => { const on = S.sel.indexOf(i.id)>=0; const c = this.chipFor(i); return { code:i.code, bg:this.pic(i.file), border:on?'#6C47FF':'transparent', cbBg:on?'#6C47FF':'rgba(0,0,0,0.35)', cbBd:on?'#6C47FF':'rgba(255,255,255,0.85)', mark:on?'✓':'', hasChip:!!c, chip:c?c[0]:'', chipBg:c?c[1]:'', chipFg:c?c[2]:'', toggle:() => this.setState(s => ({ sel: s.sel.indexOf(i.id)>=0 ? s.sel.filter(x => x!==i.id) : s.sel.concat(i.id) })) }; }) }; });
+    v.selSummary = S.sel.length ? S.sel.length+' selected' : 'Selection';
+    v.noSel = S.sel.length===0;
+    v.selThumbs = S.sel.map(id => { const i = this.imgOf(id); return i ? { bg:this.pic(i.file), remove:() => this.setState(s => ({ sel:s.sel.filter(x => x!==id) })) } : null; }).filter(Boolean);
+    v.clearSel = () => this.setState({ sel:[] }); v.s2Op = S.sel.length?1:0.45; v.genLabel = S.sel.length ? 'Generate '+S.sel.length : 'Generate';
+    v.startGen = () => { if (S.sel.length) this.startGen(); };
+
+    // generate
+    const ids = S.sel; const gs = id => S.gen[id] || { status:'queued' }; const cnt = st => ids.filter(id => gs(id).status===st).length;
+    const nd = cnt('done'), nr = cnt('running'), nf = cnt('failed'), nq = cnt('queued');
+    v.gTitle = nr+nq>0 ? 'Generating '+ids.length+' images' : nf>0 ? nd+' of '+ids.length+' generated' : 'All '+ids.length+' generated';
+    v.gCounts = nd+' done · '+nr+' running · '+nq+' queued · '+nf+' failed'; v.gPct = ids.length ? Math.round((nd+nf)/ids.length*100) : 0;
+    v.retryNote = S.retryNote; v.onRetryNote = e => this.setState({ retryNote:e.target.value });
+    v.genRows = ids.map(id => { const i = this.imgOf(id) || {}; const g = gs(id); const st = g.status; const m = { queued:['Queued','#F3F4F6','#6B7280'], running:['Generating','#EDE9FE','#6D28D9'], done:['Done','#DCFCE7','#16A34A'], failed:['Failed','#FEE2E2','#B91C1C'] }[st];
+      return { code:i.code, bg:this.pic(i.file||'main_image'), outBg: st==='done'?this.pic(i.file||'main_image'):'transparent', tint: st==='done'?'rgba(108,71,255,0.16)':'transparent', outBd: st==='done'?'transparent':'#E4E4E0', pill:m[0], pbg:m[1], pfg:m[2], running:st==='running', failed:st==='failed', msg: st==='failed'?(g.msg||'Generation failed'):(g.note?'Retried with note: '+g.note:''), noteOpen:S.retryOpen===id, retry:() => this.retry(id,''), noteToggle:() => this.setState({ retryOpen:S.retryOpen===id?null:id, retryNote:'' }), sendNote:() => this.retry(id,S.retryNote) }; });
+    const settled = nr+nq===0; v.s3Op = settled&&nd>0?1:0.45; v.reviewLabel = nf>0&&settled ? 'Review '+nd+' generated' : 'Continue to review';
+    v.toReview = () => { if (settled&&nd>0) this.setState({ step:4 }); }; v.backSelect = () => this.setState({ step:2 });
+
+    // review
+    const okIds = ids.filter(id => gs(id).status==='done'); const failIds = ids.filter(id => gs(id).status==='failed'); const apN = okIds.filter(id => S.rev[id]==='approved').length; const rf = S.rFilter;
+    const fx = { all:ids.length, pending:okIds.filter(id => !S.rev[id]).length, approved:apN, rejected:okIds.filter(id => S.rev[id]==='rejected').length, failed:failIds.length };
+    v.rFilters = [['all','All'],['pending','To review'],['approved','Approved'],['rejected','Rejected'],['failed','Failed']].map(f => { const p = this.pillBtn(rf===f[0]); return { label:f[1], count:fx[f[0]], bg:p.bg, fg:p.fg, cc:p.cc, go:() => this.setState({ rFilter:f[0] }) }; });
+    const vis = ids.filter(id => { const st = gs(id).status, r = S.rev[id]; return rf==='all' || (rf==='pending'&&st==='done'&&!r) || (rf==='approved'&&r==='approved') || (rf==='rejected'&&r==='rejected') || (rf==='failed'&&st==='failed'); });
+    v.outCards = vis.map(id => { const i = this.imgOf(id) || {}; const g = gs(id); const done = g.status==='done'; const r = S.rev[id]; const src = S.srcShow===id;
+      return { bg:this.pic(i.file||'main_image'), tint: done&&!src ? 'rgba(108,71,255,0.16)' : 'transparent', isDone:done, isFailed:g.status==='failed', msg:g.msg||'Generation failed', tag: done ? (src?'Source '+i.code:'Output · '+i.code) : i.code, border: r==='approved'?'#6C47FF':'transparent',
+        aLabel: r==='approved'?'✓ Approved':'✓ Approve', aBg: r==='approved'?'#6C47FF':'rgba(255,255,255,0.95)', aFg: r==='approved'?'#fff':'#111113', rBg: r==='rejected'?'#DC2626':'rgba(255,255,255,0.95)', rFg: r==='rejected'?'#fff':'#111113',
+        approve:() => this.setState(s => ({ rev:Object.assign({}, s.rev, { [id]:s.rev[id]==='approved'?undefined:'approved' }) })), reject:() => this.setState(s => ({ rev:Object.assign({}, s.rev, { [id]:s.rev[id]==='rejected'?undefined:'rejected' }) })),
+        srcOn:() => this.setState({ srcShow:id }), srcOff:() => this.setState({ srcShow:null }), retry:() => this.retry(id,'') }; });
+    v.approvedCountText = apN+' approved of '+okIds.length+(failIds.length?' · '+failIds.length+' failed':'');
+    v.approveAll = () => this.setState(s => { const r = Object.assign({}, s.rev); okIds.forEach(id => { if (!r[id]) r[id]='approved'; }); return { rev:r }; });
+    v.s4Op = apN?1:0.45; v.openSave = () => { if (apN) this.setState({ modal:'save' }); };
+    v.hasSaved = !!S.saved; v.savedText = S.saved ? 'Saved '+S.saved.n+' images'+(S.saved.dl?'. Download started':'')+(S.saved.lib?(S.saved.dl?' and added':'. Added')+' to the B-roll Library, linked to their source images.':'.') : '';
+    v.approvedN = apN; v.mSave = S.modal==='save'; v.saveDl = S.saveDl; v.saveLib = S.saveLib; v.toggleDl = () => this.setState(s => ({ saveDl:!s.saveDl })); v.toggleLib = () => this.setState(s => ({ saveLib:!s.saveLib }));
+    v.saveOp = (S.saveDl||S.saveLib)?1:0.45; v.confirmSave = () => { if (S.saveDl||S.saveLib) this.setState({ modal:null, saved:{ n:apN, dl:S.saveDl, lib:S.saveLib } }); };
+
+    // repository
+    const stat = p => { const l = this.imgs(p.id); return { n:l.length, proc:l.filter(i => i.status==='processing').length, rev:l.filter(i => i.status==='review').length }; };
+    const lv = packs.filter(p => !p.archived);
+    const rpc = { all:lv.length, review:lv.filter(p => stat(p).rev>0).length, proc:lv.filter(p => stat(p).proc>0).length, arch:packs.filter(p => p.archived).length };
+    v.rpFilters = [['all','All'],['review','Needs review'],['proc','Processing'],['arch','Archived']].map(f => { const p = this.pillBtn(S.rpFilter===f[0]); return { label:f[1], count:rpc[f[0]], bg:p.bg, fg:p.fg, cc:p.cc, go:() => this.setState({ rpFilter:f[0] }) }; });
+    v.rq = S.rq; v.onRq = e => this.setState({ rq:e.target.value });
+    v.repoCards = packs.filter(p => { const s = stat(p), f = S.rpFilter; return (f==='arch' ? p.archived : !p.archived && (f==='all'||(f==='review'&&s.rev>0)||(f==='proc'&&s.proc>0))) && (!S.rq || p.name.toLowerCase().includes(S.rq.toLowerCase())); }).map(p => { const s = stat(p), l = this.imgs(p.id); return { name:p.name, count:s.n+' images', tiles:[0,1,2].map(k => l[k] ? this.pic(l[k].file) : '#F4F4F0'), op:p.archived?0.6:1, proc:s.proc>0, procText:s.proc+' analysing', rev:s.rev>0, revText:s.rev+' to review', open:() => this.setState({ view:'pack', activePack:p.id, activeImg:null, imgFilter:'all' }) }; });
+    v.mNewPack = S.modal==='newpack'; v.openNewPack = () => this.setState({ modal:'newpack' });
+    v.npName = S.npName; v.npEnv = S.npEnv; v.npSetting = S.npSetting; v.npAct = S.npAct;
+    v.onNpName = e => this.setState({ npName:e.target.value }); v.onNpEnv = e => this.setState({ npEnv:e.target.value }); v.onNpSetting = e => this.setState({ npSetting:e.target.value }); v.onNpAct = e => this.setState({ npAct:e.target.value });
+    const npOk = S.npName.trim() && S.npSetting.trim() && S.npAct.trim(); v.npOp = npOk?1:0.45;
+    v.createPack = () => { if (!npOk) return; const id = 20+packs.length; const code = S.npName.replace(/[^a-z]/gi,'').slice(0,3).toUpperCase()||'NEW'; this.setState(s => ({ packs:s.packs.concat({ id, code, name:s.npName.trim(), env:s.npEnv, setting:s.npSetting.trim(), activity:s.npAct.trim(), time:'', light:'', props:'', tags:'', archived:false }), modal:null, view:'pack', activePack:id, activeImg:null, imgFilter:'all', npName:'', npSetting:'', npAct:'' })); };
+
+    const pk = this.packOf(S.activePack); v.pk = { name:pk.name||'', line:[pk.env,pk.setting,pk.activity].filter(Boolean).join(' · ') };
+    v.sideItems = packs.filter(p => S.showArchPacks || !p.archived).map(p => { const l = this.imgs(p.id); return { name:p.name, meta:l.length+' images', thumb:l[0]?this.pic(l[0].file):'#F4F4F0', bg:p.id===S.activePack?'#F5F3FF':'#fff', op:p.archived?0.55:1, go:() => this.setState({ activePack:p.id, activeImg:null, imgFilter:'all' }) }; });
+    v.showArchPacks = S.showArchPacks; v.toggleArchPacks = () => this.setState(s => ({ showArchPacks:!s.showArchPacks }));
+    v.startUpload = () => this.startUpload();
+    v.hasUpload = !!S.upload; v.upPct = S.upload?S.upload.pct:0; v.upText = S.upload ? (S.upload.phase==='uploading'?'Uploading 6 images':'Analysing 6 images') : '';
+    const pall = this.imgs(S.activePack, true); const cF = { all:pall.filter(i => !i.archived).length, processing:pall.filter(i => !i.archived&&i.status==='processing').length, review:pall.filter(i => !i.archived&&i.status==='review').length, archived:pall.filter(i => i.archived).length };
+    v.imgFilters = [['all','All'],['processing','Analysing'],['review','Needs review'],['archived','Archived']].map(f => { const a = S.imgFilter===f[0]; return { label:f[1], count:cF[f[0]], bg:a?'#EFEBFF':'#fff', fg:a?'#6C47FF':'#3A3A3F', bd:a?'#6C47FF':'#E4E4E0', go:() => this.setState({ imgFilter:f[0] }) }; });
+    const shown = pall.filter(i => S.imgFilter==='archived' ? i.archived : !i.archived && (S.imgFilter==='all'||i.status===S.imgFilter));
+    v.packEmpty = pall.length===0;
+    v.assetCards = shown.map(i => { const c = this.chipFor(i); return { code:i.code, bg:this.pic(i.file), border:S.activeImg===i.id?'#6C47FF':'transparent', op:i.archived?0.55:1, hasChip:!!c, chip:c?c[0]:'', cbg:c?c[1]:'', cfg:c?c[2]:'', open:() => this.setState({ activeImg:i.id }) }; });
+    const ai = this.imgOf(S.activeImg); v.hasActive = !!ai && ai.packId===S.activePack;
+    v.act = ai ? { code:ai.code, bg:this.pic(ai.file), analysis: ai.status==='processing'?'Analysis in progress. Fields fill in automatically.':ai.status==='review'?'Low confidence. Check each field.':'Analysis complete. AI values can be edited.' } : { code:'', bg:'#eee', analysis:'' };
+    v.closeActive = () => this.setState({ activeImg:null });
+    v.fields = ai ? this.FIELDS.map(f => { const k = f[0]; const e = S.edits[ai.id]||{}; const edited = k in e && e[k]!==ai.meta[k]; const val = this.metaVal(ai,k); const chip = edited?['Edited','#FEF3C7','#92400E']:val?['AI','#EDE9FE','#6D28D9']:['Empty','#F3F4F6','#6B7280'];
+      return { label:f[1], value:val, chip:chip[0], cbg:chip[1], cfg:chip[2], canRevert:edited, onChange:ev => { const nv = ev.target.value; this.setState(s => ({ edits:Object.assign({}, s.edits, { [ai.id]:Object.assign({}, s.edits[ai.id], { [k]:nv }) }) })); }, revert:() => this.setState(s => { const ne = Object.assign({}, s.edits[ai.id]); delete ne[k]; return { edits:Object.assign({}, s.edits, { [ai.id]:ne }) }; }) }; }) : [];
+    v.archLabel = ai&&ai.archived?'Restore image':'Archive image';
+    v.toggleArchive = () => { if (!ai) return; this.setState(s => ({ images:s.images.map(i => i.id===ai.id ? Object.assign({}, i, { archived:!i.archived }) : i), activeImg:null })); };
+
+    v.ctlBottom = isFlow&&(S.step===2||S.step===4) ? 88 : 10; v.panelOpen = S.panelOpen; v.failAnalysis = S.failA; v.failGen = S.failG; v.toggleFailA = () => this.setState(s => ({ failA:!s.failA })); v.toggleFailG = () => this.setState(s => ({ failG:!s.failG }));
+    v.jumps = [['Setup',0],['Script',1],['Select',2],['Generate',3],['Review',4]].map(j => ({ label:j[0], go:() => this.jump(j[1]) })).concat([{ label:'Repository', go:() => this.setState({ view:'repo' }) }, { label:'Pack detail', go:() => this.setState({ view:'pack', activePack:2, activeImg:'CRD-01', imgFilter:'all' }) }]);
+    v.openAssump = () => this.setState({ modal:'assump', panelOpen:false }); v.mAssump = S.modal==='assump';
+    v.assumptions = [
+      ['Generation is mocked','No images are generated. An output shows its source image with a purple tint and an Output label. Compare shows the untinted source.'],
+      ['Pack approval is implied by selection','Select and approve are one step. Picking any image uses its pack. If you need an explicit approve action per pack, it can come back as a toggle on each pack header.'],
+      ['Recommendation order','Packs are ordered by script fit with a Recommended tag on the top ones. No scores or reasons are shown. Not-recommended packs stay available below.'],
+      ['B-roll Library','It holds video clips today. Saving images assumes it accepts a still-image type.'],
+      ['Sidebar','One Studio item with Projects and Repository tabs, as requested. The docs list Studio and Packs separately.'],
+      ['Aspect ratio','All images are 9:16. The docs say 4:3 for Studio assets. Other ratios on upload are not handled.'],
+      ['Steps','Five steps (Setup, Script, Select, Generate, Review), matching the existing five-step header.'],
+      ['Analysing and needs-review images','They stay visible and selectable. Only archived images are hidden from selection.'],
+      ['Retry','Unlimited here. Cost, credits and a retry cap are not defined. A retry note is passed to the provider as extra direction.'],
+      ['Character image','Locked once generation starts. Changing it mid-project is not designed.'],
+      ['Permissions','Anyone can create, edit and archive packs. Role limits are not specified.'],
+      ['Fonts','Satoshi Regular and Medium were provided. Bold reuses Medium.']
+    ].map(a => ({ t:a[0], d:a[1] }));
+    return v;
+  }
+}
+</script>
+</body>
+</html>

@@ -3,6 +3,7 @@
  * Usage: USEAPI_TOKEN=xxx npx ts-node --project tsconfig.json scripts/backfill-media-gen-id.ts
  * Or: add USEAPI_TOKEN to .env.local and run without prefix.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as path from 'node:path';
 import dotenv from 'dotenv';
 dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });

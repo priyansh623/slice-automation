@@ -1,0 +1,62 @@
+## 1 __tests__/broll-classification.integration.test.ts
+  - local classification data resolves every category in the reviewed classification through the map
+## 7 __tests__/broll-overlays-migration.postgres.test.ts
+  - migration 0028 on real PostgreSQL leaves every existing Flow row exactly as it was, and adds only the planned columns
+  - migration 0028 on real PostgreSQL can be applied a second time without error or change
+  - migration 0028 on real PostgreSQL enforces the overlay rules: one source per kind, positive timing, no ready overlay without a fil
+  - migration 0028 on real PostgreSQL makes a paid video job impossible without an approved image, and a ready clip impossible without
+  - migration 0028 on real PostgreSQL keeps one idempotency key per video request, and has row level security on all three tables
+  - migration 0028 on real PostgreSQL migration 0029: existing overlays become manual, existing projects have no selection, the CHECK 
+  - migration 0028 on real PostgreSQL refuses to apply when the tables it depends on are missing, and names the problem
+## 3 __tests__/compilation-concurrency.integration.test.ts
+  - compilation concurrency (PostgreSQL integration) snapshot isolation: scene selections capture the generation id at creation time
+  - compilation concurrency (PostgreSQL integration) FOR UPDATE prevents duplicate pending compilations in a race
+  - compilation concurrency (PostgreSQL integration) worker reads exactly the generation frozen in compilationSceneSelections
+## 7 __tests__/compilation-concurrency.postgres.test.ts
+  - compilation versions under real concurrent connections 25 simultaneous requests for one project create exactly one compilation
+  - compilation versions under real concurrent connections simultaneous requests for different projects do not block each other
+  - compilation versions under real concurrent connections concurrent completions get unique, gap-free version numbers (real row locks
+  - compilation versions under real concurrent connections requests racing a completion either see the running job or the finished one
+  - compilation versions under real concurrent connections two workers claiming the same pending job: only one runs it
+  - compilation versions under real concurrent connections a mixed workload of requests, claims and completions across projects finish
+  - compilation versions under real concurrent connections uses real, separate connections (sanity check for this test file itself)
+## 7 __tests__/studio-migration-0027.postgres.test.ts
+  - migration 0027 on real PostgreSQL is applied to a pre-0027 database; every existing row keeps its effective values; imported = {}
+  - migration 0027 on real PostgreSQL creates the indexes, constraints, triggers and function it promises, and the GIN index is used
+  - migration 0027 on real PostgreSQL enforces the identity rules: set once, one ACTIVE row per image key, unique pack key
+  - migration 0027 on real PostgreSQL removes person and clothing words from the search vector (regex word boundaries behave the same 
+  - migration 0027 on real PostgreSQL the SQL filter equals the TypeScript filter on every sample, on this server too (excluded descri
+  - migration 0027 on real PostgreSQL PostgreSQL 17 supports ALTER COLUMN ... SET EXPRESSION (checked for the record); the migration d
+  - migration 0027 on real PostgreSQL is safe to run a second time and fails clearly when 0025 and 0026 are missing
+## 30 __tests__/studio-postgres.concurrency.test.ts
+  - Studio concurrency on a real PostgreSQL (separate connections) uses genuinely separate connections, on PostgreSQL 17
+  - Studio concurrency on a real PostgreSQL (separate connections) 1. registration racing with deletion a registration that is still u
+  - Studio concurrency on a real PostgreSQL (separate connections) 1. registration racing with deletion a removal that has committed i
+  - Studio concurrency on a real PostgreSQL (separate connections) 1. registration racing with deletion under a storm of simultaneous 
+  - Studio concurrency on a real PostgreSQL (separate connections) 1. registration racing with deletion the error a removed key produc
+  - Studio concurrency on a real PostgreSQL (separate connections) 2. simultaneous deletion requests many removals of the same unrefer
+  - Studio concurrency on a real PostgreSQL (separate connections) 2. simultaneous deletion requests two removals of different keys do
+  - Studio concurrency on a real PostgreSQL (separate connections) 3. registration after a tombstone exists the database refuses the k
+  - Studio concurrency on a real PostgreSQL (separate connections) 3. registration after a tombstone exists a tombstone can never be d
+  - Studio concurrency on a real PostgreSQL (separate connections) 3. registration after a tombstone exists a registered key is protec
+  - Studio concurrency on a real PostgreSQL (separate connections) 3. registration after a tombstone exists a derived thumbnail (a cha
+  - Studio concurrency on a real PostgreSQL (separate connections) 4. the sweeper racing with upload completion completions racing the
+  - Studio concurrency on a real PostgreSQL (separate connections) 4. the sweeper racing with upload completion a sweep waits for a re
+  - Studio concurrency on a real PostgreSQL (separate connections) 4. the sweeper racing with upload completion simultaneous sweepers 
+  - Studio concurrency on a real PostgreSQL (separate connections) 4. the sweeper racing with upload completion a delete that fails in
+  - Studio concurrency on a real PostgreSQL (separate connections) 5. concurrent hourly budget reservations 100 simultaneous reservati
+  - Studio concurrency on a real PostgreSQL (separate connections) 5. concurrent hourly budget reservations several workers analysing 
+  - Studio concurrency on a real PostgreSQL (separate connections) 5. concurrent hourly budget reservations concurrent claims (SKIP LO
+  - Studio concurrency on a real PostgreSQL (separate connections) 5. concurrent hourly budget reservations the count survives a resta
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions concurrent
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions two worker
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions after a re
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions simultaneo
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions simultaneo
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions a late ans
+  - Studio concurrency on a real PostgreSQL (separate connections) 6/7. recovery after a restart, and ambiguous submissions an unknown
+  - Studio concurrency on a real PostgreSQL (separate connections) migrations 0025 and 0026 on a real PostgreSQL creates every table w
+  - Studio concurrency on a real PostgreSQL (separate connections) migrations 0025 and 0026 on a real PostgreSQL can be applied again 
+  - Studio concurrency on a real PostgreSQL (separate connections) migrations 0025 and 0026 on a real PostgreSQL touches no table that
+  - Studio concurrency on a real PostgreSQL (separate connections) migrations 0025 and 0026 on a real PostgreSQL contains nothing dest
+TOTAL 55

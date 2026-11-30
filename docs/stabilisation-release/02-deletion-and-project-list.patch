@@ -1,0 +1,952 @@
+diff --git a/src/__tests__/stability-projects.integration.test.ts b/src/__tests__/stability-projects.integration.test.ts
+new file mode 100644
+index 0000000..481919a
+--- /dev/null
++++ b/src/__tests__/stability-projects.integration.test.ts
+@@ -0,0 +1,197 @@
++/**
++ * Stabilisation: deleting a project destroys nothing and is all-or-nothing; one bad image never costs anyone the project list; a failed request is
++ * never mistaken for "no projects". On an in-memory Postgres built from the real migrations.
++ */
++import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
++import { PGlite } from '@electric-sql/pglite';
++import { drizzle, type PgliteDatabase } from 'drizzle-orm/pglite';
++import { eq } from 'drizzle-orm';
++import { NextRequest } from 'next/server';
++import * as schema from '@/db/schema.pg';
++import { migrate } from './helpers/studio-fakes';
++
++const ALICE = '00000000-0000-4000-8000-0000000000a1';
++const BOB = '00000000-0000-4000-8000-0000000000b1';
++const holder = vi.hoisted(() => ({ db: undefined as unknown, user: '', storage: undefined as unknown, users: [] as Array<{ id: string; email: string }>, usersFail: false }));
++vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder.db as Record<string | symbol, unknown>; const v = real[prop]; return typeof v === 'function' ? v.bind(real) : v; } }) }));
++vi.mock('@/lib/supabase/server', () => ({
++  createClient: async () => ({ auth: { getUser: async () => ({ data: { user: { id: holder.user, email: 'viewer@team.test' } } }) } }),
++  createServiceClient: () => ({ auth: { admin: { listUsers: async () => holder.usersFail ? { data: { users: [] }, error: { message: 'auth down' } } : { data: { users: holder.users }, error: null } } } }),
++}));
++vi.mock('@/lib/object-store', async (orig) => ({ ...(await orig<typeof import('@/lib/object-store')>()), getStorage: () => holder.storage }));
++
++import { Storage } from '@/lib/object-store';
++import { GET as listProjects } from '@/app/api/v1/video-projects/route';
++import { GET as getProject, DELETE as deleteProject } from '@/app/api/v1/video-projects/[id]/route';
++import { DELETE as unarchive, POST as archive } from '@/app/api/v1/admin/projects/[id]/archive/route';
++import { softDeleteProject, PROJECT_DELETED_MESSAGE } from '@/lib/project-deletion';
++import { resetOwnerEmailCacheForTests } from '@/lib/owner-emails';
++import { fetchJson, RequestError } from '@/lib/client/fetch-json';
++
++// ── storage with controllable failures ────────────────────────────────────
++const fail = { head: new Set<string>(), sign: new Set<string>(), supabaseAll: false };
++const heads: string[] = [];
++const onR2 = new Set<string>();
++const provider = (name: 'supabase' | 'r2') => ({
++  name,
++  head: async (_b: string, key: string) => { heads.push(key); if (fail.head.has(key)) throw new Error(`Failed to read metadata of uploads/${key} from R2: UnknownError`); return { size: 1, contentType: 'image/png', etag: null }; },
++  signedReadUrl: async (_b: string, key: string) => { if (fail.sign.has(key)) throw new Error('sign failed'); return `https://${name}.test/${key}`; },
++  signedReadUrls: async (_b: string, keys: string[]) => { if (fail.supabaseAll) throw new Error('supabase down'); return new Map(keys.filter((k) => !fail.sign.has(k)).map((k) => [k, `https://${name}.test/${k}`])); },
++});
++const makeStorage = () => new Storage({ supabase: provider('supabase') as never, r2: provider('r2') as never, locate: async (_b, keys) => new Map(keys.map((k) => [k, onR2.has(k) ? 'r2' as const : 'supabase' as const])), register: async () => {}, writeProvider: () => 'r2', failover: () => true });
++
++let pg: PGlite; let db: PgliteDatabase<typeof schema>;
++beforeAll(async () => { pg = new PGlite(); await migrate(pg); db = drizzle(pg, { schema }); holder.db = db; }, 120_000);
++afterAll(async () => { await pg.close(); });
++beforeEach(async () => {
++  holder.user = ALICE; holder.storage = makeStorage(); holder.users = [{ id: ALICE, email: 'alice@team.test' }, { id: BOB, email: 'bob@team.test' }]; holder.usersFail = false;
++  fail.head.clear(); fail.sign.clear(); fail.supabaseAll = false; heads.length = 0; onR2.clear(); resetOwnerEmailCacheForTests();
++  await pg.exec('drop trigger if exists boom on video_compilations; truncate video_projects, studio_projects, studio_assets, studio_packs restart identity cascade');
++});
++
++const now = () => Date.now();
++async function makeProject(name: string, userId = ALICE, image = `${userId}/${name}.png`) {
++  const [p] = await db.insert(schema.videoProjects).values({ userId, name, baseImagePath: image, originalScript: 's', createdAt: now(), updatedAt: now() }).returning();
++  const [s] = await db.insert(schema.videoScreens).values({ videoProjectId: p.id, screenNumber: 1, dialogue: 'd', position: 1, createdAt: now(), updatedAt: now() }).returning();
++  const [v] = await db.insert(schema.screenPromptVersions).values({ videoScreenId: s.id, version: 1, promptText: 'p', source: 'manual', createdAt: now() }).returning();
++  const gen = async (status: string, jobId: string | null = null) => (await db.insert(schema.videoGenerations).values({ videoScreenId: s.id, promptVersionId: v.id, status, jobId, videoStoragePath: status === 'completed' ? 'screen/x.mp4' : null, createdAt: now(), updatedAt: now() }).returning())[0];
++  return { p, s, v, gen };
++}
++const ctx = (id: number) => ({ params: Promise.resolve({ id: String(id) }) });
++const req = (method = 'GET') => new NextRequest('http://x/api', { method });
++const list = async () => (await listProjects()).json() as Promise<Array<{ id: number; name: string; ownerEmail: string | null; baseImagePreviewUrl: string | null }>>;
++const countOf = async (table: string) => Number(((await pg.query(`select count(*)::int as n from ${table}`)).rows[0] as { n: number }).n);
++
++/** A project with every kind of record that references it, including those that used to make the delete fail half-way. */
++async function fullProject() {
++  const x = await makeProject('full');
++  const done = await x.gen('completed');
++  const queued = await x.gen('queued');
++  const inFlight = await x.gen('processing', 'job-1');
++  await db.update(schema.videoScreens).set({ approvedGenerationId: done.id }).where(eq(schema.videoScreens.id, x.s.id));
++  await pg.exec(`insert into studio_projects (name, video_project_id, created_by, created_at, updated_at) values ('studio', ${x.p.id}, '${ALICE}', 1, 1)`);
++  await pg.exec(`insert into studio_packs (name, created_by, created_at, updated_at) values ('pack-${x.p.id}', '${ALICE}', 1, 1)`);
++  await pg.exec(`insert into studio_assets (pack_id, storage_key, mime, size_bytes, sha256, created_by, created_at, updated_at) select max(id), 'asset-${x.p.id}', 'image/png', 1, 'h-${x.p.id}', '${ALICE}', 1, 1 from studio_packs`);
++  await pg.exec(`insert into character_broll_items (video_project_id, studio_asset_id, created_by, created_at, updated_at) select ${x.p.id}, max(id), '${ALICE}', 1, 1 from studio_assets`);
++  await pg.exec(`insert into video_overlays (video_project_id, kind, anchor_screen_id, start_offset_ms, duration_ms, character_item_id, created_by, created_at, updated_at) select ${x.p.id}, 'character', ${x.s.id}, 0, 1000, max(id), '${ALICE}', 1, 1 from character_broll_items`);
++  await pg.exec(`insert into video_compilations (video_project_id, status, version, output_storage_path, created_at, updated_at) values (${x.p.id}, 'completed', 1, 'compilations/a.mp4', 1, 1), (${x.p.id}, 'pending', null, null, 2, 2)`);
++  await pg.exec(`insert into compilation_scene_selections (compilation_id, video_screen_id, video_generation_id, created_at) select id, ${x.s.id}, ${done.id}, 1 from video_compilations`);
++  await pg.exec(`insert into prompt_generation_tasks (video_project_id, video_screen_id, task_type, status, created_at, updated_at) values (${x.p.id}, ${x.s.id}, 'generate_prompt', 'pending', 1, 1)`);
++  return { ...x, done, queued, inFlight };
++}
++
++describe('deleting a project', () => {
++  it('destroys nothing: every scene, video, compilation, overlay, Character item and Studio link is still there', async () => {
++    const x = await fullProject();
++    const before = { screens: await countOf('video_screens'), gens: await countOf('video_generations'), comps: await countOf('video_compilations'), sel: await countOf('compilation_scene_selections'), studio: await countOf('studio_projects'), overlays: await countOf('video_overlays'), character: await countOf('character_broll_items') };
++    expect((await deleteProject(req('DELETE'), ctx(x.p.id))).status).toBe(200);
++    expect({ screens: await countOf('video_screens'), gens: await countOf('video_generations'), comps: await countOf('video_compilations'), sel: await countOf('compilation_scene_selections'), studio: await countOf('studio_projects'), overlays: await countOf('video_overlays'), character: await countOf('character_broll_items') }).toEqual(before);
++    expect((await getProject(req(), ctx(x.p.id))).status).toBe(404);
++    expect(await list()).toEqual([]);
++    expect((await deleteProject(req('DELETE'), ctx(x.p.id))).status).toBe(404);
++  });
++
++  it('cancels only work that has not been sent to a provider; paid work in flight and finished work are left alone', async () => {
++    const x = await fullProject();
++    await softDeleteProject(x.p.id);
++    const gens = await db.select().from(schema.videoGenerations);
++    expect(gens.find((g) => g.id === x.queued.id)).toMatchObject({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE });
++    expect(gens.find((g) => g.id === x.inFlight.id)!.status).toBe('processing');
++    expect(gens.find((g) => g.id === x.done.id)!.status).toBe('completed');
++    const comps = await db.select().from(schema.videoCompilations).orderBy(schema.videoCompilations.id);
++    expect(comps.map((c) => c.status)).toEqual(['completed', 'failed']);
++    expect((await db.select().from(schema.promptGenerationTasks))[0].status).toBe('failed');
++  });
++
++  it('is all-or-nothing: if any step fails the project and every record stay exactly as they were, and the API says so', async () => {
++    const x = await fullProject();
++    await pg.exec(`create or replace function boom() returns trigger language plpgsql as $$begin raise exception 'simulated failure'; end$$;
++      create trigger boom before update on video_compilations for each row execute function boom();`);
++    const res = await deleteProject(req('DELETE'), ctx(x.p.id));
++    expect(res.status).toBe(500);
++    expect((await res.json()).error).toMatch(/Nothing was changed/);
++    expect((await db.select().from(schema.videoProjects))[0].archivedAt).toBeNull();
++    expect((await db.select().from(schema.videoGenerations)).find((g) => g.id === x.queued.id)!.status).toBe('queued');
++    expect((await db.select().from(schema.promptGenerationTasks))[0].status).toBe('pending');
++    expect((await getProject(req(), ctx(x.p.id))).status).toBe(200);
++  });
++
++  it('can be undone with the existing admin Unarchive, and an admin-archived project still shows in the list as before', async () => {
++    const a = await makeProject('deleted'); const b = await makeProject('admin-archived');
++    await archive(req('POST'), ctx(b.p.id));
++    await softDeleteProject(a.p.id);
++    expect((await list()).map((p) => p.name)).toEqual(['admin-archived']);
++    await unarchive(req('DELETE'), ctx(a.p.id));
++    expect((await list()).map((p) => p.name).sort()).toEqual(['admin-archived', 'deleted']);
++  });
++});
++
++describe('the project list survives image problems', () => {
++  async function two() {
++    const a = await makeProject('a'); const b = await makeProject('b', BOB);
++    return { a, b };
++  }
++
++  it('one R2 failure (the production incident) costs at most that picture, never the list', async () => {
++    const { a, b } = await two();
++    onR2.add(a.p.baseImagePath); onR2.add(b.p.baseImagePath);
++    fail.head.add(a.p.baseImagePath); fail.sign.add(a.p.baseImagePath);
++    const res = await listProjects();
++    expect(res.status).toBe(200);
++    const rows = await res.json();
++    expect(rows).toHaveLength(2);
++    expect(rows.find((r: { id: number }) => r.id === b.p.id).baseImagePreviewUrl).toBeTruthy();
++  });
++
++  it('when R2 refuses every request (a rolled or revoked token), files that have a Supabase copy are served from it', async () => {
++    onR2.add('both'); onR2.add('r2only'); fail.head.add('both'); fail.head.add('r2only');
++    // 'r2only' has no Supabase copy
++    fail.sign.clear();
++    const storage = new Storage({ supabase: { ...provider('supabase'), signedReadUrl: async (_b: string, k: string) => (k === 'r2only' ? null : `https://supabase.test/${k}`), signedReadUrls: async () => new Map() } as never, r2: provider('r2') as never, locate: async (_b, keys) => new Map(keys.map((k) => [k, 'r2' as const])), register: async () => {}, writeProvider: () => 'r2', failover: () => true });
++    expect(await storage.signedReadUrl('videos', 'both', 60)).toBe('https://supabase.test/both');
++    expect(await storage.signedReadUrl('videos', 'r2only', 60)).toBe('https://r2.test/r2only');       // nothing else to offer
++    const many = await storage.signedReadUrls('videos', ['both', 'r2only'], 60);
++    expect(many.get('both')).toBe('https://supabase.test/both');
++  });
++
++  it('even a total signing outage still returns every project, without pictures', async () => {
++    await two();
++    fail.supabaseAll = true;
++    const res = await listProjects();
++    expect(res.status).toBe(200);
++    expect((await res.json()).map((r: { name: string }) => r.name).sort()).toEqual(['a', 'b']);
++  });
++
++  it('the storage layer never rejects a whole batch because one existence check failed', async () => {
++    onR2.add('k1'); onR2.add('k2'); fail.head.add('k1');
++    const urls = await makeStorage().signedReadUrls('uploads', ['k1', 'k2', 'k3'], 60);
++    expect([...urls.keys()].sort()).toEqual(['k1', 'k2', 'k3']);
++  });
++
++  it('shows each project\'s own creator as owner, not the person looking; unknown if emails cannot be read', async () => {
++    await two();
++    expect(Object.fromEntries((await list()).map((p) => [p.name, p.ownerEmail]))).toEqual({ a: 'alice@team.test', b: 'bob@team.test' });
++    resetOwnerEmailCacheForTests(); holder.usersFail = true;
++    expect(Object.fromEntries((await list()).map((p) => [p.name, p.ownerEmail]))).toEqual({ a: 'viewer@team.test', b: null });
++  });
++});
++
++describe('a failed request is an error, never an empty result', () => {
++  const respond = (body: string, status: number) => vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status })));
++  it('rejects error statuses, error pages, and unreadable answers', async () => {
++    respond('', 500);
++    await expect(fetchJson('/x')).rejects.toMatchObject({ name: 'RequestError', status: 500 });
++    respond('{"error":"Unauthorized"}', 401);
++    await expect(fetchJson('/x')).rejects.toMatchObject({ status: 401, message: 'Unauthorized' });
++    respond('<html>gateway timeout</html>', 200);
++    await expect(fetchJson('/x')).rejects.toBeInstanceOf(RequestError);
++    respond('[]', 200);
++    expect(await fetchJson('/x')).toEqual([]);                              // a REAL empty list
++    vi.unstubAllGlobals();
++  });
++  it('gives up after its time limit instead of loading forever', async () => {
++    vi.stubGlobal('fetch', vi.fn((_u: string, init: RequestInit) => new Promise((_r, reject) => init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))))));
++    await expect(fetchJson('/x', { timeoutMs: 20 })).rejects.toThrow(/too long/);
++    vi.unstubAllGlobals();
++  });
++});
+diff --git a/src/app/admin/dashboard/page.tsx b/src/app/admin/dashboard/page.tsx
+index 5154bf1..118acd0 100644
+--- a/src/app/admin/dashboard/page.tsx
++++ b/src/app/admin/dashboard/page.tsx
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+-import { useEffect, useRef, useState } from 'react';
++import { visibleInterval } from '@/lib/client/visible-interval';
++import { useEffect, useState } from 'react';
+ import Link from 'next/link';
+ import AppShell from '@/components/AppShell';
+ import { RefreshCw, AlertCircle, CheckCircle2, Clock, Circle, MessageSquare } from 'lucide-react';
+@@ -16,6 +17,8 @@ interface SceneDetail {
+ }
+ 
+ interface ProjectRow {
++  /** Deleted by a user (restorable), as opposed to archived here. */
++  deletedByUser?: boolean;
+   id: number;
+   name: string;
+   userId: string;
+@@ -87,7 +90,6 @@ export default function AdminDashboardPage() {
+   const [expandedId, setExpandedId] = useState<number | null>(null);
+   const [showArchived, setShowArchived] = useState(false);
+   const [archiving, setArchiving] = useState<Record<number, boolean>>({});
+-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+ 
+   async function load(quiet = false, archived = showArchived) {
+     if (!quiet) setLoading(true);
+@@ -99,6 +101,8 @@ export default function AdminDashboardPage() {
+       setRows(await res.json());
+       setLastRefreshed(Date.now());
+       setError('');
++    } catch {
++      setError('Failed to load dashboard');
+     } finally {
+       setLoading(false);
+       setRefreshing(false);
+@@ -129,8 +133,7 @@ export default function AdminDashboardPage() {
+ 
+   useEffect(() => {
+     void load(false, showArchived);
+-    intervalRef.current = setInterval(() => load(true, showArchived), 30_000);
+-    return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
++    return visibleInterval(() => load(true, showArchived), 30_000);
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [showArchived]);
+ 
+@@ -345,10 +348,15 @@ export default function AdminDashboardPage() {
+                           <Link
+                             href={`/video-projects/${row.id}`}
+                             onClick={(e) => e.stopPropagation()}
+-                            style={{ font: '600 13px/1.3 Satoshi', color: '#111113', textDecoration: 'none', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
++                            style={{ font: '600 13px/1.3 Satoshi', color: '#111113', textDecoration: 'none', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%', flexShrink: row.deletedByUser ? 0 : 1 }}
+                           >
+                             {row.name}
+                           </Link>
++                          {row.deletedByUser && (
++                            <span style={{ display: 'inline-flex', alignItems: 'center', height: 18, padding: '0 6px', borderRadius: 999, background: '#FEF2F2', color: '#B91C1C', font: '500 10px/1 Satoshi', flexShrink: 0 }}>
++                              Deleted by a user
++                            </span>
++                          )}
+                           {hasError && <AlertCircle size={13} color="#DC2626" style={{ flexShrink: 0 }} />}
+                           {!hasError && hasInFlight && <div style={{ width: 7, height: 7, borderRadius: '50%', background: '#6C47FF', animation: 'pulse 2s ease-in-out infinite', flexShrink: 0 }} />}
+                           {row.isStuck && (
+@@ -551,7 +559,7 @@ export default function AdminDashboardPage() {
+                               opacity: archiving[row.id] ? 0.5 : 1,
+                             }}
+                           >
+-                            {archiving[row.id] ? '…' : showArchived ? 'Unarchive' : 'Archive'}
++                            {archiving[row.id] ? '…' : showArchived ? (row.deletedByUser ? 'Restore' : 'Unarchive') : 'Archive'}
+                           </button>
+                         </div>
+                       </div>
+diff --git a/src/app/api/v1/admin/dashboard/route.ts b/src/app/api/v1/admin/dashboard/route.ts
+index 68d9afa..9f24661 100644
+--- a/src/app/api/v1/admin/dashboard/route.ts
++++ b/src/app/api/v1/admin/dashboard/route.ts
+@@ -1,4 +1,5 @@
+ import { NextResponse } from 'next/server';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import {
+   videoProjects,
+@@ -211,6 +212,7 @@ export async function GET(req: Request): Promise<NextResponse> {
+     const creatorFeedbackCount = scenesDetail.filter((s) => s.creatorFeedback).length;
+ 
+     return {
++      deletedByUser: isDeletedProject(p),
+       id: p.id,
+       name: p.name,
+       userId: p.userId,
+diff --git a/src/app/api/v1/admin/projects/[id]/archive/route.ts b/src/app/api/v1/admin/projects/[id]/archive/route.ts
+index a460d3b..873cf83 100644
+--- a/src/app/api/v1/admin/projects/[id]/archive/route.ts
++++ b/src/app/api/v1/admin/projects/[id]/archive/route.ts
+@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
+ import { requireUser } from '@/lib/api-auth';
+ import { db } from '@/db';
+ import { videoProjects } from '@/db/schema.pg';
+-import { eq } from 'drizzle-orm';
++import { and, eq } from 'drizzle-orm';
++import { notDeleted } from '@/lib/project-deletion';
+ 
+ export async function POST(
+   _req: Request,
+@@ -19,7 +20,8 @@ export async function POST(
+   await db
+     .update(videoProjects)
+     .set({ archivedAt: now, updatedAt: now })
+-    .where(eq(videoProjects.id, projectId));
++    // Archiving never turns a user-deleted project (negative archived_at) back into a visible, merely archived one. Restore (DELETE here) does that.
++    .where(and(eq(videoProjects.id, projectId), notDeleted()));
+ 
+   return NextResponse.json({ ok: true });
+ }
+diff --git a/src/app/api/v1/generation-feedback/route.ts b/src/app/api/v1/generation-feedback/route.ts
+index d542564..b83a44d 100644
+--- a/src/app/api/v1/generation-feedback/route.ts
++++ b/src/app/api/v1/generation-feedback/route.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import { generationFeedback, videoGenerations, videoScreens, videoProjects } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+@@ -55,11 +56,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
+   const projectId = screenRows[0].videoProjectId;
+ 
+   const projectRows = await db
+-    .select({ id: videoProjects.id })
++    .select({ id: videoProjects.id, archivedAt: videoProjects.archivedAt })
+     .from(videoProjects)
+     .where(eq(videoProjects.id, projectId))
+     .limit(1);
+-  if (!projectRows[0]) return NextResponse.json({ error: 'Project not found' }, { status: 404 });
++  if (!projectRows[0] || isDeletedProject(projectRows[0])) return NextResponse.json({ error: 'Project not found' }, { status: 404 });
+ 
+   const now = Date.now();
+ 
+diff --git a/src/app/api/v1/video-projects/[id]/analyze/route.ts b/src/app/api/v1/video-projects/[id]/analyze/route.ts
+index 706af00..b37f6fd 100644
+--- a/src/app/api/v1/video-projects/[id]/analyze/route.ts
++++ b/src/app/api/v1/video-projects/[id]/analyze/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { db } from '@/db';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { videoProjects, videoScreens } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq, gt } from 'drizzle-orm';
+@@ -25,7 +26,7 @@ export async function POST(
+     .where(eq(videoProjects.id, projectId))
+     .limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   // Prevent re-analysis after breakdown has been approved — screens would be destructively deleted
+   if (project.breakdownApprovedAt) {
+diff --git a/src/app/api/v1/video-projects/[id]/approve-breakdown/route.ts b/src/app/api/v1/video-projects/[id]/approve-breakdown/route.ts
+index cbe4a31..49140a6 100644
+--- a/src/app/api/v1/video-projects/[id]/approve-breakdown/route.ts
++++ b/src/app/api/v1/video-projects/[id]/approve-breakdown/route.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import { videoProjects } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+@@ -18,7 +19,7 @@ export async function POST(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const now = Date.now();
+   await db
+diff --git a/src/app/api/v1/video-projects/[id]/brief/route.ts b/src/app/api/v1/video-projects/[id]/brief/route.ts
+index 4b97e45..f976b32 100644
+--- a/src/app/api/v1/video-projects/[id]/brief/route.ts
++++ b/src/app/api/v1/video-projects/[id]/brief/route.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import { videoProjects } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+@@ -20,7 +21,7 @@ export async function GET(
+ 
+   const rows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = rows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   return NextResponse.json(parseBrief(project.creativeBrief));
+ }
+@@ -39,7 +40,7 @@ export async function PUT(
+ 
+   const rows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = rows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const raw = (await req.json()) as Record<string, unknown>;
+   const incoming: Partial<CreativeBrief> = {};
+diff --git a/src/app/api/v1/video-projects/[id]/compilations/route.ts b/src/app/api/v1/video-projects/[id]/compilations/route.ts
+index d4d0285..47d672d 100644
+--- a/src/app/api/v1/video-projects/[id]/compilations/route.ts
++++ b/src/app/api/v1/video-projects/[id]/compilations/route.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { isVideoProjectDeleted } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import {
+   videoCompilations,
+@@ -175,6 +176,8 @@ export async function POST(
+     // (one waiting/running compilation per project) backs this up.
+     const compilation = await db.transaction(async (tx) => {
+       await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
++      // Deleted while this request was on its way (delete takes the same lock).
++      if (await isVideoProjectDeleted(projectId, tx)) return { stale: 'This project was deleted.' } as const;
+ 
+       // The same lock is taken when a scene is added or deleted, so this is the sequence as it is right now.
+       // A scene that has been deleted can never be compiled. Compiling a chosen subset of scenes stays supported (the
+diff --git a/src/app/api/v1/video-projects/[id]/generate-all-prompts/route.ts b/src/app/api/v1/video-projects/[id]/generate-all-prompts/route.ts
+index 426c643..d3f2ffd 100644
+--- a/src/app/api/v1/video-projects/[id]/generate-all-prompts/route.ts
++++ b/src/app/api/v1/video-projects/[id]/generate-all-prompts/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { db } from '@/db';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { videoProjects, videoScreens, promptGenerationTasks } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq, gt } from 'drizzle-orm';
+@@ -19,7 +20,7 @@ export async function POST(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const allScreens = await db.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0)));
+   const screen1 = allScreens.sort((a, b) => a.position - b.position)[0];
+diff --git a/src/app/api/v1/video-projects/[id]/generate-all/route.ts b/src/app/api/v1/video-projects/[id]/generate-all/route.ts
+index d160f02..ac2c234 100644
+--- a/src/app/api/v1/video-projects/[id]/generate-all/route.ts
++++ b/src/app/api/v1/video-projects/[id]/generate-all/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { db } from '@/db';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { videoProjects, videoScreens, screenPromptVersions, promptGenerationTasks } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq, gt, inArray, ne } from 'drizzle-orm';
+@@ -20,7 +21,7 @@ export async function POST(
+ 
+   const rows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = rows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   // Queue video generations for screens that already have prompts
+   const genResult = await enqueueAllSceneGenerations(projectId);
+diff --git a/src/app/api/v1/video-projects/[id]/route.ts b/src/app/api/v1/video-projects/[id]/route.ts
+index 561fa64..db780da 100644
+--- a/src/app/api/v1/video-projects/[id]/route.ts
++++ b/src/app/api/v1/video-projects/[id]/route.ts
+@@ -1,6 +1,7 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { db } from '@/db';
+-import { videoProjects, videoScreens, screenPromptVersions, videoGenerations, generationFeedback, videoCompilations, compilationSceneSelections, promptGenerationTasks, claudeConversations, analyticsEvents, projectTesters } from '@/db/schema.pg';
++import { isDeletedProject, softDeleteProject } from '@/lib/project-deletion';
++import { videoProjects, videoScreens, screenPromptVersions, videoGenerations, promptGenerationTasks } from '@/db/schema.pg';
+ import { getStorage } from '@/lib/object-store';
+ import { locate } from '@/lib/object-store/registry';
+ import { createClient } from '@/lib/supabase/server';
+@@ -8,6 +9,9 @@ import { requireUser } from '@/lib/api-auth';
+ import { and, eq, gt, inArray } from 'drizzle-orm';
+ import { incompleteScenes } from '@/services/scene-management';
+ 
++// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
++export const maxDuration = 60;
++
+ export async function GET(
+   _req: NextRequest,
+   { params }: { params: Promise<{ id: string }> },
+@@ -26,7 +30,7 @@ export async function GET(
+   ]);
+ 
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const screens = allScreens.sort((a, b) => a.position - b.position);
+   const screenIds = screens.map((s) => s.id);
+@@ -155,41 +159,12 @@ export async function DELETE(
+   const authResult = await requireUser();
+   if (authResult instanceof NextResponse) return authResult;
+ 
+-  const projectRows = await db.select({ id: videoProjects.id })
+-    .from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+-  if (!projectRows[0]) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+-
+-  // Cascade delete manually in FK-safe order
+-  const screenRows = await db.select({ id: videoScreens.id }).from(videoScreens).where(eq(videoScreens.videoProjectId, projectId));
+-  const screenIds = screenRows.map((s) => s.id);
+-
+-  const compilationRows = await db.select({ id: videoCompilations.id }).from(videoCompilations).where(eq(videoCompilations.videoProjectId, projectId));
+-  const compilationIds = compilationRows.map((c) => c.id);
+-
+-  // compilationSceneSelections must come before videoGenerations (FK: css.video_generation_id → video_generations.id)
+-  if (compilationIds.length > 0) {
+-    await db.delete(compilationSceneSelections).where(inArray(compilationSceneSelections.compilationId, compilationIds));
+-    await db.delete(videoCompilations).where(eq(videoCompilations.videoProjectId, projectId));
+-  }
+-
+-  if (screenIds.length > 0) {
+-    // Null out approvedGenerationId before deleting generations (FK: video_screens_approved_gen_fk)
+-    await db.update(videoScreens).set({ approvedGenerationId: null }).where(inArray(videoScreens.id, screenIds));
+-    const genRows = await db.select({ id: videoGenerations.id }).from(videoGenerations).where(inArray(videoGenerations.videoScreenId, screenIds));
+-    const genIds = genRows.map((g) => g.id);
+-    if (genIds.length > 0) await db.delete(generationFeedback).where(inArray(generationFeedback.videoGenerationId, genIds));
+-    await db.delete(videoGenerations).where(inArray(videoGenerations.videoScreenId, screenIds));
+-    await db.delete(screenPromptVersions).where(inArray(screenPromptVersions.videoScreenId, screenIds));
++  // One transaction, nothing destroyed (see lib/project-deletion.ts). If any step fails the project is exactly as it was.
++  try {
++    if (!(await softDeleteProject(projectId))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  } catch (err) {
++    console.error(`[video-projects/${projectId}] delete failed, nothing was changed:`, err);
++    return NextResponse.json({ error: 'The project could not be deleted. Nothing was changed; please try again.' }, { status: 500 });
+   }
+-
+-  await db.delete(promptGenerationTasks).where(eq(promptGenerationTasks.videoProjectId, projectId));
+-  await db.delete(claudeConversations).where(eq(claudeConversations.videoProjectId, projectId));
+-  await db.delete(projectTesters).where(eq(projectTesters.videoProjectId, projectId));
+-
+-  if (screenIds.length > 0) await db.delete(videoScreens).where(eq(videoScreens.videoProjectId, projectId));
+-
+-  await db.update(analyticsEvents).set({ videoProjectId: null }).where(eq(analyticsEvents.videoProjectId, projectId));
+-  await db.delete(videoProjects).where(eq(videoProjects.id, projectId));
+-
+   return NextResponse.json({ ok: true });
+ }
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts
+index e8d2938..b72de85 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { db } from '@/db';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { videoProjects, videoScreens, videoGenerations } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq } from 'drizzle-orm';
+@@ -22,7 +23,7 @@ export async function POST(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const screenRows = await db
+     .select()
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts
+index 72ec7bb..4d000ef 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts
+@@ -1,5 +1,6 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { db } from '@/db';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { videoProjects, videoScreens, videoGenerations, screenPromptVersions } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq } from 'drizzle-orm';
+@@ -23,7 +24,7 @@ export async function POST(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const screenRows = await db
+     .select()
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/prompt/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/prompt/route.ts
+index a77394c..c6d4866 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/prompt/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/prompt/route.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import { videoProjects, videoScreens } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+@@ -29,7 +30,7 @@ export async function POST(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const screenRows = await db
+     .select()
+@@ -75,7 +76,7 @@ export async function PUT(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const screenRows = await db
+     .select()
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/unapprove/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/unapprove/route.ts
+index dc2f042..0aa48e0 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/unapprove/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/unapprove/route.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { isDeletedProject } from '@/lib/project-deletion';
+ import { db } from '@/db';
+ import { videoProjects, videoScreens } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+@@ -21,7 +22,7 @@ export async function POST(
+ 
+   const projectRows = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+   const project = projectRows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+ 
+   const screenRows = await db
+     .select()
+diff --git a/src/app/api/v1/video-projects/route.ts b/src/app/api/v1/video-projects/route.ts
+index 1eb4b27..30419c3 100644
+--- a/src/app/api/v1/video-projects/route.ts
++++ b/src/app/api/v1/video-projects/route.ts
+@@ -6,6 +6,11 @@ import { getStorage } from '@/lib/object-store';
+ import { locate } from '@/lib/object-store/registry';
+ import { and, desc, eq, gt, inArray } from 'drizzle-orm';
+ import { ensureThumbnail, thumbnailKeyFor } from '@/lib/project-thumbnail';
++import { notDeleted } from '@/lib/project-deletion';
++import { ownerEmails } from '@/lib/owner-emails';
++
++// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
++export const maxDuration = 60;
+ 
+ export async function GET(): Promise<NextResponse> {
+   const supabase = await createClient();
+@@ -15,6 +20,7 @@ export async function GET(): Promise<NextResponse> {
+   const rows = await db
+     .select()
+     .from(videoProjects)
++    .where(notDeleted())
+     .orderBy(desc(videoProjects.createdAt));
+ 
+   const projectIds = rows.map((p) => p.id);
+@@ -66,7 +72,11 @@ export async function GET(): Promise<NextResponse> {
+   const refreshedUrlMap = new Map<string, string>();
+ 
+   if (refreshPaths.length > 0) {
+-    const freshUrls = await storage.signedReadUrls('uploads', refreshPaths, URL_TTL_S);
++    // An image that cannot be signed is only a missing picture. It must never cost the person their project list.
++    const freshUrls = await storage.signedReadUrls('uploads', refreshPaths, URL_TTL_S).catch((err) => {
++      console.warn('[video-projects] image signing failed, listing projects without those images:', (err as Error).message.slice(0, 120));
++      return new Map<string, string>();
++    });
+     const expiresAt = now + URL_TTL_S * 1000;
+     const writeResults = await Promise.allSettled(
+       [...freshUrls.entries()].map(([path, url]) => {
+@@ -100,11 +110,13 @@ export async function GET(): Promise<NextResponse> {
+     }),
+   );
+ 
++  const emails = await ownerEmails(rows.map((p) => p.userId), user);
++
+   return NextResponse.json(rows.map((p) => ({
+     ...p,
+     approvedSceneCount: screensByProject.get(p.id)?.approved ?? 0,
+     totalSceneCount: screensByProject.get(p.id)?.total ?? 0,
+-    ownerEmail: user.email ?? null,
++    ownerEmail: emails.get(p.userId) ?? null,
+     baseImagePreviewUrl: thumbUrlById.get(p.id) ?? signedUrlById.get(p.id) ?? null,
+     baseImageIsThumbnail: thumbUrlById.has(p.id),
+   })));
+diff --git a/src/app/video-projects/page.tsx b/src/app/video-projects/page.tsx
+index 071f223..ff856b0 100644
+--- a/src/app/video-projects/page.tsx
++++ b/src/app/video-projects/page.tsx
+@@ -2,6 +2,7 @@
+ 
+ import { useEffect, useState } from 'react';
+ import { useRouter } from 'next/navigation';
++import { fetchJson, RequestError } from '@/lib/client/fetch-json';
+ import AppShell from '@/components/AppShell';
+ import { Plus, Clapperboard, Search, ChevronRight, Trash2 } from 'lucide-react';
+ 
+@@ -72,12 +73,27 @@ export default function VideoProjectsPage() {
+   const [deletingId, setDeletingId] = useState<number | null>(null);
+   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+ 
++  const [loadError, setLoadError] = useState('');
++  const [attempt, setAttempt] = useState(0);
++
+   useEffect(() => {
+-    fetch('/api/v1/video-projects')
+-      .then((r) => r.json())
+-      .then((data) => { setProjects(data); setLoading(false); })
+-      .catch(() => setLoading(false));
+-  }, []);
++    const abort = new AbortController();
++    setLoading(true);
++    setLoadError('');
++    fetchJson<VideoProject[]>('/api/v1/video-projects', { signal: abort.signal })
++      .then((data) => {
++        if (!Array.isArray(data)) throw new Error('Unexpected answer from the server.');
++        setProjects(data);
++        setLoading(false);
++      })
++      .catch((err) => {
++        if (abort.signal.aborted) return;
++        if (err instanceof RequestError && err.status === 401) { router.replace('/login'); return; }
++        setLoadError((err as Error).message);
++        setLoading(false);
++      });
++    return () => abort.abort();
++  }, [attempt, router]);
+ 
+   const filtered = projects.filter((p) => {
+     const matchSearch = !search || p.name.toLowerCase().includes(search.toLowerCase()) || (p.ownerEmail || '').toLowerCase().includes(search.toLowerCase());
+@@ -139,6 +155,19 @@ export default function VideoProjectsPage() {
+                 </div>
+               ))}
+             </div>
++          ) : loadError ? (
++            <div style={{ background: '#fff', border: '1px solid #ECECE8', borderRadius: 14, padding: '72px 40px', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
++              <h2 style={{ margin: 0, font: '700 20px/1.3 Satoshi' }}>Your projects could not be loaded</h2>
++              <p style={{ margin: '8px 0 28px', maxWidth: 440, color: '#75757C', font: '400 14px/1.55 Satoshi' }}>
++                {loadError} Nothing has been lost.
++              </p>
++              <button
++                onClick={() => setAttempt((n) => n + 1)}
++                style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 38, padding: '0 16px', borderRadius: 9, background: '#6C47FF', color: '#fff', border: 'none', font: '500 14px/1 Satoshi', cursor: 'pointer' }}
++              >
++                Retry
++              </button>
++            </div>
+           ) : projects.length === 0 ? (
+             <div style={{ background: '#fff', border: '1px solid #ECECE8', borderRadius: 14, padding: '72px 40px', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
+               <div style={{ width: 48, height: 48, borderRadius: 12, background: '#F0F0EC', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 20 }}>
+@@ -247,6 +276,7 @@ export default function VideoProjectsPage() {
+                                 src={p.baseImagePreviewUrl}
+                                 alt=""
+                                 loading="lazy"
++                                onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                 style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                               />
+                             )}
+@@ -333,7 +363,7 @@ export default function VideoProjectsPage() {
+           <div style={{ background: '#fff', borderRadius: 16, padding: '28px 28px 24px', width: '100%', maxWidth: 380, boxShadow: '0 16px 48px rgba(0,0,0,0.18)' }}>
+             <div style={{ font: '700 18px/1.3 Satoshi', marginBottom: 8 }}>Delete project?</div>
+             <div style={{ font: '400 14px/1.55 Satoshi', color: '#5E5E65', marginBottom: 24 }}>
+-              This will permanently delete the project and all its scenes, generations, and compilations. This cannot be undone.
++              This removes the project from your list. Its scenes and videos are kept, and it can be restored from the admin dashboard (Show archived).
+             </div>
+             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+               <button
+diff --git a/src/lib/api-auth.ts b/src/lib/api-auth.ts
+index 39940e2..5582858 100644
+--- a/src/lib/api-auth.ts
++++ b/src/lib/api-auth.ts
+@@ -3,6 +3,7 @@ import { db } from '@/db';
+ import { videoProjects } from '@/db/schema.pg';
+ import { createClient } from '@/lib/supabase/server';
+ import { eq } from 'drizzle-orm';
++import { isDeletedProject } from '@/lib/project-deletion';
+ 
+ export type AuthUser = { id: string; email?: string | null };
+ 
+@@ -25,6 +26,6 @@ export async function requireProject(
+     .where(eq(videoProjects.id, projectId))
+     .limit(1);
+   const project = rows[0];
+-  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
++  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+   return { project };
+ }
+diff --git a/src/lib/owner-emails.ts b/src/lib/owner-emails.ts
+new file mode 100644
+index 0000000..cd902f4
+--- /dev/null
++++ b/src/lib/owner-emails.ts
+@@ -0,0 +1,40 @@
++/**
++ * Who owns a project, for display. Projects are shared across the team, so the list shows each creator's email, not the viewer's.
++ * Looked up with the service key (as the admin dashboard does), cached for a few minutes, and never allowed to fail or slow a request badly:
++ * if it cannot be read the owner is simply unknown ('-' on the page), except the viewer's own projects.
++ */
++import { createServiceClient } from '@/lib/supabase/server';
++
++const TTL_MS = 5 * 60_000;
++const LOOKUP_TIMEOUT_MS = 3_000; // the list must not wait on a slow auth service; names are decoration
++let cache: { at: number; byId: Map<string, string> } | null = null;
++
++export const resetOwnerEmailCacheForTests = () => { cache = null; };
++
++async function load(): Promise<Map<string, string>> {
++  const client = createServiceClient();
++  const byId = new Map<string, string>();
++  for (let page = 1; ; page++) {
++    const { data, error } = await client.auth.admin.listUsers({ page, perPage: 200 });
++    if (error) throw new Error(error.message);
++    for (const u of data.users) if (u.email) byId.set(u.id, u.email);
++    if (data.users.length < 200) return byId;
++  }
++}
++
++export async function ownerEmails(userIds: string[], viewer: { id: string; email?: string | null }, now = Date.now()): Promise<Map<string, string>> {
++  const needed = [...new Set(userIds)];
++  const known = () => needed.every((id) => cache?.byId.has(id) || id === viewer.id);
++  if (!cache || now - cache.at > TTL_MS || !known()) {
++    try {
++      let timer: ReturnType<typeof setTimeout> | undefined;
++      const byId = await Promise.race([load(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), LOOKUP_TIMEOUT_MS); })]).finally(() => clearTimeout(timer));
++      cache = { at: now, byId };
++    } catch (err) {
++      console.warn('[owners] could not read user emails:', (err as Error).message.slice(0, 120));
++    }
++  }
++  const out = new Map<string, string>();
++  for (const id of needed) { const email = cache?.byId.get(id) ?? (id === viewer.id ? viewer.email : null); if (email) out.set(id, email); }
++  return out;
++}
+diff --git a/src/lib/project-deletion.ts b/src/lib/project-deletion.ts
+new file mode 100644
+index 0000000..233d978
+--- /dev/null
++++ b/src/lib/project-deletion.ts
+@@ -0,0 +1,56 @@
++/**
++ * Deleting a project is a SOFT delete, in one transaction. Nothing is removed: every scene, prompt, video, compilation, overlay, Character item and
++ * Studio link stays in the database and in storage, so a mistake (or a bug) can never destroy approved work.
++ *
++ * A user-deleted project is marked with a NEGATIVE `archived_at` (the negated deletion time). A positive value keeps its old meaning, "archived by an
++ * admin", which still shows in the Projects list as before. The admin dashboard lists both under "Show archived", and Unarchive restores either.
++ * (The same sign convention already marks deleted scenes; see services/scene-management.ts.) No schema change is needed.
++ *
++ * Work that has not been sent to a provider yet is cancelled in the same transaction so a deleted project spends nothing more. Work already accepted
++ * by a provider is left to finish and be stored: it is already paid for.
++ */
++import { and, eq, gte, isNull, or, sql } from 'drizzle-orm';
++import { db } from '@/db';
++import { characterBrollItems, promptGenerationTasks, videoCompilations, videoGenerations, videoProjects, videoScreens } from '@/db/schema.pg';
++
++export const PROJECT_DELETED_MESSAGE = 'The project was deleted before this could start.';
++
++export const isDeletedProject = (p: { archivedAt: number | null } | undefined | null): boolean => !!p && p.archivedAt != null && p.archivedAt < 0;
++
++/** SQL condition for "not deleted by a user" (active, or archived by an admin). */
++export const notDeleted = () => or(isNull(videoProjects.archivedAt), gte(videoProjects.archivedAt, 0));
++
++/** Returns false when there is no such project (or it is already deleted). Throws, leaving everything unchanged, if any step fails. */
++export async function softDeleteProject(projectId: number, now = Date.now()): Promise<boolean> {
++  return db.transaction(async (tx) => {
++    const [project] = await tx.select({ archivedAt: videoProjects.archivedAt }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
++    if (!project || isDeletedProject(project)) return false;
++    await tx.update(videoProjects).set({ archivedAt: -now, updatedAt: now }).where(eq(videoProjects.id, projectId));
++
++    await tx.update(promptGenerationTasks).set({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE, claimedAt: null, updatedAt: now })
++      .where(and(eq(promptGenerationTasks.videoProjectId, projectId), eq(promptGenerationTasks.status, 'pending')));
++    await tx.update(videoGenerations).set({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE, claimedAt: null, updatedAt: now })
++      .where(and(eq(videoGenerations.status, 'queued'), isNull(videoGenerations.jobId),
++        sql`${videoGenerations.videoScreenId} in (select ${videoScreens.id} from ${videoScreens} where ${videoScreens.videoProjectId} = ${projectId})`));
++    await tx.update(videoCompilations).set({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE, claimedAt: null, updatedAt: now })
++      .where(and(eq(videoCompilations.videoProjectId, projectId), eq(videoCompilations.status, 'pending')));
++    await tx.update(characterBrollItems).set({ clipStatus: 'failed', clipErrorCode: 'project_deleted', clipErrorMessage: PROJECT_DELETED_MESSAGE, clipRetryable: true, claimedAt: null, updatedAt: now })
++      .where(and(eq(characterBrollItems.videoProjectId, projectId), eq(characterBrollItems.clipStatus, 'queued')));
++    // Image generation for this project's Character B-roll runs through a linked Studio project: unsent jobs are cancelled too.
++    await tx.execute(sql`update studio_jobs set status = 'canceled', claimed_at = null, next_poll_at = null, finished_at = ${now}, updated_at = ${now}, error_message = ${PROJECT_DELETED_MESSAGE}
++      where status = 'queued' and project_id in (select id from studio_projects where video_project_id = ${projectId})`);
++    return true;
++  });
++}
++
++/** True when the video project has been deleted by a user. For callers that hold only its id (workers, locked transactions). */
++export async function isVideoProjectDeleted(projectId: number, h: Pick<typeof db, 'select'> = db): Promise<boolean> {
++  const [p] = await h.select({ archivedAt: videoProjects.archivedAt }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
++  return isDeletedProject(p);
++}
++
++/** A Studio project that holds the Character B-roll jobs of a deleted video project must not start anything either. */
++export async function isStudioProjectOfDeletedVideo(studioProjectId: number, h: Pick<typeof db, 'execute'> = db): Promise<boolean> {
++  const result = (await h.execute(sql`select 1 as hit from studio_projects sp join video_projects vp on vp.id = sp.video_project_id where sp.id = ${studioProjectId} and vp.archived_at < 0`)) as unknown as { rows?: unknown[] } & unknown[];
++  return (result.rows ?? result).length > 0;
++}
+diff --git a/src/lib/studio/batches.ts b/src/lib/studio/batches.ts
+index 96650ad..302d2d1 100644
+--- a/src/lib/studio/batches.ts
++++ b/src/lib/studio/batches.ts
+@@ -3,6 +3,7 @@
+  * and output. Jobs are never edited into a new attempt; a retry is a NEW job row linked to the failed one, so history is kept
+  * and retrying one image never touches the others.
+  */
++import { isStudioProjectOfDeletedVideo } from '@/lib/project-deletion';
+ import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+ import { db } from '@/db';
+ import { studioAssets, studioBatches, studioJobs, studioOutputs, studioProjects, studioSelections } from '@/db/schema.pg';
+@@ -70,7 +71,7 @@ export async function retryJob(jobId: number, userId: string, opts: { allowSucce
+   const ready = await assertGenerationReady();
+   return db.transaction(async (tx: Tx) => {
+     const job = (await tx.select().from(studioJobs).where(eq(studioJobs.id, jobId)).for('update'))[0];
+-    if (!job) throw new StudioError('Job not found.', 404, 'job_not_found');
++    if (!job || await isStudioProjectOfDeletedVideo(job.projectId, tx)) throw new StudioError('Job not found.', 404, 'job_not_found');
+     // A job whose submission outcome is unknown may already be running at the provider. A new job for the same image can only be
+     // created if the person explicitly accepts that it may be paid for twice; the unknown job is then closed (it is never deleted).
+     if (job.status === 'submit_unknown' && !opts.allowSucceeded) {
+diff --git a/src/lib/studio/generation.ts b/src/lib/studio/generation.ts
+index efd2516..ed82d01 100644
+--- a/src/lib/studio/generation.ts
++++ b/src/lib/studio/generation.ts
+@@ -74,7 +74,7 @@ const EXT_OF_MIME: Record<string, string> = { 'image/png': 'png', 'image/jpeg':
+ export async function claimQueuedJobs(limit: number, now = Date.now()): Promise<JobRow[]> {
+   return db.update(studioJobs)
+     .set({ status: 'submitting', claimedAt: now, startedAt: sql`coalesce(${studioJobs.startedAt}, ${now})`, submitAttempts: sql`${studioJobs.submitAttempts} + 1`, updatedAt: now })
+-    .where(and(eq(studioJobs.status, 'queued'), sql`${studioJobs.id} = any(array(select id from studio_jobs where status = 'queued' and (next_poll_at is null or next_poll_at <= ${now}) order by id limit ${limit} for update skip locked))`))
++    .where(and(eq(studioJobs.status, 'queued'), sql`${studioJobs.id} = any(array(select id from studio_jobs j where status = 'queued' and (next_poll_at is null or next_poll_at <= ${now}) and not exists (select 1 from studio_projects sp join video_projects vp on vp.id = sp.video_project_id where sp.id = j.project_id and vp.archived_at < 0) order by id limit ${limit} for update skip locked))`))
+     .returning();
+ }
+ 
+diff --git a/src/lib/studio/projects.ts b/src/lib/studio/projects.ts
+index ec78603..7d90414 100644
+--- a/src/lib/studio/projects.ts
++++ b/src/lib/studio/projects.ts
+@@ -1,4 +1,5 @@
+ /** Character B-roll Studio projects: a name, ONE base character image (V1) and the complete video script. */
++import { isStudioProjectOfDeletedVideo } from '@/lib/project-deletion';
+ import * as crypto from 'node:crypto';
+ import { desc, eq, isNull, sql } from 'drizzle-orm';
+ import { db } from '@/db';
+@@ -27,7 +28,7 @@ export async function createProject(input: { name: unknown }, userId: string): P
+ 
+ export async function getProject(id: number): Promise<ProjectRow> {
+   const row = (await db.select().from(studioProjects).where(eq(studioProjects.id, id)).limit(1))[0];
+-  if (!row) throw new StudioError('Project not found.', 404, 'project_not_found');
++  if (!row || await isStudioProjectOfDeletedVideo(id)) throw new StudioError('Project not found.', 404, 'project_not_found');
+   return row;
+ }
+ 

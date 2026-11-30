@@ -32,6 +32,8 @@ export async function softDeleteProject(projectId: number, now = Date.now()): Pr
     await tx.update(videoGenerations).set({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE, claimedAt: null, updatedAt: now })
       .where(and(eq(videoGenerations.status, 'queued'), isNull(videoGenerations.jobId),
         sql`${videoGenerations.videoScreenId} in (select ${videoScreens.id} from ${videoScreens} where ${videoScreens.videoProjectId} = ${projectId})`));
+    await tx.execute(sql`update generation_upscales set status = 'cancelled', claimed_at = null, updated_at = ${now}, error_message = ${PROJECT_DELETED_MESSAGE}
+      where status = 'queued' and video_generation_id in (select g.id from video_generations g join video_screens s on s.id = g.video_screen_id where s.video_project_id = ${projectId})`);
     await tx.update(videoCompilations).set({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE, claimedAt: null, updatedAt: now })
       .where(and(eq(videoCompilations.videoProjectId, projectId), eq(videoCompilations.status, 'pending')));
     await tx.update(characterBrollItems).set({ clipStatus: 'failed', clipErrorCode: 'project_deleted', clipErrorMessage: PROJECT_DELETED_MESSAGE, clipRetryable: true, claimedAt: null, updatedAt: now })

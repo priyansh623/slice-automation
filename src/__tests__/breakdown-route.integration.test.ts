@@ -12,6 +12,9 @@ import { NextRequest } from 'next/server';
 // ── Mocks (must be declared before any import that transitively uses them) ────
 
 vi.mock('@/db', () => ({ db: {} }));
+// Withdrawing an approval is now a locking transaction (services/scene-management.ts, covered by the approval-gate integration tests on a real database). This file's
+// hand-rolled query-chain fake cannot represent a transaction, and these tests are about prompt staleness, not approvals.
+vi.mock('@/services/scene-management', async (orig) => ({ ...(await orig<typeof import('@/services/scene-management')>()), invalidateSceneApproval: async () => [] }));
 vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(),
 }));

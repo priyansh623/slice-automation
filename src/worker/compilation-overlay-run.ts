@@ -19,7 +19,7 @@ import { getStorage } from '../lib/object-store';
 import { buildSceneSpans, resolveOverlays, type OverlayTiming } from '../lib/overlays/timeline';
 import { compositeOverlaysSync, makeWorkDir, probeClip, type CompositeOverlay } from './compilation-overlay';
 
-export interface CompiledScene { screenId: number; sceneNumber: number; storagePath: string | null; nominalSeconds: number | null }
+export interface CompiledScene { screenId: number; sceneNumber: number; storagePath: string | null; nominalSeconds: number | null; trimmedMs?: number }
 
 /** The base video can differ from the sum of the clips by encoder padding; beyond this the lengths do not describe the video. */
 const MAX_LENGTH_MISMATCH_MS = 1000;
@@ -69,7 +69,8 @@ export async function applyOverlays(compilationId: number, scenes: readonly Comp
       }
       if (ms == null && s.nominalSeconds != null) ms = s.nominalSeconds * 1000;
       if (ms == null) throw new CompilationError(`Scene ${s.sceneNumber} has no known length, so B-roll cannot be placed on it.`);
-      clipMs.push({ screenId: s.screenId, durationMs: ms });
+      // A trimmed clip is shorter in the joined video than its stored file.
+      clipMs.push({ screenId: s.screenId, durationMs: ms - (s.trimmedMs ?? 0) });
     }
     let spans = buildSceneSpans(clipMs);
     const sumMs = spans.reduce((t, s) => t + s.durationMs, 0);

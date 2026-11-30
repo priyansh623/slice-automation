@@ -20,6 +20,10 @@ vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder
 vi.mock('@/lib/supabase/server', () => ({ createClient: async () => ({ auth: { getUser: async () => ({ data: { user: { id: '00000000-0000-4000-8000-00000000000a' } } }) } }) }));
 vi.mock('@/lib/object-store', async (orig) => ({ ...(await orig<typeof import('@/lib/object-store')>()), getStorage: () => holder.store }));
 
+import { GET as characterLibraryGet } from '@/app/api/v1/video-projects/[id]/character-library/route';
+import { GET as libraryGet } from '@/app/api/v1/video-projects/[id]/broll-library/route';
+import { GET as summaryGet } from '@/app/api/v1/video-projects/[id]/summary/route';
+import { GET as characterOverviewGet } from '@/app/api/v1/video-projects/[id]/broll-selection/character-overview/route';
 import { GET as selectionGet, PUT as selectionPut } from '@/app/api/v1/video-projects/[id]/broll-selection/route';
 import { POST as characterStart } from '@/app/api/v1/video-projects/[id]/broll-selection/character-start/route';
 import { POST as characterRemove } from '@/app/api/v1/video-projects/[id]/broll-selection/character-remove/route';
@@ -40,6 +44,7 @@ import { processPendingCompilation } from '@/worker/compilation';
 import { ObjectExistsError } from '@/lib/object-store/types';
 
 class Store extends FakeR2 {
+  signCalls: number[] = [];
   async download(b: string, k: string) { const o = this.objects.get(`${b}/${k}`); if (!o) throw new Error(`missing ${b}/${k}`); return o.buf; }
   async put(b: string, k: string, buf: Buffer, opts: { contentType: string }) { this.objects.set(`${b}/${k}`, { buf, contentType: opts.contentType }); }
   /** Used by the composition page to give the browser links; a test only needs stable fake ones. */
@@ -260,6 +265,91 @@ describe('Character B-roll goes through the existing Generation process, then la
     const os = (await overlays(w)).sort((a, b) => Number(a.startOffsetMs) - Number(b.startOffsetMs));
     expect(os.map((o) => [o.kind, o.startOffsetMs, o.durationMs])).toEqual([['generic', 0, 2000], ['character', 2000, 2000]]);   // a 4 s scene: 3 s + 5 s clips, 2 s each
     expect(await populate(w)).toMatchObject({ created: 0, moved: 0 });                                                         // stable
+  });
+
+  it('populate does not write the project row when nothing changed (it is no longer a write on every Composition refresh)', async () => {
+    const w = await world();
+    await put(w, { generic: [{ clipId: w.clip, screenId: w.screens[0] }] });
+    expect(await populate(w)).toMatchObject({ created: 1 });
+    const x1 = (await q<{ x: string }>('select xmin::text as x from video_projects where id = $1', [w.p]))[0].x;
+    for (let i = 0; i < 3; i++) expect(await populate(w)).toMatchObject({ created: 0, moved: 0 });
+    expect((await q<{ x: string }>('select xmin::text as x from video_projects where id = $1', [w.p]))[0].x).toBe(x1);
+  });
+
+  it('the library picker reads ONE page of 20 (searched and filtered by the server), signs links for that page only, and never repeats or skips a clip', async () => {
+    const w = await world();
+    const [cat] = await db.insert(schema.brollCategories).values({ name: 'Money', slug: `money-${seq}`, scope: 'soma', sortOrder: 1, createdAt: now, updatedAt: now } as never).returning();
+    const [cat2] = await db.insert(schema.brollCategories).values({ name: 'Other', slug: `other-${seq}`, scope: 'soma', sortOrder: 2, createdAt: now, updatedAt: now } as never).returning();
+    for (let i = 0; i < 44; i++) {
+      const [c] = await db.insert(schema.brollClips).values({ userId: USER, title: i % 2 ? `Coffee shop ${i}` : `Walking ${i}`, storagePath: `library/p${seq}-${i}.mp4`, durationSeconds: 4, createdAt: now + i, updatedAt: now } as never).returning();
+      await db.insert(schema.brollClipCategories).values({ clipId: c.id, categoryId: i < 30 ? cat.id : cat2.id, createdAt: now } as never);
+    }
+    await db.update(schema.videoScreens).set({ dialogue: 'I pay for my coffee at the shop' }).where(eq(schema.videoScreens.id, w.screens[0]));
+    store.signCalls = []; const orig = store.signedReadUrls.bind(store); store.signedReadUrls = async (b: string, keys: string[], ...r: unknown[]) => { store.signCalls.push(keys.length); return orig(b, keys); };
+    const read = async (qs: string) => (await call(libraryGet, { params: w.params, query: qs })).json;
+    const p1 = await read('page=1'), p2 = await read('page=2'), p3 = await read('page=3');
+    expect([p1.clips.length, p2.clips.length, p3.clips.length]).toEqual([20, 20, 4]);       // 44 classified clips (the seeded one has no category, so it is not in the library)
+    expect(p1).toMatchObject({ page: 1, pageSize: 20, total: 44, hasMore: true }); expect(p3.hasMore).toBe(false);
+    expect(new Set([...p1.clips, ...p2.clips, ...p3.clips].map((c: { id: number }) => c.id)).size).toBe(44);
+    expect(p1.clips[0].note).toMatch(/fits/);                                         // the clips the script points to come first
+    expect(Math.max(...store.signCalls)).toBeLessThanOrEqual(20);                      // links only for the clips on the page, never the whole library
+    expect((await read('page=1&categoryId=' + cat2.id)).total).toBe(14);               // category filter in the database
+    expect((await read('q=coffee&pageSize=60')).clips.every((c: { title: string }) => /coffee/i.test(c.title))).toBe(true);
+    expect(Object.keys(p1.clips[0]).sort()).toEqual(expect.arrayContaining(['id', 'title', 'signedUrl', 'durationSeconds', 'categoryIds']));
+    expect(p1.clips[0].storagePath).toBeUndefined();
+  });
+
+  it('the Character picker reads 15 images per page: the packs the script points to first, then the library; links for the page only; nothing repeats or is skipped', async () => {
+    const w = await world();                                                 // pack 1 (1 image)
+    const mkPack = async (name: string, n: number, archivedEvery = 0) => {
+      const [pk] = await db.insert(schema.studioPacks).values({ name, createdBy: USER, createdAt: now, updatedAt: now }).returning();
+      for (let i = 0; i < n; i++) await db.insert(schema.studioAssets).values({ packId: pk.id, storageKey: `studio/assets/${name}-${i}.png`, thumbKey: `studio/assets/thumbs/${name}-${i}.webp`, mime: 'image/png', sizeBytes: 1, sha256: `${name}-${seq}-${i}`, createdBy: USER, createdAt: now, updatedAt: now, ...(archivedEvery && i % archivedEvery === 0 ? { archivedAt: now } : {}) } as never);
+      return pk.id;
+    };
+    const big = await mkPack('Zeta', 20, 5);                                  // 20 images, 4 archived -> 16 active
+    const other = await mkPack('Alpha', 7);
+    const orig = store.signedReadUrls.bind(store); const signed: number[] = []; store.signedReadUrls = async (b: string, keys: string[]) => { signed.push(keys.length); return orig(b, keys); };
+    const read = async (qs: string) => (await call(characterLibraryGet, { params: w.params, query: qs })).json;
+    const p1 = await read(`page=1&packIds=${big}`);                           // the recommended pack first even though "Alpha" sorts before "Zeta"
+    expect(p1.assets).toHaveLength(15); expect(p1.assets.every((a: { packId: number }) => a.packId === big)).toBe(true);
+    expect(p1).toMatchObject({ page: 1, pageSize: 15, total: 1 + 16 + 7, hasMore: true });
+    expect((await read('page=1')).assets).toHaveLength(15);                    // no recommendation (they could not be read): the whole library, still paged
+    const p2 = await read(`page=2&packIds=${big}`);
+    expect(p2.assets).toHaveLength(9); expect(p2.hasMore).toBe(false);
+    expect(p2.assets[0].packId).toBe(big);                                     // the 16th recommended image, then the other packs (by name)
+    expect(p2.assets.slice(1, 8).map((a: { packId: number }) => a.packId)).toEqual(Array(7).fill(other));   // 'Alpha' (7 images) comes before 'Pack n'
+    expect(p2.assets[8].packId).not.toBe(other);                               // then the seeded pack's one image
+    const ids = [...p1.assets, ...p2.assets].map((a: { id: number }) => a.id);
+    expect(new Set(ids).size).toBe(24);
+    expect(Math.max(...signed)).toBeLessThanOrEqual(15);                       // links only for the images on the page
+    expect([...p1.assets, ...p2.assets].some((a: { archived: boolean }) => a.archived)).toBe(false);
+    expect(Object.keys(p1.assets[0]).sort()).toEqual(['analysisStatus', 'archived', 'importInfo', 'importKey', 'id', 'originalFilename', 'packId', 'thumbUrl'].sort());   // no AI metadata, hashes or original links
+  });
+
+  it('the summary read returns only the name and the scenes\' identity and approval (no generations, no signed links)', async () => {
+    const w = await world();
+    const r = (await call(summaryGet, { params: w.params })).json;
+    expect(r).toMatchObject({ id: w.p, name: 'Proj', sceneCount: 3 });
+    expect(Object.keys(r.screens[0]).sort()).toEqual(['approvedGenerationId', 'dialogue', 'durationSeconds', 'id', 'position', 'screenNumber']);
+    expect((await call(summaryGet, { params: { id: '999999' } })).status).toBe(404);
+  });
+
+  it('the selection read carries the project name and pictures of the PICKED clips only', async () => {
+    const w = await world();
+    const [other] = await db.insert(schema.brollClips).values({ userId: USER, title: 'Unpicked', storagePath: 'library/unpicked.mp4', durationSeconds: 3, createdAt: now, updatedAt: now } as never).returning();
+    await put(w, { generic: [{ clipId: w.clip, screenId: w.screens[0] }] });
+    const r = await get(w);
+    expect(r.name).toBe('Proj');
+    expect(Object.keys(r.previews.clips)).toEqual([String(w.clip)]);
+    expect(r.previews.clips[other.id]).toBeUndefined();
+  });
+
+  it('the Character overview has what the Scenes screen needs and no composition (no overlays, no scene videos)', async () => {
+    const w = await world();
+    await put(w, { character: [{ assetId: w.asset, screenId: w.screens[1], action: 'taps card' }] });
+    const r = (await call(characterOverviewGet, { params: w.params })).json;
+    expect(Object.keys(r).sort()).toEqual(['enabled', 'imageGeneration', 'items', 'previews', 'scenes', 'selection', 'videoGeneration']);
+    expect(r.scenes).toHaveLength(3); expect(r.selection.character).toHaveLength(1); expect(r.previews.assets[w.asset]).toBeTruthy();
   });
 
   it('when the video is ready it appears on its selected scene, automatically placed and silent-ready, once', async () => {

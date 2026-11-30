@@ -1,0 +1,263 @@
+{
+  "_note": "All values extracted directly from src/app/globals.css and component source code. 2026-11-16.",
+
+  "color": {
+    "brand": {
+      "default": "#6C47FF",
+      "light": "#EFEBFF",
+      "hover": "#5A36E8",
+      "lightAlt": "#F5F3FF",
+      "comment": "Purple brand. light/lightAlt used for active state backgrounds."
+    },
+    "background": {
+      "page": "#F6F6F4",
+      "sidebar": "#FFFFFF",
+      "card": "#FFFFFF",
+      "input": "#FFFFFF",
+      "surface": "#FAFAF8",
+      "subtleDark": "#F4F4F0",
+      "comment": "page = warm off-white app bg; surface = hover row bg; subtleDark = image placeholder bg"
+    },
+    "border": {
+      "default": "#ECECE8",
+      "input": "#E4E4E0",
+      "divider": "#F0F0EE",
+      "row": "#F3F3F1",
+      "hover": "#C4C4CC",
+      "comment": "default = component borders; input = form borders; divider = light section dividers; row = intra-table"
+    },
+    "text": {
+      "primary": "#111113",
+      "secondary": "#75757C",
+      "muted": "#A3A3A9",
+      "brand": "#6C47FF",
+      "body": "#3A3A3F",
+      "bodyDark": "#5E5E65",
+      "header": "#9A9AA0",
+      "comment": "body/bodyDark are used in-line for body copy on some cards; header for table column labels"
+    },
+    "status": {
+      "error": {
+        "bg": "#FEF2F2",
+        "text": "#DC2626",
+        "border": "#FECACA"
+      },
+      "errorDeep": {
+        "bg": "#FEE2E2",
+        "text": "#B91C1C"
+      },
+      "errorDark": {
+        "text": "#991B1B",
+        "comment": "Used for inline error messages in forms"
+      },
+      "success": {
+        "bg": "#F0FDF4",
+        "text": "#16A34A",
+        "border": "#BBF7D0"
+      },
+      "successDeep": {
+        "bg": "#DCFCE7",
+        "text": "#16A34A"
+      },
+      "successDark": {
+        "text": "#14532D"
+      },
+      "warning": {
+        "bg": "#FEF3C7",
+        "text": "#92400E"
+      },
+      "warningAlt": {
+        "bg": "#FEF9C3",
+        "text": "#854D0E"
+      },
+      "warningAmber": {
+        "bg": "#FEF3C7",
+        "text": "#92400E",
+        "comment": "Edited badge in AssetDetail"
+      },
+      "info": {
+        "bg": "#EDE9FE",
+        "text": "#6D28D9",
+        "comment": "AI / analysis pending states; match score chips"
+      },
+      "infoBlue": {
+        "bg": "#DBEAFE",
+        "text": "#1E40AF"
+      }
+    },
+    "neutral": {
+      "subtle": "#EFEFEC",
+      "subtleAlt": "#F0F0EC",
+      "skeletonBase": "#F4F4F5",
+      "skeletonShimmer": "#E4E4E7",
+      "loadingPulse": "#E9E9E5",
+      "tagBg": "#EFEFEC",
+      "tagText": "#3A3A3F"
+    },
+    "projectThumbnailPalette": [
+      "#E8E3D8",
+      "#D8E3E8",
+      "#E3D8E8",
+      "#D8E8E3",
+      "#E8DDD8",
+      "#E3E8D8"
+    ],
+    "adminFunnelSteps": {
+      "created":    { "bg": "#F0F0EC", "fg": "#75757C" },
+      "breakdown":  { "bg": "#FEF9C3", "fg": "#854D0E" },
+      "generating": { "bg": "#EDE9FE", "fg": "#5B21B6" },
+      "approving":  { "bg": "#DBEAFE", "fg": "#1E40AF" },
+      "compile":    { "bg": "#FEF3C7", "fg": "#92400E" },
+      "review":     { "bg": "#DCFCE7", "fg": "#14532D" }
+    }
+  },
+
+  "typography": {
+    "fontFamily": "'Satoshi', -apple-system, BlinkMacSystemFont, sans-serif",
+    "fontFiles": {
+      "400": "public/fonts/satoshi-400.woff2",
+      "500": "public/fonts/satoshi-500.woff2",
+      "700": "public/fonts/satoshi-700.woff2",
+      "900": "public/fonts/satoshi-900.woff2"
+    },
+    "baseSize": "14px",
+    "baseLineHeight": 1.5,
+    "smoothing": "-webkit-font-smoothing: antialiased",
+    "scale": {
+      "h1Page":        { "size": "30px", "weight": 700, "lineHeight": 1.1, "letterSpacing": "-0.025em" },
+      "h2Section":     { "size": "24px", "weight": 700, "lineHeight": 1.3 },
+      "h3Pack":        { "size": "22px", "weight": 700, "lineHeight": 1.3 },
+      "logo":          { "size": "20px", "weight": 700, "lineHeight": 1, "letterSpacing": "-0.04em" },
+      "pageTitle":     { "size": "18px", "weight": 700, "letterSpacing": "-0.3px" },
+      "cardTitle":     { "size": "15px", "weight": 600 },
+      "bodyDefault":   { "size": "14px", "weight": 400, "lineHeight": 1.5 },
+      "bodyMedium":    { "size": "14px", "weight": 500 },
+      "bodyBold":      { "size": "14px", "weight": 700 },
+      "secondary":     { "size": "13px", "weight": 400, "lineHeight": 1.5 },
+      "secondaryMed":  { "size": "13px", "weight": 500 },
+      "smallLabel":    { "size": "12px", "weight": 400 },
+      "smallMedium":   { "size": "12px", "weight": 500 },
+      "smallBold":     { "size": "12px", "weight": 600 },
+      "micro":         { "size": "11px", "weight": 500 },
+      "microBold":     { "size": "11px", "weight": 600 },
+      "navLabel":      { "size": "11px", "weight": 500, "lineHeight": 1 },
+      "uppercaseLabel":{ "size": "11px", "weight": 600, "lineHeight": 1, "letterSpacing": "0.06em", "textTransform": "uppercase" }
+    }
+  },
+
+  "spacing": {
+    "sidebarWidth": "76px",
+    "pageHeaderMinHeight": "60px",
+    "pageHeaderPadding": "16px 32px",
+    "pageBodyPadding": "28px 32px",
+    "cardBodyPadding": "20px 24px",
+    "cardHeaderPadding": "20px 24px 16px",
+    "modalPadding": "28px 28px 24px",
+    "buttonPadding": "8px 14px",
+    "buttonSmPadding": "5px 10px",
+    "buttonIconPadding": "7px",
+    "inputPadding": "9px 12px",
+    "badgePadding": "3px 8px",
+    "alertPadding": "12px 16px",
+    "tabPadding": "10px 16px",
+    "emptyStatePadding": "64px 32px"
+  },
+
+  "borderRadius": {
+    "card": "14px",
+    "button": "9px",
+    "input": "8px",
+    "screenRow": "10px",
+    "genCard": "10px",
+    "sceneCard": "10px",
+    "assetCard": "12px",
+    "studioProjectCard": "12px",
+    "modal": "16px",
+    "clipCard": "14px",
+    "badge": "20px",
+    "pill": "999px",
+    "stageBannerIcon": "9px",
+    "screenNumberBadge": "8px",
+    "dropdown": "10px",
+    "filterChip": "8px",
+    "versionBadge": "4px",
+    "progressBar": "2px",
+    "checkboxCustom": "4px",
+    "avatar": "50%"
+  },
+
+  "shadow": {
+    "card": "0 1px 2px rgba(0,0,0,0.04)",
+    "dropdown": "0 8px 24px rgba(0,0,0,0.10)",
+    "projectCardHover": "0 4px 12px rgba(0,0,0,0.08)",
+    "clipCardHover": "0 4px 20px rgba(0,0,0,0.1)",
+    "modal": "0 16px 48px rgba(0,0,0,0.18)",
+    "activeTab": "0 1px 4px rgba(0,0,0,0.08)",
+    "filterDropdown": "0 4px 16px rgba(0,0,0,0.1)",
+    "inputFocusRing": "0 0 0 3px rgba(108,71,255,0.1)",
+    "sceneCardHover": "0 2px 8px rgba(108,71,255,0.10)"
+  },
+
+  "breakpoints": {
+    "screenWorkspaceCollapse": "680px",
+    "comment": "Only one breakpoint is defined in globals.css. The application is primarily desktop-only."
+  },
+
+  "animation": {
+    "shimmer": { "keyframe": "shimmer", "duration": "1.5s", "iteration": "infinite" },
+    "pulseDot": { "keyframe": "pulse-dot", "duration": "1.4s", "easing": "ease-in-out", "iteration": "infinite" },
+    "pulseRow": { "keyframe": "pulse", "duration": "1.4s", "easing": "ease-in-out", "iteration": "infinite" },
+    "spin": { "keyframe": "spin", "duration": "not set in source", "comment": "Defined but not applied to any component in inspected files" }
+  },
+
+  "transition": {
+    "fast": "0.1s",
+    "default": "0.12s",
+    "medium": "0.15s",
+    "slow": "0.4s",
+    "comment": "0.15s is most common (buttons, borders, backgrounds). 0.4s used only for progress bar width."
+  },
+
+  "scrollbar": {
+    "width": "6px",
+    "height": "6px",
+    "thumbColor": "#ECECE8",
+    "thumbHoverColor": "#C4C4CC",
+    "trackColor": "transparent",
+    "borderRadius": "3px"
+  },
+
+  "zIndex": {
+    "sidebar": 40,
+    "dropdown": 100,
+    "categoryDropdown": 200,
+    "modal": 1000
+  },
+
+  "grid": {
+    "projectCards": { "columns": "repeat(auto-fill, minmax(300px, 1fr))", "gap": "16px" },
+    "studioProjectCards": { "columns": "repeat(auto-fill, minmax(260px, 1fr))", "gap": "14px" },
+    "sceneCards": { "columns": "repeat(auto-fill, minmax(220px, 1fr))", "gap": "12px" },
+    "assetGrid": { "columns": "repeat(auto-fill, minmax(168px, 1fr))", "gap": "12px" },
+    "brollClips": { "columns": "repeat(auto-fill, minmax(196px, 1fr))", "rowGap": "24px", "columnGap": "16px" },
+    "screenWorkspace": { "columns": "252px 1fr", "gap": "24px" },
+    "screenPanels": { "columns": "repeat(auto-fit, minmax(420px, 1fr))", "gap": "16px" },
+    "projectsTable": { "columns": "minmax(0,2.4fr) minmax(0,1.2fr) minmax(0,1.5fr) minmax(0,1.3fr) 20px 32px", "gap": "20px" }
+  },
+
+  "maxWidth": {
+    "contentDefault": "1160px",
+    "screenWorkspace": "1120px",
+    "loginCard": "380px",
+    "brollFeedbackForm": "640px",
+    "uploadModal": "480px",
+    "confirmModal": "380px"
+  },
+
+  "icons": {
+    "library": "lucide-react ^1.68.0",
+    "sidebarSize": "19px",
+    "buttonSize": "13-16px",
+    "emptyStateSize": "22-28px"
+  }
+}

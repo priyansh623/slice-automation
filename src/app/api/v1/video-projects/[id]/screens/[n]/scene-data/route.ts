@@ -3,6 +3,10 @@ import { db } from '@/db';
 import { videoProjects, videoScreens, screenPromptVersions, videoGenerations } from '@/db/schema.pg';
 import { createClient } from '@/lib/supabase/server';
 import { and, eq } from 'drizzle-orm';
+import { isVideoProjectDeleted } from '@/lib/project-deletion';
+
+// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
+export const maxDuration = 60;
 
 // A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
 export const maxDuration = 60;
@@ -22,6 +26,8 @@ export async function GET(
     return NextResponse.json({ error: 'Invalid params' }, { status: 400 });
   }
 
+  // A deleted project answers like one that never existed: nothing can be read from it or queued for it.
+  if (await isVideoProjectDeleted(projectId)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   const projectRows = await db.select({ userId: videoProjects.userId })
     .from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   const project = projectRows[0];

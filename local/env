@@ -1,0 +1,17 @@
+# LOCAL TESTING ONLY. Placeholders: none of these is a credential for any real service.
+DATABASE_URL=postgres://localhost:54329/soma_local
+SOMA_DEV_DATABASE_URL=postgres://localhost:54329/soma_local
+DATABASE_DIRECT_URL=postgres://localhost:54329/soma_local
+NEXT_PUBLIC_SUPABASE_URL=http://127.0.0.1:54321
+NEXT_PUBLIC_SUPABASE_ANON_KEY=local
+SUPABASE_SERVICE_ROLE_KEY=local
+ANTHROPIC_API_KEY=local
+ANTHROPIC_BASE_URL=http://127.0.0.1:54321/anthropic
+MOCK_USEAPI=true
+SOMA_LOCAL_FLOW_URL=http://127.0.0.1:54321/flow
+USEAPI_TOKEN=mock
+GOOGLE_FLOW_EMAIL=local@soma.test
+BROLL_OVERLAYS_ENABLED=true
+STORAGE_DIR=./local/data/tmp
+STUDIO_WORKER=off
+# Local sign-in for the stand-in only (it accepts anything): local@soma.test / local-test-only

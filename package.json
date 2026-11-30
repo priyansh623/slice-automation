@@ -20,6 +20,7 @@
     "@aws-sdk/client-s3": "^3.1168.0",
     "@aws-sdk/s3-request-presigner": "^3.1168.0",
     "@higgsfield/client": "latest",
+    "@huggingface/transformers": "^4.3.2",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.118.0",
     "better-sqlite3": "13.0.3",

@@ -4,6 +4,7 @@ import { db } from '@/db';
 import { videoProjects, videoScreens } from '@/db/schema.pg';
 import { createClient } from '@/lib/supabase/server';
 import { and, eq } from 'drizzle-orm';
+import { invalidateSceneApproval } from '@/services/scene-management';
 
 export async function POST(
   _req: NextRequest,
@@ -35,10 +36,8 @@ export async function POST(
     return NextResponse.json({ error: 'Screen is not approved' }, { status: 400 });
   }
 
-  await db
-    .update(videoScreens)
-    .set({ approvedGenerationId: null, updatedAt: Date.now() })
-    .where(eq(videoScreens.id, screen.id));
+  // Withdraws THIS scene's selection only (other scenes keep theirs). The project returns to review and its unsent 1080p upscale of this clip is cancelled.
+  await invalidateSceneApproval([screen.id]);
 
   return NextResponse.json({ success: true });
 }

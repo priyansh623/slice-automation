@@ -1,0 +1,490 @@
+diff --git a/src/app/broll/[id]/page.tsx b/src/app/broll/[id]/page.tsx
+index 7e64383..294f181 100644
+--- a/src/app/broll/[id]/page.tsx
++++ b/src/app/broll/[id]/page.tsx
+@@ -141,9 +141,9 @@ export default function BrollClipDetailPage({ params }: { params: Promise<{ id:
+       })
+       .catch(() => { setLoading(false); router.push('/broll'); });
+     fetch('/api/v1/broll/categories')
+-      .then((r) => r.json()).then((data: CategoryNode[]) => setAllCategories(data)).catch(() => {});
++      .then((r) => { if (!r.ok) throw new Error('categories'); return r.json(); }).then((data: CategoryNode[]) => setAllCategories(data)).catch(() => {});
+     fetch(`/api/v1/broll/${id}/categories`)
+-      .then((r) => r.json()).then((ids: number[]) => setClipCategoryIds(ids)).catch(() => {});
++      .then((r) => { if (!r.ok) throw new Error('clip categories'); return r.json(); }).then((ids: number[]) => setClipCategoryIds(ids)).catch(() => {});
+   }, [id, router]);
+ 
+   async function toggleCategory(catId: number) {
+diff --git a/src/app/broll/categories/page.tsx b/src/app/broll/categories/page.tsx
+index 1d9a28c..2e68c6b 100644
+--- a/src/app/broll/categories/page.tsx
++++ b/src/app/broll/categories/page.tsx
+@@ -121,7 +121,7 @@ export default function CategoryManagementPage() {
+ 
+   const fetchCategories = useCallback(() => {
+     fetch('/api/v1/broll/categories')
+-      .then((r) => r.json())
++      .then((r) => { if (!r.ok) throw new Error('categories'); return r.json(); })
+       .then((data: CategoryNode[]) => { setCategories(data); setLoading(false); })
+       .catch(() => setLoading(false));
+   }, []);
+diff --git a/src/app/broll/page.tsx b/src/app/broll/page.tsx
+index 060adb9..16c070f 100644
+--- a/src/app/broll/page.tsx
++++ b/src/app/broll/page.tsx
+@@ -440,14 +440,14 @@ export default function BrollLibraryPage() {
+ 
+   const fetchCategories = useCallback(() => {
+     fetch('/api/v1/broll/categories')
+-      .then((r) => r.json())
++      .then((r) => { if (!r.ok) throw new Error('categories'); return r.json(); })
+       .then((data: CategoryNode[]) => setCategories(data))
+       .catch(() => {});
+   }, []);
+ 
+   const fetchFeedback = useCallback(() => {
+     fetch('/api/v1/broll/feedback')
+-      .then((r) => r.json())
++      .then((r) => { if (!r.ok) throw new Error('feedback'); return r.json(); })
+       .then((data: BrollFeedbackItem[]) => setFeedback(data))
+       .catch(() => {});
+   }, []);
+diff --git a/src/app/video-projects/[id]/compile/page.tsx b/src/app/video-projects/[id]/compile/page.tsx
+index 21becaf..34a4f77 100644
+--- a/src/app/video-projects/[id]/compile/page.tsx
++++ b/src/app/video-projects/[id]/compile/page.tsx
+@@ -1,7 +1,10 @@
+ 'use client';
+ 
++import LoadError from '@/components/LoadError';
++import { fetchJson } from '@/lib/client/fetch-json';
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { workflowSteps } from '@/lib/steps';
+-import { useEffect, useRef, useState } from 'react';
++import { useEffect, useState } from 'react';
+ import { useParams } from 'next/navigation';
+ import Link from 'next/link';
+ import AppShell from '@/components/AppShell';
+@@ -50,17 +53,19 @@ export default function CompilePage() {
+   const [error, setError] = useState('');
+   // B-roll overlays (feature flag): null when the feature is off, so nothing about this page changes.
+   const [overlayCount, setOverlayCount] = useState<number | null>(null);
+-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+ 
++  const [loadError, setLoadError] = useState('');
+   async function loadData() {
+-    const [projRes, compsRes] = await Promise.all([
+-      fetch(`/api/v1/video-projects/${id}`),
+-      fetch(`/api/v1/video-projects/${id}/compilations`),
+-    ]);
+-    if (projRes.ok) setProject(await projRes.json());
+-    if (compsRes.ok) {
+-      const comps = await compsRes.json();
++    setLoadError('');
++    try {
++      const [proj, comps] = await Promise.all([
++        fetchJson<VideoProject>(`/api/v1/video-projects/${id}`),
++        fetchJson<Compilation[]>(`/api/v1/video-projects/${id}/compilations`),
++      ]);
++      setProject(proj);
+       setCompilations(Array.isArray(comps) ? comps : []);
++    } catch (err) {
++      setLoadError((err as Error).message);
+     }
+   }
+ 
+@@ -78,20 +83,11 @@ export default function CompilePage() {
+   const hasVersions = view.versions.length > 0;
+ 
+   useEffect(() => {
+-    if (!isRunning) {
+-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+-      return;
+-    }
+-    pollRef.current = setInterval(async () => {
+-      const res = await fetch(`/api/v1/video-projects/${id}/compilations`);
+-      if (res.ok) {
+-        const comps = await res.json();
+-        setCompilations(Array.isArray(comps) ? comps : []);
+-      }
++    if (!isRunning) return;
++    return visibleInterval(async () => {
++      const comps = await fetchJson<Compilation[]>(`/api/v1/video-projects/${id}/compilations`);
++      setCompilations(Array.isArray(comps) ? comps : []);
+     }, 5000);
+-    return () => {
+-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+-    };
+   }, [isRunning, id]);
+ 
+   async function handleCompile() {
+@@ -129,6 +125,14 @@ export default function CompilePage() {
+     setSubmitting(false);
+   }
+ 
++  if (!project && loadError) {
++    return (
++      <AppShell>
++        <LoadError message={loadError} onRetry={() => void loadData()} />
++      </AppShell>
++    );
++  }
++
+   if (!project) {
+     return (
+       <AppShell>
+diff --git a/src/app/video-projects/[id]/composition/page.tsx b/src/app/video-projects/[id]/composition/page.tsx
+index e9c729b..e1eb064 100644
+--- a/src/app/video-projects/[id]/composition/page.tsx
++++ b/src/app/video-projects/[id]/composition/page.tsx
+@@ -1,5 +1,6 @@
+ 'use client';
+ 
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { workflowSteps } from '@/lib/steps';
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { useParams } from 'next/navigation';
+@@ -57,7 +58,16 @@ export default function CompositionPage() {
+ 
+   // Keep fresh while something is being prepared or generated.
+   const busy = !!data && (data.overlays.some((o) => o.status === 'preparing') || data.items.some((i) => i.imageStatus === 'generating' || ['queued', 'submitting', 'submit_unknown', 'processing'].includes(i.clipStatus)));
+-  useEffect(() => { if (!busy) return; const t = setInterval(() => void load(true), 4000); return () => clearInterval(t); }, [busy, load]);
++  // The refresh only READS. Placing a clip on the timeline (populate, which writes) runs on open and once whenever something has just become ready.
++  useEffect(() => { if (!busy) return; return visibleInterval(() => load(false), 4000); }, [busy, load]);
++  const readyKey = data ? [...data.items.filter((i) => i.clipStatus === 'ready').map((i) => `c${i.id}`), ...data.overlays.filter((o) => o.status === 'ready').map((o) => `o${o.id}`)].sort().join(',') : null;
++  const seenReady = useRef<string | null>(null);
++  useEffect(() => {
++    if (readyKey === null) return;
++    const before = seenReady.current;
++    seenReady.current = readyKey;
++    if (before !== null && readyKey.split(',').some((k) => k && !before.split(',').includes(k))) void load(true);
++  }, [readyKey, load]);
+ 
+   const run = async (fn: () => Promise<{ ok: boolean; data: { error?: string } }>): Promise<string | null> => {
+     setMessage('');
+diff --git a/src/app/video-projects/[id]/page.tsx b/src/app/video-projects/[id]/page.tsx
+index e344f4c..a5e5f51 100644
+--- a/src/app/video-projects/[id]/page.tsx
++++ b/src/app/video-projects/[id]/page.tsx
+@@ -1,5 +1,7 @@
+ 'use client';
+ 
++import LoadError from '@/components/LoadError';
++import { READ_TIMEOUT_MS } from '@/lib/client/fetch-json';
+ import { workflowSteps } from '@/lib/steps';
+ import { useEffect, useRef, useState } from 'react';
+ import { useParams, useRouter } from 'next/navigation';
+@@ -161,12 +163,18 @@ export default function VideoProjectPage() {
+   const [showReanalyzeConfirm, setShowReanalyzeConfirm] = useState(false);
+   const [infoMsg, setInfoMsg] = useState('');
+ 
++  const [loadError, setLoadError] = useState('');
+   async function load() {
+-    const [res, tasksRes] = await Promise.all([
+-      fetch(`/api/v1/video-projects/${id}`),
+-      fetch(`/api/v1/video-projects/${id}/prompt-tasks`),
+-    ]);
+-    if (!res.ok) { setLoading(false); return; }
++    setLoadError('');
++    let res: Response; let tasksRes: Response;
++    try {
++      [res, tasksRes] = await Promise.all([
++        fetch(`/api/v1/video-projects/${id}`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) }),
++        fetch(`/api/v1/video-projects/${id}/prompt-tasks`, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) }),
++      ]);
++    } catch { setLoadError('Could not reach the server.'); setLoading(false); return; }
++    // 404 keeps the page's own "not found"; anything else is a failure to load, which is not the same thing.
++    if (!res.ok) { if (res.status !== 404) setLoadError(`The server answered ${res.status}.`); setLoading(false); return; }
+     const data = await res.json();
+     setProject(data);
+     setEditedScreens(data.screens ?? []);
+@@ -221,7 +229,9 @@ export default function VideoProjectPage() {
+     });
+     if (!hasActiveTasks && !hasActiveGens) return;
+ 
+-    const timer = setTimeout(async () => {
++    let timer: ReturnType<typeof setTimeout>;
++    const tick = async () => {
++      if (document.hidden) { timer = setTimeout(tick, 4000); return; }       // nothing is being looked at; the worker carries on regardless
+       if (hasActiveGens) {
+         // Full refresh: gen status lives on the project response.
+         const [tasksRes, projectRes] = await Promise.all([
+@@ -268,7 +278,8 @@ export default function VideoProjectPage() {
+           }
+         }
+       }
+-    }, 4000);
++    };
++    timer = setTimeout(tick, 4000);
+     return () => clearTimeout(timer);
+   }, [promptTasks, project, id]);
+ 
+@@ -438,6 +449,14 @@ export default function VideoProjectPage() {
+     );
+   }
+ 
++  if (!project && loadError) {
++    return (
++      <AppShell>
++        <LoadError message={loadError} onRetry={() => { setLoading(true); void load(); }} />
++      </AppShell>
++    );
++  }
++
+   if (!project) {
+     return (
+       <AppShell>
+diff --git a/src/app/video-projects/[id]/review/page.tsx b/src/app/video-projects/[id]/review/page.tsx
+index ba450ba..8227f2b 100644
+--- a/src/app/video-projects/[id]/review/page.tsx
++++ b/src/app/video-projects/[id]/review/page.tsx
+@@ -1,5 +1,8 @@
+ 'use client';
+ 
++import LoadError from '@/components/LoadError';
++import { fetchJson } from '@/lib/client/fetch-json';
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { workflowSteps } from '@/lib/steps';
+ import { useEffect, useRef, useState } from 'react';
+ import { useParams, useSearchParams } from 'next/navigation';
+@@ -53,7 +56,8 @@ export default function ReviewPage() {
+   const [duration, setDuration] = useState(0);
+   const [isPlaying, setIsPlaying] = useState(false);
+   const videoRef = useRef<HTMLVideoElement>(null);
+-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
++  const [loadError, setLoadError] = useState('');
++  const [attempt, setAttempt] = useState(0);
+ 
+   async function fetchSignedUrl(compilationId: string) {
+     const res = await fetch(`/api/v1/video-projects/${id}/compilations/${compilationId}/video`);
+@@ -80,23 +84,18 @@ export default function ReviewPage() {
+     setSignedUrl(null);
+     setCurrentTime(0);
+     setIsPlaying(false);
+-    fetch(`/api/v1/video-projects/${id}`)
+-      .then((r) => r.ok ? r.json() : null)
+-      .then((d) => { if (d) setProject(d); })
+-      .catch(() => {});
+-    loadCompilation();
+-  }, [id, cid]);
++    setLoadError('');
++    fetchJson<NonNullable<typeof project>>(`/api/v1/video-projects/${id}`)
++      .then((d) => setProject(d))
++      .catch((err) => setLoadError((err as Error).message));
++    loadCompilation().catch((err) => setLoadError((err as Error).message));
++  }, [id, cid, attempt]);
+ 
+   useEffect(() => {
+     if (!compilation) return;
+     if (compilation.status === 'pending' || compilation.status === 'processing') {
+-      pollRef.current = setInterval(async () => {
+-        await loadCompilation();
+-      }, 5000);
++      return visibleInterval(() => loadCompilation(), 5000);
+     }
+-    return () => {
+-      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+-    };
+   }, [compilation?.status]);
+ 
+   const tones = ['#E8E3D8', '#D8E3E8', '#E3D8E8', '#D8E8E3', '#E8DDD8', '#E3E8D8'];
+@@ -116,6 +115,14 @@ export default function ReviewPage() {
+     else { v.pause(); setIsPlaying(false); }
+   }
+ 
++  if (!project && cid && loadError) {
++    return (
++      <AppShell>
++        <LoadError message={loadError} onRetry={() => setAttempt((n) => n + 1)} />
++      </AppShell>
++    );
++  }
++
+   if (!project || !cid) {
+     return (
+       <AppShell>
+diff --git a/src/app/video-projects/[id]/screens/[n]/page.tsx b/src/app/video-projects/[id]/screens/[n]/page.tsx
+index 3146037..dea54a8 100644
+--- a/src/app/video-projects/[id]/screens/[n]/page.tsx
++++ b/src/app/video-projects/[id]/screens/[n]/page.tsx
+@@ -1,5 +1,6 @@
+ 'use client';
+ 
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { workflowSteps } from '@/lib/steps';
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { useParams, useRouter, useSearchParams } from 'next/navigation';
+@@ -132,7 +133,6 @@ export default function ScreenPage() {
+   const [displayGenId, setDisplayGenId] = useState<number | null>(null);
+   const [generatingAll, setGeneratingAll] = useState(false);
+   const [selectedDuration, setSelectedDuration] = useState<number | null>(null);
+-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+   const pendingFetchesRef = useRef<Set<number>>(new Set());
+ 
+   function isProjectScopeFeedback(text: string): boolean {
+@@ -185,7 +185,7 @@ export default function ScreenPage() {
+       (g) => g.generation.status === 'pending' || g.generation.status === 'processing' || g.generation.status === 'queued',
+     );
+     if (hasPending) {
+-      pollRef.current = setInterval(async () => {
++      const stop = visibleInterval(async () => {
+         const res = await fetch(`/api/v1/video-projects/${id}/screens/${n}/scene-data`);
+         if (!res.ok) return;
+         const { promptHistory: hist, generations: gens } = await res.json() as {
+@@ -197,14 +197,13 @@ export default function ScreenPage() {
+         const stillPending = gens.some(
+           (g) => g.generation.status === 'pending' || g.generation.status === 'processing' || g.generation.status === 'queued',
+         );
+-        if (!stillPending && pollRef.current) {
+-          clearInterval(pollRef.current);
+-          pollRef.current = null;
++        if (!stillPending) {
++          stop();
+           void refreshProject();
+         }
+       }, 5000);
++      return stop;
+     }
+-    return () => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; } };
+   }, [generations.map((g) => `${g.generation.id}:${g.generation.status}`).join(',')]);
+ 
+   // Auto-fetch signed URL for display generation
+@@ -337,8 +336,7 @@ export default function ScreenPage() {
+   const anyWriting = project?.screens.some((s) => s.creationState === 'generating') ?? false;
+   useEffect(() => {
+     if (!anyWriting) return;
+-    const timer = setInterval(() => { void refreshProject(); }, 4000);
+-    return () => clearInterval(timer);
++    return visibleInterval(() => refreshProject(), 4000);
+   }, [anyWriting, refreshProject]);
+ 
+   // Retry on a failed or interrupted scene: finishes that same scene from its saved text, never adds another.
+diff --git a/src/app/video-projects/[id]/screens/layout.tsx b/src/app/video-projects/[id]/screens/layout.tsx
+index 3c899c4..bbc1137 100644
+--- a/src/app/video-projects/[id]/screens/layout.tsx
++++ b/src/app/video-projects/[id]/screens/layout.tsx
+@@ -1,5 +1,8 @@
+ 'use client';
+ 
++import LoadError from '@/components/LoadError';
++import AppShell from '@/components/AppShell';
++import { fetchJson } from '@/lib/client/fetch-json';
+ import { useCallback, useEffect, useState } from 'react';
+ import { useParams } from 'next/navigation';
+ import { ProjectContext } from '@/contexts/ProjectContext';
+@@ -9,18 +12,22 @@ export default function ScreensLayout({ children }: { children: React.ReactNode
+   const { id } = useParams<{ id: string }>();
+   const [project, setProject] = useState<VideoProject | null>(null);
+ 
++  const [loadError, setLoadError] = useState('');
+   const refreshProject = useCallback(async () => {
+     if (!id) return;
+-    const res = await fetch(`/api/v1/video-projects/${id}`);
+-    if (!res.ok) return;
+-    setProject(await res.json() as VideoProject);
++    try {
++      setProject(await fetchJson<VideoProject>(`/api/v1/video-projects/${id}`));
++      setLoadError('');
++    } catch (err) {
++      setLoadError((err as Error).message);          // only shown when there is nothing to show; a failed refresh keeps the last good data
++    }
+   }, [id]);
+ 
+   useEffect(() => { void refreshProject(); }, [refreshProject]);
+ 
+   return (
+     <ProjectContext.Provider value={{ project, refreshProject }}>
+-      {children}
++      {!project && loadError ? <AppShell><LoadError message={loadError} onRetry={() => { setLoadError(''); void refreshProject(); }} /></AppShell> : children}
+     </ProjectContext.Provider>
+   );
+ }
+diff --git a/src/components/character/useCharacterProduction.ts b/src/components/character/useCharacterProduction.ts
+index ae88bfb..a66c73c 100644
+--- a/src/components/character/useCharacterProduction.ts
++++ b/src/components/character/useCharacterProduction.ts
+@@ -1,5 +1,6 @@
+ 'use client';
+ 
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { api, post, type CompItem, type Composition } from '@/components/composition/types';
+ 
+@@ -50,7 +51,7 @@ export function useCharacterProduction(projectId: string) {
+   useEffect(() => { void load(); }, [load]);
+ 
+   const active = rows.some((r) => starting.has(r.key) || r.item?.imageStatus === 'generating' || ['queued', 'submitting', 'processing'].includes(r.item?.clipStatus ?? ''));
+-  useEffect(() => { if (!active) return; const t = setInterval(() => void load(), 4000); return () => clearInterval(t); }, [active, load]);
++  useEffect(() => { if (!active) return; return visibleInterval(() => load(), 4000); }, [active, load]);
+ 
+   const run = useCallback(async (key: string, fn: () => Promise<{ ok: boolean; data: { error?: string } }>) => {
+     setBusy(key); setError('');
+diff --git a/src/components/studio/ProjectFlow.tsx b/src/components/studio/ProjectFlow.tsx
+index 9109f0a..3046178 100644
+--- a/src/components/studio/ProjectFlow.tsx
++++ b/src/components/studio/ProjectFlow.tsx
+@@ -4,6 +4,7 @@
+  * Character B-roll Studio project flow, as supplied: Setup, Script, Select, Generate, Review. Markup and styles are copied from the
+  * prototype (Character B-roll Studio.dc.html); the prototype's mock data is replaced by the real Studio APIs.
+  */
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { useRouter } from 'next/navigation';
+ import AppShell from '@/components/AppShell';
+@@ -101,7 +102,7 @@ export default function ProjectFlow({ projectId: initialId }: { projectId: numbe
+   // Whether generation can run changes when a worker starts, stops or is reconfigured, so it is checked again every 30 seconds.
+   useEffect(() => {
+     const load = () => { api<{ generation: GenerationConfig }>('/api/v1/studio/config').then((r) => setGeneration(r.generation)).catch(() => {}); };
+-    load(); const t = setInterval(load, 30_000); return () => clearInterval(t);
++    load(); return visibleInterval(load, 30_000);
+   }, []);
+ 
+   // Every pack and every image of every pack (Select shows them all; none is hidden until a pack is chosen).
+@@ -129,8 +130,7 @@ export default function ProjectFlow({ projectId: initialId }: { projectId: numbe
+   const running = batches.some((b) => isActiveBatch(b.summary));
+   useEffect(() => {
+     if (!running || !projectId) return;
+-    const t = setInterval(() => { void reloadBatches(projectId).catch(() => {}); }, 3000);
+-    return () => clearInterval(t);
++    return visibleInterval(() => reloadBatches(projectId), 3000);
+   }, [running, projectId, reloadBatches]);
+   useEffect(() => { if ((step === 3 || step === 4) && projectId) void reloadBatches(projectId).catch((e) => setError((e as Error).message)); }, [step, projectId, reloadBatches]);
+ 
+diff --git a/src/components/studio/RepositoryView.tsx b/src/components/studio/RepositoryView.tsx
+index 4092e19..6c29aa2 100644
+--- a/src/components/studio/RepositoryView.tsx
++++ b/src/components/studio/RepositoryView.tsx
+@@ -4,6 +4,7 @@
+  * Studio > Repository, as supplied: the pack overview (cards), the pack detail (pack list, image grid, image panel), the bulk upload
+  * progress card and the New Scene Pack dialog. Markup and styles come from the prototype; data comes from the real Studio APIs.
+  */
++import { visibleInterval } from '@/lib/client/visible-interval';
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { useRouter } from 'next/navigation';
+ import AppShell from '@/components/AppShell';
+@@ -71,12 +72,11 @@ export default function RepositoryView() {
+   const waitingKey = waiting.join(',');
+   useEffect(() => {
+     if (!waiting.length) return;
+-    const t = setInterval(async () => {
++    return visibleInterval(async () => {
+       const fresh = await Promise.all(waiting.slice(0, 20).map((id) => api<{ asset: StudioAsset }>(`/api/v1/studio/assets/${id}`).then((r) => r.asset).catch(() => null)));
+       setAssets((cur) => cur.map((a) => fresh.find((f) => f && f.id === a.id) ?? a));
+       void loadPacks().catch(() => {});
+     }, 5000);
+-    return () => clearInterval(t);
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [waitingKey, loadPacks]);
+ 
+diff --git a/src/lib/studio/client.ts b/src/lib/studio/client.ts
+index debb3b9..b7858bb 100644
+--- a/src/lib/studio/client.ts
++++ b/src/lib/studio/client.ts
+@@ -30,6 +30,8 @@ export class ApiError extends Error {
+ 
+ export async function api<T>(url: string, init?: { method?: string; body?: unknown }): Promise<T> {
+   const res = await fetch(url, {
++    // Reads give up after 30 s so a screen cannot wait for ever. Writes are left to finish: abandoning one does not undo it.
++    ...((init?.method ?? 'GET') === 'GET' ? { signal: AbortSignal.timeout(30_000) } : {}),
+     method: init?.method ?? 'GET',
+     ...(init?.body !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(init.body) } : {}),
+   });

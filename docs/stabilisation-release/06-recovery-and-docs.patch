@@ -1,0 +1,200 @@
+diff --git a/docs/stabilisation-recovery-checklist.md b/docs/stabilisation-recovery-checklist.md
+new file mode 100644
+index 0000000..d174a69
+--- /dev/null
++++ b/docs/stabilisation-recovery-checklist.md
+@@ -0,0 +1,38 @@
++# Before running `stabilisation-recovery.sql`: prove each file exists
++
++A `video_storage_path` in the database and a row in `storage_objects` are records, not proof. Check the object itself.
++
++## 1. Get the keys (read only)
++
++```sql
++SELECT g.id, g.video_storage_path AS key,
++       coalesce(r.provider, 'supabase') AS registry_says,
++       r.size_bytes AS registered_size,
++       (o.name IS NOT NULL) AS supabase_has_object,
++       (o.metadata->>'size')::bigint AS supabase_size
++FROM video_generations g
++LEFT JOIN storage_objects r ON r.bucket = 'videos' AND r.key = g.video_storage_path
++LEFT JOIN storage.objects o ON o.bucket_id = 'videos' AND o.name = g.video_storage_path
++WHERE g.id = ANY (ARRAY[91,137,193,226,228,244,248,250,251,306,330,356,358, 258,261,352])
++ORDER BY g.id;
++```
++
++As of 26 November: 91, 137, 193, 226, 228 are registered in R2 **and** present in Supabase; 244, 248, 250, 251, 258, 261, 306, 330 are R2 only; 352, 356, 358 are Supabase only. Re-run before relying on this.
++
++## 2. Check the object
++
++- **R2** (registry_says = r2): Cloudflare dashboard → R2 → videos bucket → search the key; or, with read credentials:
++  `aws s3api head-object --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com --bucket <R2_BUCKET_VIDEOS> --key '<key>'`
++- **Supabase**: Dashboard → Storage → `videos` → the `screen-<n>/` folder.
++
++For each id record: found (yes/no), size in bytes (not zero; matches the registered size where there is one), and **it plays** (open it).
++If R2 cannot be reached because of the current R2 problem, wait; do not assume.
++
++## 3. Decide
++
++- Found and plays → keep the id in the list.
++- Missing, empty or unplayable → remove the id from the SQL list. Leave that row as failed.
++
++## 4. After running
++
++Open two repaired scenes in the app: the take appears and plays. Approvals are unchanged.
+diff --git a/docs/stabilisation-recovery.sql b/docs/stabilisation-recovery.sql
+new file mode 100644
+index 0000000..e68d29b
+--- /dev/null
++++ b/docs/stabilisation-recovery.sql
+@@ -0,0 +1,86 @@
++-- Soma data recovery: generations recorded as failed although their video was stored (the polling race).
++-- DO NOT RUN WITHOUT APPROVAL. Prepared 27 November 2026. Nothing here has been executed against production.
++--
++-- Run ONLY after: (1) the generation release is live on the worker (so the race cannot create more), and
++-- (2) every file has been confirmed to exist with docs/stabilisation-recovery-checklist.md. A stored path is not proof of a file.
++--
++-- What it changes: video_generations.status 'failed' -> 'completed', clears error_message and claimed_at, sets updated_at.
++-- What it never touches: scenes, approvals, files, compilations, projects.
++--
++-- Safeguards: exact id list; every row must still be failed with that exact message, a stored path and a media id; if the number of rows that
++-- qualify, or the number updated, is not exactly the length of the list, an error is raised and NOTHING is changed. Running it again after a
++-- successful run changes nothing and says so.
++--
++-- If the checklist shows a file is missing, REMOVE THAT ID from the list(s) below; the expected count follows the list.
++
++-- ═════════════ STEP 1: PREVIEW (read only). Expect 13 rows in group A and 3 in group B, all with state 'eligible'. ═════════════
++SELECT CASE WHEN g.id = ANY (ARRAY[258,261,352]) THEN 'B: deleted scene' ELSE 'A: existing scene' END AS grp,
++       g.id AS generation, s.video_project_id AS project, s.screen_number AS scene, g.video_screen_id,
++       g.status, g.error_message, g.video_storage_path, (g.media_generation_id IS NOT NULL) AS has_media_id,
++       CASE WHEN g.status = 'failed' AND g.video_storage_path IS NOT NULL AND g.media_generation_id IS NOT NULL
++                 AND g.error_message = 'Video completed but URL was not returned by provider' THEN 'eligible'
++            WHEN g.status = 'completed' AND g.error_message IS NULL THEN 'already repaired'
++            ELSE 'UNEXPECTED: do not run' END AS state
++FROM video_generations g JOIN video_screens s ON s.id = g.video_screen_id
++WHERE g.id = ANY (ARRAY[91,137,193,226,228,244,248,250,251,306,330,356,358, 258,261,352])
++ORDER BY grp, g.id;
++
++-- ═════════════ STEP 2: GROUP A, 13 generations on scenes that still exist. ═════════════
++BEGIN;
++DO $$
++DECLARE
++  targets  CONSTANT int[] := ARRAY[91,137,193,226,228,244,248,250,251,306,330,356,358];
++  expected CONSTANT int := array_length(targets, 1);
++  eligible int; repaired int; changed int;
++BEGIN
++  SELECT count(*) INTO eligible FROM video_generations
++   WHERE id = ANY (targets) AND status = 'failed' AND video_storage_path IS NOT NULL AND media_generation_id IS NOT NULL
++     AND error_message = 'Video completed but URL was not returned by provider';
++  SELECT count(*) INTO repaired FROM video_generations WHERE id = ANY (targets) AND status = 'completed' AND error_message IS NULL;
++  IF eligible = 0 AND repaired = expected THEN
++    RAISE NOTICE 'Group A: already repaired, nothing to do.';
++    RETURN;
++  END IF;
++  IF eligible <> expected THEN
++    RAISE EXCEPTION 'Group A: expected % eligible rows, found % (% already repaired). Nothing changed.', expected, eligible, repaired;
++  END IF;
++  UPDATE video_generations SET status = 'completed', error_message = NULL, claimed_at = NULL, updated_at = (extract(epoch from now()) * 1000)::bigint
++   WHERE id = ANY (targets) AND status = 'failed' AND video_storage_path IS NOT NULL AND media_generation_id IS NOT NULL
++     AND error_message = 'Video completed but URL was not returned by provider';
++  GET DIAGNOSTICS changed = ROW_COUNT;
++  IF changed <> expected THEN
++    RAISE EXCEPTION 'Group A: updated % rows, expected %. Rolled back.', changed, expected;
++  END IF;
++  RAISE NOTICE 'Group A: % rows repaired.', changed;
++END $$;
++COMMIT;   -- after an error PostgreSQL turns this into ROLLBACK by itself
++
++-- ═════════════ STEP 3 (OPTIONAL): GROUP B, 3 generations on DELETED scenes. They are not visible unless the scene is restored. ═════════════
++BEGIN;
++DO $$
++DECLARE
++  targets  CONSTANT int[] := ARRAY[258,261,352];
++  expected CONSTANT int := array_length(targets, 1);
++  eligible int; repaired int; changed int;
++BEGIN
++  SELECT count(*) INTO eligible FROM video_generations
++   WHERE id = ANY (targets) AND status = 'failed' AND video_storage_path IS NOT NULL AND media_generation_id IS NOT NULL
++     AND error_message = 'Video completed but URL was not returned by provider';
++  SELECT count(*) INTO repaired FROM video_generations WHERE id = ANY (targets) AND status = 'completed' AND error_message IS NULL;
++  IF eligible = 0 AND repaired = expected THEN
++    RAISE NOTICE 'Group B: already repaired, nothing to do.';
++    RETURN;
++  END IF;
++  IF eligible <> expected THEN
++    RAISE EXCEPTION 'Group B: expected % eligible rows, found % (% already repaired). Nothing changed.', expected, eligible, repaired;
++  END IF;
++  UPDATE video_generations SET status = 'completed', error_message = NULL, claimed_at = NULL, updated_at = (extract(epoch from now()) * 1000)::bigint
++   WHERE id = ANY (targets) AND status = 'failed' AND video_storage_path IS NOT NULL AND media_generation_id IS NOT NULL
++     AND error_message = 'Video completed but URL was not returned by provider';
++  GET DIAGNOSTICS changed = ROW_COUNT;
++  IF changed <> expected THEN
++    RAISE EXCEPTION 'Group B: updated % rows, expected %. Rolled back.', changed, expected;
++  END IF;
++  RAISE NOTICE 'Group B: % rows repaired.', changed;
++END $$;
++COMMIT;
+diff --git a/src/__tests__/recovery-sql.integration.test.ts b/src/__tests__/recovery-sql.integration.test.ts
+new file mode 100644
+index 0000000..c10de4b
+--- /dev/null
++++ b/src/__tests__/recovery-sql.integration.test.ts
+@@ -0,0 +1,58 @@
++/** The production recovery script, run as written against a throwaway database: all-or-nothing, exact count, safe to repeat. */
++import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import { PGlite } from '@electric-sql/pglite';
++import { migrate } from './helpers/studio-fakes';
++
++const sql = fs.readFileSync(path.join(__dirname, '../../docs/stabilisation-recovery.sql'), 'utf8');
++const A = [91, 137, 193, 226, 228, 244, 248, 250, 251, 306, 330, 356, 358];
++const B = [258, 261, 352];
++const part = (from: string, to?: string) => sql.slice(sql.indexOf(from), to ? sql.indexOf(to) : undefined);
++const preview = part('SELECT CASE', '-- ═════════════ STEP 2');
++const groupA = part('BEGIN;', '-- ═════════════ STEP 3');
++const groupB = sql.slice(sql.lastIndexOf('BEGIN;'));
++
++let pg: PGlite;
++beforeAll(async () => { pg = new PGlite(); await migrate(pg); }, 120_000);
++afterAll(async () => { await pg.close(); });
++beforeEach(async () => {
++  await pg.exec('truncate video_projects restart identity cascade');
++  await pg.exec(`insert into video_projects (user_id, name, base_image_path, original_script, created_at, updated_at) values ('00000000-0000-4000-8000-000000000001','p','x','s',1,1);
++    insert into video_screens (video_project_id, screen_number, dialogue, position, created_at, updated_at) values (1,1,'d',1,1,1);
++    insert into screen_prompt_versions (video_screen_id, version, prompt_text, source, created_at) values (1,1,'p','manual',1);`);
++  for (const id of [...A, ...B, 999]) await pg.exec(`insert into video_generations (id, video_screen_id, prompt_version_id, status, error_message, video_storage_path, media_generation_id, created_at, updated_at) values (${id},1,1,'failed','Video completed but URL was not returned by provider','k-${id}.mp4','m',1,1)`);
++  await pg.exec('update video_screens set approved_generation_id = 999');
++});
++const statuses = async (ids: number[]) => (await pg.query(`select status from video_generations where id in (${ids.join(',')})`)).rows.map((r) => (r as { status: string }).status);
++const run = async (script: string) => { try { await pg.exec(script); return null; } catch (e) { await pg.exec('rollback').catch(() => {}); return (e as Error).message; } };
++
++describe('stabilisation-recovery.sql', () => {
++  it('previews exactly the 16 targets in two groups without changing them', async () => {
++    const rows = (await pg.query(preview)).rows as Array<{ grp: string; state: string }>;
++    expect(rows).toHaveLength(16);
++    expect(rows.filter((r) => r.grp.startsWith('A'))).toHaveLength(13);
++    expect(rows.every((r) => r.state === 'eligible')).toBe(true);
++    expect(await statuses(A)).toEqual(Array(13).fill('failed'));
++  });
++  it('repairs only its group, nothing else, and a second run is a no-op', async () => {
++    expect(await run(groupA)).toBeNull();
++    expect(await statuses(A)).toEqual(Array(13).fill('completed'));
++    expect(await statuses([...B, 999])).toEqual(Array(4).fill('failed'));
++    const stamp = async () => (await pg.query('select updated_at from video_generations where id = 91')).rows[0];
++    const first = await stamp();
++    expect(await run(groupA)).toBeNull();
++    expect(await stamp()).toEqual(first);
++    expect(await run(groupB)).toBeNull();
++    expect(await statuses(B)).toEqual(Array(3).fill('completed'));
++    expect((await pg.query('select approved_generation_id from video_screens')).rows[0]).toEqual({ approved_generation_id: 999 });
++  });
++  it('changes NOTHING if even one target no longer qualifies', async () => {
++    await pg.exec("update video_generations set video_storage_path = null where id = 330");
++    expect(await run(groupA)).toMatch(/expected 13 eligible rows, found 12/);
++    expect(await statuses(A)).toEqual(Array(13).fill('failed'));
++    await pg.exec("delete from video_generations where id = 352");
++    expect(await run(groupB)).toMatch(/expected 3 eligible rows, found 2/);
++    expect(await statuses([258, 261])).toEqual(['failed', 'failed']);
++  });
++});

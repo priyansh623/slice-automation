@@ -12,6 +12,7 @@
  * Run: npm run phase0:mcp-full
  */
 
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import https from "https";
 import http from "http";
 import crypto from "crypto";

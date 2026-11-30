@@ -48,9 +48,10 @@ export async function GET(
 
   // Proxy-stream from storage so the browser sees a same-origin response
   // and Content-Disposition: attachment triggers a real file-save dialog.
-  const upstream = await fetch(signedUrl);
-  if (!upstream.ok || !upstream.body) {
-    return NextResponse.json({ error: 'Failed to fetch video from storage' }, { status: 502 });
+  // A failure here changes nothing: the same stored file is simply requested again (nothing is recompiled).
+  const upstream = await fetch(signedUrl).catch((err) => { console.error('[compilation download] storage fetch failed:', (err as Error).message); return null; });
+  if (!upstream?.ok || !upstream.body) {
+    return NextResponse.json({ error: 'Failed to fetch video from storage. Please try the download again.' }, { status: 502 });
   }
 
   return new Response(upstream.body, {

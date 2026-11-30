@@ -18,6 +18,7 @@
  *          --only IMG-001,IMG-002   --json (machine-readable report)
  * The database is whichever DATABASE_URL points at; the command prints its host before it does anything that writes.
  */
+import '../../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ImportManifest, ImportState, StateStore } from '../../src/lib/studio/import/manifest';

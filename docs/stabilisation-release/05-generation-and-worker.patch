@@ -1,0 +1,1683 @@
+diff --git a/src/__tests__/stability-deleted.integration.test.ts b/src/__tests__/stability-deleted.integration.test.ts
+new file mode 100644
+index 0000000..69eddb0
+--- /dev/null
++++ b/src/__tests__/stability-deleted.integration.test.ts
+@@ -0,0 +1,225 @@
++/**
++ * A deleted project cannot be changed by anything: not by an already-open tab (every mutating project route), not by the Studio, and not by the
++ * workers. Restoring brings everything back. Plus: the admin screen can tell "deleted" from "archived", and the worker's shutdown and stuck-work
++ * reporting. In-memory Postgres built from the real migrations.
++ */
++import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
++import * as fs from 'node:fs';
++import * as path from 'node:path';
++import { PGlite } from '@electric-sql/pglite';
++import { drizzle, type PgliteDatabase } from 'drizzle-orm/pglite';
++import { eq } from 'drizzle-orm';
++import { NextRequest } from 'next/server';
++import * as schema from '@/db/schema.pg';
++import { migrate } from './helpers/studio-fakes';
++
++const USER = '00000000-0000-4000-8000-0000000000a1';
++const holder = vi.hoisted(() => ({ db: undefined as unknown, claude: 0, submit: (async () => ({ jobId: 'j' })) as () => Promise<unknown> }));
++vi.mock('@supabase/supabase-js', () => ({ createClient: () => ({ auth: { admin: { listUsers: async () => ({ data: { users: [] }, error: null }) } } }) }));
++vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder.db as Record<string | symbol, unknown>; const v = real[prop]; return typeof v === 'function' ? v.bind(real) : v; } }) }));
++vi.mock('@/lib/supabase/server', () => ({
++  createClient: async () => ({ auth: { getUser: async () => ({ data: { user: { id: '00000000-0000-4000-8000-0000000000a1' } } }) } }),
++  createServiceClient: () => ({ auth: { admin: { listUsers: async () => ({ data: { users: [] }, error: null }) } } }),
++}));
++vi.mock('@/services/anthropic', async (orig) => ({ ...(await orig<typeof import('@/services/anthropic')>()), callClaude: async () => { holder.claude++; throw new Error('must not be called for a deleted project'); } }));
++vi.mock('@/providers/useapi/provider', async (orig) => ({ ...(await orig<typeof import('@/providers/useapi/provider')>()), useapiProvider: { uploadReferenceImage: async () => ({ mediaGenerationId: 'r' }), submitGeneration: () => holder.submit(), pollJob: async () => ({ status: 'started' }), downloadVideo: async () => ({ tempPath: '/dev/null' }) } }));
++
++import { softDeleteProject, PROJECT_DELETED_MESSAGE, isStudioProjectOfDeletedVideo } from '@/lib/project-deletion';
++import { POST as adminArchive, DELETE as adminRestore } from '@/app/api/v1/admin/projects/[id]/archive/route';
++import { GET as dashboard } from '@/app/api/v1/admin/dashboard/route';
++import { claimQueuedJobs } from '@/lib/studio/generation';
++import { getProject as getStudioProject } from '@/lib/studio/projects';
++import { retryJob } from '@/lib/studio/batches';
++import { processPromptTasks, processQueuedGenerations, startQueuedSubmissions, drainSubmissions, resumeSubmissionsForTests, reportStuckWork } from '@/worker/index';
++import { processPendingCompilation } from '@/worker/compilation';
++import { UseapiGoogleFlowProvider } from '@/providers/useapi/provider';
++
++let pg: PGlite; let db: PgliteDatabase<typeof schema>;
++const OVERLAYS = process.env.BROLL_OVERLAYS_ENABLED;
++beforeAll(async () => { process.env.BROLL_OVERLAYS_ENABLED = 'true'; pg = new PGlite(); await migrate(pg); db = drizzle(pg, { schema }); holder.db = db; }, 120_000);
++afterAll(async () => { process.env.BROLL_OVERLAYS_ENABLED = OVERLAYS; await pg.close(); });
++beforeEach(async () => { holder.claude = 0; holder.submit = async () => ({ jobId: 'j' }); resumeSubmissionsForTests(); await pg.exec('truncate video_projects, studio_projects, studio_assets, studio_packs restart identity cascade'); });
++
++async function project() {
++  const now = Date.now();
++  const [p] = await db.insert(schema.videoProjects).values({ userId: USER, name: 'p', baseImagePath: 'x.png', baseImageMediaId: 'r', originalScript: 's', creativeBrief: '{}', createdAt: now, updatedAt: now }).returning();
++  const [s] = await db.insert(schema.videoScreens).values({ videoProjectId: p.id, screenNumber: 1, dialogue: 'd', position: 1, createdAt: now, updatedAt: now }).returning();
++  const [v] = await db.insert(schema.screenPromptVersions).values({ videoScreenId: s.id, version: 1, promptText: 'p', source: 'manual', createdAt: now }).returning();
++  const [g] = await db.insert(schema.videoGenerations).values({ videoScreenId: s.id, promptVersionId: v.id, status: 'completed', videoStoragePath: 'a.mp4', mediaGenerationId: 'm', createdAt: now, updatedAt: now }).returning();
++  await db.update(schema.videoScreens).set({ approvedGenerationId: g.id }).where(eq(schema.videoScreens.id, s.id));
++  return { p, s, v, g };
++}
++const snapshot = async () => JSON.stringify(await Promise.all(['video_projects', 'video_screens', 'screen_prompt_versions', 'video_generations', 'video_compilations', 'prompt_generation_tasks', 'video_overlays', 'character_broll_items', 'generation_feedback', 'project_testers'].map(async (t) => (await pg.query(`select * from ${t} order by id`)).rows)));
++
++// Every route file under video-projects/[id] that can change something, with how to call it.
++const ROOT = path.join(__dirname, '../app/api/v1/video-projects/[id]');
++type Ids = { screenId: number; promptVersionId: number; generationId: number };
++const CALLS: Record<string, (ids: Ids) => { method: string; body?: unknown; params?: Record<string, string> }[]> = {
++  'route.ts': () => [{ method: 'DELETE' }],
++  'analyze/route.ts': () => [{ method: 'POST' }],
++  'approve-breakdown/route.ts': () => [{ method: 'POST' }],
++  'breakdown/route.ts': () => [{ method: 'PUT', body: { screens: [{ screenNumber: 1, dialogue: 'changed' }] } }],
++  'brief/route.ts': () => [{ method: 'PUT', body: { tone: 'changed' } }],
++  'broll-selection/route.ts': () => [{ method: 'PUT', body: { choice: 'none' } }],
++  'broll-selection/character-remove/route.ts': () => [{ method: 'POST', body: { rowKey: 'x' } }],
++  'broll-selection/character-start/route.ts': () => [{ method: 'POST', body: {} }],
++  'broll-selection/recommendations/route.ts': () => [{ method: 'POST', body: {} }],
++  'character-broll/[cid]/[action]/route.ts': () => [{ method: 'POST', body: {}, params: { cid: '1', action: 'approve-image' } }],
++  'compilations/route.ts': (i) => [{ method: 'POST', body: { scenes: [{ videoScreenId: i.screenId, videoGenerationId: i.generationId }] } }],
++  'generate-all-prompts/route.ts': () => [{ method: 'POST' }],
++  'generate-all/route.ts': () => [{ method: 'POST' }],
++  'overlays/route.ts': () => [{ method: 'POST', body: {} }],
++  'overlays/populate/route.ts': () => [{ method: 'POST' }],
++  'overlays/[oid]/route.ts': () => [{ method: 'PATCH', body: {}, params: { oid: '1' } }, { method: 'DELETE', params: { oid: '1' } }],
++  'overlays/[oid]/retry/route.ts': () => [{ method: 'POST', params: { oid: '1' } }],
++  'screens/route.ts': () => [{ method: 'POST', body: { dialogue: 'new scene' } }],
++  'screens/restore/route.ts': (i) => [{ method: 'POST', body: { screenId: i.screenId } }],
++  'screens/retry/route.ts': (i) => [{ method: 'POST', body: { screenId: i.screenId } }],
++  'screens/[n]/route.ts': (i) => [{ method: 'DELETE', params: { n: '1' }, body: { screenId: i.screenId } }],
++  'screens/[n]/approve/route.ts': (i) => [{ method: 'POST', params: { n: '1' }, body: { generationId: i.generationId } }],
++  'screens/[n]/unapprove/route.ts': () => [{ method: 'POST', params: { n: '1' } }],
++  'screens/[n]/generate/route.ts': (i) => [{ method: 'POST', params: { n: '1' }, body: { promptVersionId: i.promptVersionId } }],
++  'screens/[n]/prompt/route.ts': () => [{ method: 'POST', params: { n: '1' }, body: { nlFeedback: 'x' } }, { method: 'PUT', params: { n: '1' }, body: { promptText: 'changed by an old tab' } }],
++  'testers/route.ts': () => [{ method: 'POST', body: { userId: USER } }],
++};
++
++function mutatingRoutes(dir = ROOT, prefix = ''): string[] {
++  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
++    if (e.isDirectory()) return mutatingRoutes(path.join(dir, e.name), `${prefix}${e.name}/`);
++    if (e.name !== 'route.ts') return [];
++    return /export\s+(async function|const)\s+(POST|PUT|PATCH|DELETE)\b/.test(fs.readFileSync(path.join(dir, e.name), 'utf8')) ? [`${prefix}route.ts`] : [];
++  });
++}
++
++describe('an already-open tab cannot change a deleted project', () => {
++  it('this test knows every mutating project route (a new one must be added here, with its guard)', () => {
++    expect(mutatingRoutes().sort()).toEqual(Object.keys(CALLS).sort());
++  });
++
++  for (const route of Object.keys(CALLS)) {
++    it(`${route} refuses with 404 and changes nothing`, async () => {
++      const x = await project();
++      await softDeleteProject(x.p.id);
++      const before = await snapshot();
++      const mod = (await import(/* @vite-ignore */ `../app/api/v1/video-projects/[id]/${route.replace(/\.ts$/, '')}`)) as Record<string, (r: NextRequest, c: unknown) => Promise<Response>>;
++      for (const c of CALLS[route]({ screenId: x.s.id, promptVersionId: x.v.id, generationId: x.g.id })) {
++        const req = new NextRequest('http://x/api?screenId=' + x.s.id, { method: c.method, ...(c.body ? { body: JSON.stringify(c.body), headers: { 'content-type': 'application/json' } } : {}) });
++        const res = await mod[c.method](req, { params: Promise.resolve({ id: String(x.p.id), ...c.params }) });
++        expect(res.status, `${c.method} ${route}`).toBe(404);
++      }
++      expect(await snapshot()).toBe(before);
++      expect(holder.claude).toBe(0);
++    });
++  }
++
++  it('feedback on a deleted project\'s video is refused too', async () => {
++    const x = await project();
++    await softDeleteProject(x.p.id);
++    const { POST } = await import('@/app/api/v1/generation-feedback/route');
++    const res = await POST(new NextRequest('http://x', { method: 'POST', body: JSON.stringify({ videoGenerationId: x.g.id, overallQuality: 5 }) }));
++    expect(res.status).toBe(404);
++  });
++});
++
++describe('the Studio and the workers start nothing for a deleted project', () => {
++  async function withStudioJob() {
++    const x = await project();
++    await pg.exec(`insert into studio_projects (name, video_project_id, created_by, created_at, updated_at) values ('s', ${x.p.id}, '${USER}', 1, 1)`);
++    await pg.exec(`insert into studio_packs (name, created_by, created_at, updated_at) values ('pk', '${USER}', 1, 1)`);
++    await pg.exec(`insert into studio_assets (pack_id, storage_key, mime, size_bytes, sha256, created_by, created_at, updated_at) values (1, 'a', 'image/png', 1, 'h', '${USER}', 1, 1)`);
++    const sid = Number(((await pg.query('select id from studio_projects')).rows[0] as { id: number }).id);
++    await pg.exec(`insert into studio_batches (project_id, created_by, provider, character_key, total_jobs, created_at) values (${sid}, '${USER}', 'mock', 'c', 1, 1)`);
++    const batch = Number(((await pg.query('select id from studio_batches')).rows[0] as { id: number }).id);
++    return { ...x, sid, batch };
++  }
++
++  it('queued Character image jobs are cancelled, never claimed, and the Studio record is closed', async () => {
++    const x = await withStudioJob();
++    await pg.exec(`insert into studio_jobs (batch_id, project_id, asset_id, pack_id, source_key, character_key, provider, status, created_by, created_at, updated_at) values (${x.batch}, ${x.sid}, 1, 1, 's', 'c', 'mock', 'queued', '${USER}', 1, 1)`);
++    const [job] = await db.select().from(schema.studioJobs);
++    await softDeleteProject(x.p.id);
++    expect((await db.select().from(schema.studioJobs).where(eq(schema.studioJobs.id, job.id)))[0].status).toBe('canceled');
++    await db.update(schema.studioJobs).set({ status: 'queued' });                          // one that slipped in after the delete
++    expect(await claimQueuedJobs(5)).toEqual([]);
++    expect(await isStudioProjectOfDeletedVideo(x.sid)).toBe(true);
++    await expect(getStudioProject(x.sid)).rejects.toMatchObject({ status: 404 });
++    await db.update(schema.studioJobs).set({ status: 'failed', errorRetryable: true });
++    await expect(retryJob(job.id, USER)).rejects.toBeTruthy();
++  });
++
++  it('work queued by a request that raced the delete is refused at the worker: no AI call, no video submission, no compilation', async () => {
++    const x = await project();
++    await softDeleteProject(x.p.id);
++    let submits = 0; holder.submit = async () => { submits++; return { jobId: 'j' }; };
++    const now = Date.now();
++    await db.insert(schema.promptGenerationTasks).values({ videoProjectId: x.p.id, videoScreenId: x.s.id, taskType: 'generate_prompt', status: 'pending', createdAt: now, updatedAt: now });
++    await db.insert(schema.videoGenerations).values({ videoScreenId: x.s.id, promptVersionId: x.v.id, status: 'queued', createdAt: now, updatedAt: now });
++    await db.insert(schema.videoCompilations).values({ videoProjectId: x.p.id, status: 'pending', createdAt: now, updatedAt: now });
++    await processPromptTasks(); await processQueuedGenerations(); await processPendingCompilation();
++    expect(holder.claude).toBe(0); expect(submits).toBe(0);
++    expect((await db.select().from(schema.promptGenerationTasks))[0]).toMatchObject({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE });
++    expect((await db.select().from(schema.videoGenerations)).filter((g) => g.errorMessage === PROJECT_DELETED_MESSAGE)).toHaveLength(1);
++    expect((await db.select().from(schema.videoCompilations))[0]).toMatchObject({ status: 'failed', errorMessage: PROJECT_DELETED_MESSAGE });
++  });
++});
++
++describe('admin: deleted and archived are different, and both can be restored', () => {
++  const ctx = (id: number) => ({ params: Promise.resolve({ id: String(id) }) });
++  const r = () => new NextRequest('http://x', { method: 'POST' });
++  const rows = async (archived: boolean) => (await dashboard(new NextRequest(`http://x/api${archived ? '?archived=1' : ''}`))).json() as Promise<Array<{ id: number; deletedByUser: boolean }>>;
++
++  it('marks which is which; archiving cannot turn a deleted project visible again; Restore works for both', async () => {
++    const del = await project(); const arch = await project();
++    await adminArchive(r(), ctx(arch.p.id));
++    await softDeleteProject(del.p.id);
++    expect(await rows(false)).toEqual([]);
++    expect(Object.fromEntries((await rows(true)).map((x) => [x.id, x.deletedByUser]))).toEqual({ [del.p.id]: true, [arch.p.id]: false });
++    await adminArchive(r(), ctx(del.p.id));
++    expect((await db.select().from(schema.videoProjects).where(eq(schema.videoProjects.id, del.p.id)))[0].archivedAt!).toBeLessThan(0);
++    await adminRestore(r(), ctx(del.p.id)); await adminRestore(r(), ctx(arch.p.id));
++    expect((await rows(false)).map((x) => x.id).sort()).toEqual([del.p.id, arch.p.id].sort());
++    expect(await db.select().from(schema.videoGenerations)).toHaveLength(2);                   // nothing was destroyed on the way
++  });
++});
++
++describe('worker shutdown, stuck work, and the provider answers', () => {
++  it('on shutdown no new submission starts, and the ones already sent are waited for (bounded)', async () => {
++    const x = await project();
++    const now = Date.now();
++    await db.insert(schema.videoGenerations).values({ videoScreenId: x.s.id, promptVersionId: x.v.id, status: 'queued', createdAt: now, updatedAt: now });
++    let release!: () => void;
++    holder.submit = () => new Promise((res) => { release = () => res({ jobId: 'late' }); });
++    const started = await startQueuedSubmissions();
++    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
++    expect(await drainSubmissions(30)).toBe(1);                                                 // still unanswered when the limit passes
++    await db.insert(schema.videoGenerations).values({ videoScreenId: x.s.id, promptVersionId: x.v.id, status: 'queued', createdAt: now + 1, updatedAt: now });
++    expect(await startQueuedSubmissions()).toEqual([]);
++    release();
++    expect(await drainSubmissions(1000)).toBe(0);
++    await Promise.all(started);
++    expect((await db.select().from(schema.videoGenerations)).some((g) => g.jobId === 'late')).toBe(true);
++  });
++
++  it('names work that has waited too long', async () => {
++    const x = await project();
++    const old = Date.now() - 2 * 3_600_000;
++    const [q] = await db.insert(schema.videoGenerations).values({ videoScreenId: x.s.id, promptVersionId: x.v.id, status: 'queued', createdAt: old, updatedAt: old }).returning();
++    const [p] = await db.insert(schema.videoGenerations).values({ videoScreenId: x.s.id, promptVersionId: x.v.id, status: 'pending', jobId: 'j', createdAt: old, updatedAt: old }).returning();
++    expect(await reportStuckWork()).toEqual({ queued: [q.id], unfinished: [p.id] });
++  });
++
++  it('reads the job id from both documented submit answers, and sends async only when asked to', async () => {
++    const provider = new UseapiGoogleFlowProvider();
++    const bodies: Array<Record<string, unknown>> = [];
++    const answer = (body: unknown, status = 200) => vi.stubGlobal('fetch', vi.fn(async (_u: string, init: RequestInit) => { bodies.push(JSON.parse(init.body as string)); return new Response(JSON.stringify(body), { status }); }));
++    const params = { prompt: 'p', model: 'm', referenceImageMediaId: 'r', duration: 8, aspectRatio: 'portrait', correlationId: 'c' };
++    answer({ jobId: 'camel', media: [] });
++    expect((await provider.submitGeneration(params)).jobId).toBe('camel');
++    expect(bodies[0]).not.toHaveProperty('async');
++    process.env.VIDEO_SUBMIT_ASYNC = 'true';
++    answer({ jobid: 'lower', status: 'created', response: { media: [] } }, 201);
++    expect(await provider.submitGeneration(params)).toEqual({ jobId: 'lower', videoUrl: undefined, mediaGenerationId: undefined });
++    expect(bodies[1]).toMatchObject({ async: true });
++    delete process.env.VIDEO_SUBMIT_ASYNC; vi.unstubAllGlobals();
++  });
++});
+diff --git a/src/__tests__/stability-generation.integration.test.ts b/src/__tests__/stability-generation.integration.test.ts
+new file mode 100644
+index 0000000..346bbf2
+--- /dev/null
++++ b/src/__tests__/stability-generation.integration.test.ts
+@@ -0,0 +1,271 @@
++/**
++ * Stabilisation: video generation jobs. A finished video is never overwritten as failed; a job is sent to the provider at most once; an uncertain
++ * outcome is never re-sent; simultaneous requests make one job; one slow job does not hold up others. In-memory Postgres from the real migrations;
++ * only the provider and the video store are faked (every submit is a PAID job and is counted).
++ */
++import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
++import * as fs from 'node:fs';
++import * as os from 'node:os';
++import * as path from 'node:path';
++import { PGlite } from '@electric-sql/pglite';
++import { drizzle, type PgliteDatabase } from 'drizzle-orm/pglite';
++import { eq } from 'drizzle-orm';
++import { NextRequest } from 'next/server';
++import * as schema from '@/db/schema.pg';
++import { migrate } from './helpers/studio-fakes';
++
++const holder = vi.hoisted(() => ({ db: undefined as unknown, submits: [] as string[], submit: (async () => ({ jobId: 'j' })) as (p: unknown) => Promise<unknown>, poll: (async () => ({ status: 'started' })) as (id: string) => Promise<unknown>, download: (async () => ({ tempPath: '/dev/null', contentType: 'video/mp4' })) as () => Promise<unknown>, storeFails: false }));
++vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder.db as Record<string | symbol, unknown>; const v = real[prop]; return typeof v === 'function' ? v.bind(real) : v; } }) }));
++vi.mock('@/lib/supabase/server', () => ({ createClient: async () => ({ auth: { getUser: async () => ({ data: { user: { id: '00000000-0000-4000-8000-0000000000a1' } } }) } }) }));
++vi.mock('@/lib/object-store/generated-video', () => ({ storeGeneratedVideo: async (_p: string, screenId: number, genId: number) => { if (holder.storeFails) throw new Error('storage down'); return `screen-${screenId}/gen-${genId}.mp4`; } }));
++vi.mock('@/providers/useapi/provider', async (orig) => ({
++  ...(await orig<typeof import('@/providers/useapi/provider')>()),
++  useapiProvider: {
++    uploadReferenceImage: async () => ({ mediaGenerationId: 'ref' }),
++    submitGeneration: (p: { correlationId: string }) => { holder.submits.push(p.correlationId); return holder.submit(p); },
++    pollJob: (id: string) => holder.poll(id), downloadVideo: () => holder.download(),
++  },
++}));
++
++import { submitQueuedGeneration, queueGeneration, enqueueAllSceneGenerations } from '@/services/video-workflow';
++import { pollInFlightGenerations, pollOneGeneration, recoverAbandonedGenerations } from '@/services/generation-polling';
++import { RULES, roundRobin, UNCONFIRMED_MESSAGE } from '@/services/job-rules';
++import { processQueuedGenerations, startQueuedSubmissions } from '@/worker/index';
++import { POST as generateRoute } from '@/app/api/v1/video-projects/[id]/screens/[n]/generate/route';
++import { POST as approveRoute } from '@/app/api/v1/video-projects/[id]/screens/[n]/approve/route';
++import { UseapiGoogleFlowProvider } from '@/providers/useapi/provider';
++import { RateLimitError, UnexpectedProviderError } from '@/providers/useapi/errors';
++
++let pg: PGlite; let db: PgliteDatabase<typeof schema>;
++beforeAll(async () => { pg = new PGlite(); await migrate(pg); db = drizzle(pg, { schema }); holder.db = db; }, 120_000);
++afterAll(async () => { await pg.close(); });
++beforeEach(async () => {
++  holder.submits = []; holder.storeFails = false;
++  holder.submit = async () => ({ jobId: `job-${holder.submits.length}`, videoUrl: 'https://v/x.mp4', mediaGenerationId: 'm' });
++  holder.poll = async () => ({ status: 'started' });
++  holder.download = async () => { const p = path.join(os.tmpdir(), `soma-t-${Math.random()}`); fs.writeFileSync(p, 'v'); return { tempPath: p, contentType: 'video/mp4' }; };
++  await pg.exec('truncate video_projects restart identity cascade');
++});
++
++async function project(scenes = 1) {
++  const now = Date.now();
++  const [p] = await db.insert(schema.videoProjects).values({ userId: '00000000-0000-4000-8000-0000000000a1', name: 'p', baseImagePath: 'x.png', baseImageMediaId: 'ref', originalScript: 's', createdAt: now, updatedAt: now }).returning();
++  const out: Array<{ screen: typeof schema.videoScreens.$inferSelect; pv: typeof schema.screenPromptVersions.$inferSelect }> = [];
++  for (let i = 1; i <= scenes; i++) {
++    const [screen] = await db.insert(schema.videoScreens).values({ videoProjectId: p.id, screenNumber: i, dialogue: `d${i}`, position: i, createdAt: now, updatedAt: now }).returning();
++    const [pv] = await db.insert(schema.screenPromptVersions).values({ videoScreenId: screen.id, version: 1, promptText: `prompt ${i}`, source: 'claude', createdAt: now }).returning();
++    out.push({ screen, pv });
++  }
++  return { p, scenes: out };
++}
++type S = Awaited<ReturnType<typeof project>>['scenes'][number];
++async function gen(s: S, over: Partial<typeof schema.videoGenerations.$inferInsert> = {}) {
++  const now = Date.now();
++  const [g] = await db.insert(schema.videoGenerations).values({ videoScreenId: s.screen.id, promptVersionId: s.pv.id, status: 'queued', createdAt: now, updatedAt: now, ...over }).returning();
++  return g;
++}
++const row = async (id: number) => (await db.select().from(schema.videoGenerations).where(eq(schema.videoGenerations.id, id)))[0];
++const all = () => db.select().from(schema.videoGenerations);
++const generate = (pid: number, s: S, body: Record<string, unknown> = {}) => generateRoute(new NextRequest('http://x', { method: 'POST', body: JSON.stringify({ promptVersionId: s.pv.id, ...body }), headers: { 'content-type': 'application/json' } }), { params: Promise.resolve({ id: String(pid), n: String(s.screen.screenNumber) }) });
++
++describe('a finished video is never overwritten as failed (the production race)', () => {
++  it('while the submitter is still saving, the poller leaves the row alone', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0]);
++    let release!: () => void;
++    holder.download = () => new Promise((r) => { release = () => { const p = path.join(os.tmpdir(), `soma-t-${Math.random()}`); fs.writeFileSync(p, 'v'); r({ tempPath: p }); }; });
++    holder.poll = async () => ({ status: 'completed' });                                   // "completed, no URL": what overwrote 16 videos
++    const submitting = submitQueuedGeneration(g.id);
++    await vi.waitFor(async () => expect((await row(g.id)).jobId).toBeTruthy());               // the job id is saved before the download
++    await pollInFlightGenerations();
++    expect((await row(g.id)).status).toBe('processing');
++    release(); await submitting;
++    expect(await row(g.id)).toMatchObject({ status: 'completed', errorMessage: null });
++  });
++
++  it('a stale poll answer arriving after the video was stored changes nothing', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0], { status: 'processing', jobId: 'j1' });
++    holder.poll = async () => {
++      await db.update(schema.videoGenerations).set({ status: 'completed', videoStoragePath: 'screen/done.mp4' }).where(eq(schema.videoGenerations.id, g.id));
++      return { status: 'failed', errorMessage: 'stale' };
++    };
++    await pollOneGeneration(g.id);
++    expect(await row(g.id)).toMatchObject({ status: 'completed', videoStoragePath: 'screen/done.mp4', errorMessage: null });
++  });
++
++  it('a row that has a stored video is completed, never failed', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0], { status: 'processing', jobId: 'j1', videoStoragePath: 'screen/x.mp4', createdAt: 0 });
++    holder.poll = async () => ({ status: 'failed' });
++    await pollOneGeneration(g.id);
++    expect((await row(g.id)).status).toBe('completed');
++  });
++
++  it('"completed" without a download link is waited for, then fetched when the link appears', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0], { status: 'pending', jobId: 'j1' });
++    holder.poll = async () => ({ status: 'completed' });
++    await pollOneGeneration(g.id);
++    expect((await row(g.id)).status).toBe('processing');
++    holder.poll = async () => ({ status: 'completed', videoUrl: 'https://v/y.mp4', outputMediaGenerationId: 'm2' });
++    await pollOneGeneration(g.id);
++    expect(await row(g.id)).toMatchObject({ status: 'completed', mediaGenerationId: 'm2' });
++  });
++
++  it('reads the clip from the documented job answer (response.media), and still from the older top-level shape', async () => {
++    const p = new UseapiGoogleFlowProvider();
++    const answer = (body: unknown) => vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })));
++    const item = { videoUrl: 'https://v/a.mp4', mediaGenerationId: 'user:1-media:2' };
++    answer({ jobid: 'j', status: 'completed', response: { media: [item] } });
++    expect(await p.pollJob('j')).toMatchObject({ status: 'completed', videoUrl: item.videoUrl, outputMediaGenerationId: item.mediaGenerationId });
++    answer({ status: 'completed', media: [item] });
++    expect((await p.pollJob('j')).videoUrl).toBe(item.videoUrl);
++    answer({ status: 'failed', error: 'PUBLIC_ERROR_UNSAFE_GENERATION' });
++    expect(await p.pollJob('j')).toMatchObject({ status: 'failed', errorMessage: 'PUBLIC_ERROR_UNSAFE_GENERATION' });
++    vi.unstubAllGlobals();
++  });
++
++  it('gives up on a job only after 2 hours, and a failed check does not fail a young job', async () => {
++    const { scenes } = await project(2);
++    const young = await gen(scenes[0], { status: 'pending', jobId: 'a' });
++    const old = await gen(scenes[1], { status: 'pending', jobId: 'b', createdAt: Date.now() - RULES.jobMaxAgeMs - 1 });
++    holder.poll = async () => { throw new Error('network'); };
++    await pollInFlightGenerations();
++    expect((await row(young.id)).status).toBe('pending');
++    expect((await row(old.id)).status).toBe('failed');
++  });
++});
++
++describe('a job is sent to the provider at most once', () => {
++  it('five simultaneous submitters make one provider call', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0]);
++    await Promise.all([1, 2, 3, 4, 5].map(() => submitQueuedGeneration(g.id)));
++    expect(holder.submits).toHaveLength(1);
++    expect((await row(g.id)).status).toBe('completed');
++  });
++
++  it('a lost answer is marked unconfirmed and never re-sent', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0]);
++    holder.submit = async () => { throw new TypeError('fetch failed'); };
++    await processQueuedGenerations(); await processQueuedGenerations(); await recoverAbandonedGenerations(Date.now() + 3_600_000);
++    expect(holder.submits).toHaveLength(1);
++    expect(await row(g.id)).toMatchObject({ status: 'failed', errorMessage: UNCONFIRMED_MESSAGE });
++  });
++
++  it('a busy provider (429) puts it back to wait for Retry-After, then it is sent; after 30 minutes of busy it stops', async () => {
++    const { scenes } = await project(2);
++    const g = await gen(scenes[0]);
++    holder.submit = async () => { throw new RateLimitError('busy', 60_000); };
++    await processQueuedGenerations(); await processQueuedGenerations();
++    expect(holder.submits).toHaveLength(1);                                                   // not hammered
++    expect((await row(g.id)).status).toBe('queued');
++    expect((await row(g.id)).claimedAt!).toBeGreaterThan(Date.now() + 50_000);
++    const old = await gen(scenes[1], { createdAt: Date.now() - RULES.busyGiveUpMs - 1 });
++    await processQueuedGenerations();
++    expect((await row(old.id)).status).toBe('failed');
++  });
++
++  it('a content refusal fails with a plain message, not the raw provider text', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0]);
++    holder.submit = async () => { throw new UnexpectedProviderError('Submit failed: 400 {"error":"PUBLIC_ERROR_UNSAFE_GENERATION","token":"abc"}', 400); };
++    await processQueuedGenerations();
++    expect((await row(g.id)).errorMessage).toMatch(/content policy/);
++    expect((await row(g.id)).errorMessage).not.toMatch(/PUBLIC_ERROR|abc/);
++  });
++
++  it('worker interruption: an abandoned submission is not re-sent; an accepted job is followed again; a fresh claim is left alone', async () => {
++    const { scenes } = await project(3);
++    const longAgo = Date.now() - RULES.submitStaleMs - 1000;
++    const abandoned = await gen(scenes[0], { status: 'processing', claimedAt: longAgo });
++    const accepted = await gen(scenes[1], { status: 'processing', claimedAt: longAgo, jobId: 'j-acc' });
++    const current = await gen(scenes[2], { status: 'processing', claimedAt: Date.now() });
++    await recoverAbandonedGenerations();
++    await processQueuedGenerations();
++    expect(holder.submits).toEqual([]);
++    expect(await row(abandoned.id)).toMatchObject({ status: 'failed', errorMessage: UNCONFIRMED_MESSAGE });
++    expect((await row(current.id)).status).toBe('processing');
++    holder.poll = async () => ({ status: 'completed', videoUrl: 'https://v/z.mp4' });
++    await pollOneGeneration(accepted.id);
++    expect((await row(accepted.id)).status).toBe('completed');
++  });
++
++  it('if saving the finished video fails, the paid job is kept and fetched again later', async () => {
++    const { scenes } = await project();
++    const g = await gen(scenes[0]);
++    holder.storeFails = true;
++    await submitQueuedGeneration(g.id);
++    expect(await row(g.id)).toMatchObject({ status: 'pending', jobId: 'job-1' });
++    holder.storeFails = false;
++    holder.poll = async () => ({ status: 'completed', videoUrl: 'https://v/x.mp4' });
++    await pollOneGeneration(g.id);
++    expect((await row(g.id)).status).toBe('completed');
++    expect(holder.submits).toHaveLength(1);
++  });
++});
++
++describe('duplicate prevention, with intentional extra takes still possible', () => {
++  it('Generate queues at once (no provider call in the request); five simultaneous clicks make one job', async () => {
++    const { p, scenes } = await project();
++    const res = await Promise.all([1, 2, 3, 4, 5].map(() => generate(p.id, scenes[0])));
++    expect(holder.submits).toEqual([]);
++    expect(res.map((r) => r.status).sort()).toEqual([200, 200, 200, 200, 201]);
++    expect(new Set(await Promise.all(res.map(async (r) => (await r.json()).generationId))).size).toBe(1);
++    expect(await all()).toHaveLength(1);
++  });
++
++  it('after the first take finishes, the same prompt can be generated again', async () => {
++    const { p, scenes } = await project();
++    await generate(p.id, scenes[0]); await processQueuedGenerations();
++    expect((await generate(p.id, scenes[0])).status).toBe(201);
++    expect(await all()).toHaveLength(2);
++  });
++
++  it('Generate and Generate All pressed together make one job per scene', async () => {
++    const { p, scenes } = await project(3);
++    await Promise.all([generate(p.id, scenes[0]), enqueueAllSceneGenerations(p.id), enqueueAllSceneGenerations(p.id), generate(p.id, scenes[1])]);
++    const rows = await all();
++    expect(rows).toHaveLength(3);
++    expect(new Set(rows.map((r) => r.videoScreenId)).size).toBe(3);
++    await queueGeneration(scenes[0].screen.id, scenes[0].pv.id, 8);
++    expect(await all()).toHaveLength(3);
++  });
++
++  it('refuses a prompt version of another scene, and approval of an unfinished video', async () => {
++    const { p, scenes } = await project(2);
++    expect((await generate(p.id, scenes[0], { promptVersionId: scenes[1].pv.id })).status).toBe(404);
++    const g = await gen(scenes[0], { status: 'failed' });
++    const r = await approveRoute(new NextRequest('http://x', { method: 'POST', body: JSON.stringify({ generationId: g.id }) }), { params: Promise.resolve({ id: String(p.id), n: '1' }) });
++    expect(r.status).toBe(409);
++  });
++});
++
++describe('several projects at once', () => {
++  it('projects take turns, so one large project cannot take every slot', () => {
++    expect(roundRobin([{ p: 1, n: 1 }, { p: 1, n: 2 }, { p: 1, n: 3 }, { p: 2, n: 4 }, { p: 3, n: 5 }], (r) => r.p).map((r) => r.n)).toEqual([1, 4, 5, 2, 3]);
++  });
++
++  it('a submission that hangs holds one slot only: other projects keep being sent, never more than the limit at once', async () => {
++    const a = await project(4); const b = await project(1);
++    for (const s of a.scenes) await gen(s);
++    const other = await gen(b.scenes[0]);
++    let running = 0; let max = 0; const hang: Array<() => void> = [];
++    holder.submit = async (q) => {
++      running++; max = Math.max(max, running);
++      const correlation = (q as { correlationId: string }).correlationId;
++      if (correlation.includes(`screen-${a.scenes[0].screen.id}-`)) await new Promise<void>((r) => hang.push(r));
++      running--; return { jobId: correlation };
++    };
++    const first = await startQueuedSubmissions();
++    await vi.waitFor(async () => expect((await row(other.id)).jobId).toBeTruthy());            // project B went out in the first round
++    await vi.waitFor(() => expect(running).toBe(1));                                           // only the hung one is left
++    const second = await startQueuedSubmissions();                                             // two free slots are filled
++    expect(second).toHaveLength(RULES.submitConcurrency() - 1);
++    expect(max).toBeLessThanOrEqual(RULES.submitConcurrency());
++    hang.forEach((r) => r());
++    await Promise.all([...first, ...second]);
++  });
++});
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts
+index b72de85..9834542 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/approve/route.ts
+@@ -44,6 +44,7 @@ export async function POST(
+     .where(and(eq(videoGenerations.id, body.generationId), eq(videoGenerations.videoScreenId, screen.id)))
+     .limit(1);
+   if (!genRows[0]) return NextResponse.json({ error: 'Generation not found for this screen' }, { status: 404 });
++  if (genRows[0].status !== 'completed') return NextResponse.json({ error: 'Only a finished video can be approved.' }, { status: 409 });
+ 
+   const now = Date.now();
+   await db
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts
+index 4d000ef..48800ac 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/generate/route.ts
+@@ -5,7 +5,6 @@ import { videoProjects, videoScreens, videoGenerations, screenPromptVersions } f
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq } from 'drizzle-orm';
+ import { submitVideoGeneration } from '@/services/video-workflow';
+-import { AuthenticationError, ConfigurationError, UnexpectedProviderError } from '@/providers/useapi/errors';
+ 
+ export async function POST(
+   req: NextRequest,
+@@ -54,36 +53,24 @@ export async function POST(
+     );
+   }
+ 
+-  let result: { generationId: number };
++  if (pv.videoScreenId !== screen.id) return NextResponse.json({ error: 'Prompt version not found' }, { status: 404 });
++
++  // QUEUE ONLY. The request records the job and answers at once; the worker sends it to the provider and stores the video, so closing the tab or a
++  // slow provider changes nothing. One active job per scene and prompt version: a repeated request gets the existing one back (`deduped`).
++  let result: { generationId: number; deduped: boolean };
+   try {
+     result = await submitVideoGeneration(projectId, screen.id, body.promptVersionId, body.durationOverride);
+   } catch (err) {
+-    if (err instanceof AuthenticationError) {
+-      console.error('[generate] Provider authentication failed:', err.message);
+-      return NextResponse.json({ error: 'Video provider authentication failed. Check USEAPI_TOKEN.' }, { status: 401 });
+-    }
+-    if (err instanceof ConfigurationError) {
+-      console.error('[generate] Provider configuration error:', err.message);
+-      return NextResponse.json({ error: 'Google Flow is not configured or the Google session has expired.' }, { status: 502 });
+-    }
+-    if (err instanceof UnexpectedProviderError) {
+-      console.error(`[generate] Unexpected provider error (HTTP ${err.httpStatus}):`, err.message);
+-      if (err.httpStatus === 429) {
+-        return NextResponse.json({ error: 'Google Flow is rate-limited right now. Wait 30–60 seconds and try again.' }, { status: 429 });
+-      }
+-      return NextResponse.json({ error: `Video provider returned an unexpected error (${err.httpStatus}).` }, { status: 502 });
+-    }
+-    const msg = err instanceof Error ? err.message : String(err);
+-    console.error('[generate] Unhandled error:', msg);
+-    return NextResponse.json({ error: `Video generation failed: ${msg.slice(0, 300)}` }, { status: 500 });
++    console.error('[generate] Could not queue the generation:', err);
++    return NextResponse.json({ error: 'The video could not be queued. Please try again.' }, { status: 500 });
+   }
+ 
+-  if (body.creatorFeedback) {
++  if (body.creatorFeedback && !result.deduped) {
+     await db
+       .update(videoGenerations)
+       .set({ creatorFeedback: body.creatorFeedback, updatedAt: Date.now() })
+       .where(eq(videoGenerations.id, result.generationId));
+   }
+ 
+-  return NextResponse.json(result, { status: 201 });
++  return NextResponse.json({ generationId: result.generationId, status: 'queued', deduped: result.deduped }, { status: result.deduped ? 200 : 201 });
+ }
+diff --git a/src/providers/useapi/provider.ts b/src/providers/useapi/provider.ts
+index 53b10c6..72fb53b 100644
+--- a/src/providers/useapi/provider.ts
++++ b/src/providers/useapi/provider.ts
+@@ -1,3 +1,6 @@
++import { Readable } from 'node:stream';
++import { pipeline } from 'node:stream/promises';
++import { RULES } from '../../services/job-rules';
+ import * as fs from 'node:fs';
+ import * as path from 'node:path';
+ import * as crypto from 'node:crypto';
+@@ -32,6 +35,7 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+       method: 'POST',
+       headers: { ...authHeaders(), 'Content-Type': params.contentType },
+       body: fileBuffer,
++      signal: AbortSignal.timeout(RULES.referenceUploadTimeoutMs),
+     });
+ 
+     if (res.status === 401) throw new AuthenticationError('USEAPI_TOKEN invalid or expired');
+@@ -66,11 +70,15 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+       aspectRatio: params.aspectRatio,
+     };
+     if (params.seed !== undefined) body.seed = params.seed;
++    // Optional and OFF by default. With VIDEO_SUBMIT_ASYNC=true the provider answers at once with the job id (HTTP 201) instead of holding the request
++    // for the whole generation, so a worker restart can lose almost no in-flight submissions. Documented, but not yet tried against the real service.
++    if (process.env.VIDEO_SUBMIT_ASYNC === 'true') body.async = true;
+ 
+     const res = await fetch(`${BASE_URL}/videos`, {
+       method: 'POST',
+       headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+       body: JSON.stringify(body),
++      signal: AbortSignal.timeout(RULES.submitTimeoutMs),
+     });
+ 
+     if (res.status === 401) throw new AuthenticationError('USEAPI_TOKEN invalid or expired');
+@@ -86,7 +94,8 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+     }
+ 
+     const json = (await res.json()) as Record<string, unknown>;
+-    const jobId = (json.jobId ?? json.job_id ?? json.id ?? json.videoId) as string | undefined;
++    // The synchronous answer uses `jobId`; the asynchronous one (HTTP 201) uses `jobid` (both documented).
++    const jobId = (json.jobId ?? json.jobid ?? json.job_id ?? json.id ?? json.videoId) as string | undefined;
+     if (!jobId) throw new UnexpectedProviderError(`submitGeneration: no job id in response: ${JSON.stringify(json)}`, res.status);
+ 
+     // This API often returns a completed video synchronously — extract it if present
+@@ -113,6 +122,7 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+   }> {
+     const res = await fetch(`${BASE_URL}/jobs/${encodeURIComponent(jobId)}`, {
+       headers: authHeaders(),
++      signal: AbortSignal.timeout(RULES.pollTimeoutMs),
+     });
+ 
+     if (res.status === 401) throw new AuthenticationError('USEAPI_TOKEN invalid or expired');
+@@ -127,7 +137,8 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+ 
+     // API returns media[] array; status is derived from mediaGenerationStatus
+     type MediaItem = { videoUrl?: string; thumbnailUrl?: string; mediaGenerationId?: string; mediaMetadata?: { mediaStatus?: { mediaGenerationStatus?: string } }; url?: string };
+-    const media = (json.media ?? json.videos) as MediaItem[] | undefined;
++    // GET /jobs/{id} documents the clips under `response.media`; the synchronous submit answer has them at the top. Accept both.
++    const media = ((json.response as { media?: unknown } | undefined)?.media ?? json.media ?? json.videos) as MediaItem[] | undefined;
+     const firstMedia = media?.[0];
+ 
+     // Derive status: explicit json.status, or from mediaGenerationStatus
+@@ -152,7 +163,7 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+       videoUrl,
+       outputMediaGenerationId,
+       remainingCredits: json.remainingCredits as number | undefined,
+-      errorMessage: json.errorMessage as string | undefined,
++      errorMessage: (json.errorMessage as string | undefined) ?? (typeof json.error === 'string' ? json.error : json.error ? JSON.stringify(json.error).slice(0, 300) : undefined),
+       errorCode: json.errorCode as string | undefined,
+     };
+   }
+@@ -166,7 +177,7 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+     const url = params.signedUrl;
+     if (!url) throw new OutputExpiredError('No video URL available for download');
+ 
+-    const res = await fetch(url);
++    const res = await fetch(url, { signal: AbortSignal.timeout(RULES.downloadTimeoutMs) });
+ 
+     if (res.status === 401) throw new AuthenticationError('Download URL auth failed');
+     if (res.status === 403 || res.status === 404) {
+@@ -188,8 +199,14 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
+     const tempName = `${params.jobId}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+     const tempPath = path.join(storageDir, tempName);
+ 
+-    const buffer = Buffer.from(await res.arrayBuffer());
+-    fs.writeFileSync(tempPath, buffer);
++    // Streamed to disk, so several downloads at once do not each hold a whole video in the worker's 512 MB.
++    if (!res.body) throw new UnexpectedProviderError('Download failed: empty answer', res.status);
++    try {
++      await pipeline(Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]), fs.createWriteStream(tempPath));
++    } catch (err) {
++      fs.rmSync(tempPath, { force: true });
++      throw err;
++    }
+ 
+     return { tempPath, contentType };
+   }
+diff --git a/src/services/generation-polling.ts b/src/services/generation-polling.ts
+new file mode 100644
+index 0000000..f3a4800
+--- /dev/null
++++ b/src/services/generation-polling.ts
+@@ -0,0 +1,113 @@
++/**
++ * Following accepted video jobs to their end. Safe against every writer of the same row:
++ *  - a row is CLAIMED (claimed_at, compare-and-set) before it is looked at, so two passes or two workers never handle one job;
++ *  - every write says what it expects to find (still in flight, same provider job), so a stale answer can never overwrite a newer state;
++ *  - a generation that has a stored video is never marked failed;
++ *  - "completed, but no download link yet" means not ready (the provider documents it), not failed.
++ */
++import { and, asc, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
++import { db } from '@/db';
++import { adminSettings, videoGenerations, videoScreens } from '@/db/schema.pg';
++import { storeGeneratedVideo } from '@/lib/object-store/generated-video';
++import { AuthenticationError, OutputExpiredError, PermanentDownloadError, UnexpectedProviderError } from '@/providers/useapi/errors';
++import type { VideoGenerationProvider } from '@/providers/useapi/interface';
++import { useapiProvider } from '@/providers/useapi/provider';
++import { mapLimit, roundRobin, RULES, UNCONFIRMED_MESSAGE } from '@/services/job-rules';
++
++const IN_FLIGHT = ['pending', 'processing'];
++
++export interface PollDeps {
++  provider: Pick<VideoGenerationProvider, 'pollJob' | 'downloadVideo'>;
++  store: (tempPath: string, screenId: number, generationId: number) => Promise<string>;
++  now: () => number;
++}
++const defaultPollDeps = (): PollDeps => ({ provider: useapiProvider, store: storeGeneratedVideo, now: () => Date.now() });
++
++type Generation = typeof videoGenerations.$inferSelect;
++
++/** The only way the poller changes a row: still in flight and still the same provider job. Failure additionally requires that no video is stored. */
++async function settle(g: Generation, set: Partial<typeof videoGenerations.$inferInsert>, opts: { failing?: boolean } = {}): Promise<boolean> {
++  const rows = await db.update(videoGenerations).set(set)
++    .where(and(eq(videoGenerations.id, g.id), eq(videoGenerations.jobId, g.jobId!), inArray(videoGenerations.status, IN_FLIGHT), opts.failing ? isNull(videoGenerations.videoStoragePath) : undefined))
++    .returning({ id: videoGenerations.id });
++  return rows.length > 0;
++}
++const release = (g: Generation, now: number) => settle(g, { claimedAt: null, updatedAt: now });
++const failed = (g: Generation, message: string, now: number) => settle(g, { status: 'failed', errorMessage: message, claimedAt: null, updatedAt: now }, { failing: true });
++
++export async function pollOneGeneration(generationId: number, deps: PollDeps = defaultPollDeps()): Promise<void> {
++  const t = deps.now();
++  const [g] = await db.update(videoGenerations).set({ claimedAt: t })
++    .where(and(eq(videoGenerations.id, generationId), inArray(videoGenerations.status, IN_FLIGHT), isNotNull(videoGenerations.jobId),
++      or(isNull(videoGenerations.claimedAt), lt(videoGenerations.claimedAt, t - RULES.pollLeaseMs))))
++    .returning();
++  if (!g) return;                                                    // finished, or someone else has it
++
++  // A stored video is a finished generation, whatever else happened.
++  if (g.videoStoragePath) { await settle(g, { status: 'completed', errorMessage: null, claimedAt: null, updatedAt: t }); return; }
++  const age = t - g.createdAt;
++  const tooOld = age > RULES.jobMaxAgeMs;
++  const giveUpMessage = 'The video was not ready after 2 hours. It may still appear in Google Flow; check there before generating again.';
++
++  try {
++    const result = await deps.provider.pollJob(g.jobId!);
++    const now = deps.now();
++    if (typeof result.remainingCredits === 'number') {
++      db.update(adminSettings).set({ lastSeenCredits: result.remainingCredits, lastSeenCreditsAt: now }).where(eq(adminSettings.id, 1)).catch(() => {});
++    }
++    if (result.status === 'failed') { console.warn(`[worker] Gen ${g.id} failed at the provider: ${result.errorMessage}`); await failed(g, friendlyProviderFailure(result.errorMessage), now); return; }
++    if (result.status !== 'completed' || !result.videoUrl) {
++      if (tooOld) { await failed(g, giveUpMessage, now); return; }
++      await settle(g, { status: result.status === 'started' || result.status === 'completed' ? 'processing' : g.status, claimedAt: null, updatedAt: now });
++      return;
++    }
++    const downloaded = await deps.provider.downloadVideo({ jobId: g.jobId!, signedUrl: result.videoUrl, outputMediaGenerationId: result.outputMediaGenerationId ?? null, jobCompletedAt: now });
++    let storagePath: string;
++    try { storagePath = await deps.store(downloaded.tempPath, g.videoScreenId, g.id); }
++    catch (err) { const fs = await import('node:fs/promises'); await fs.unlink(downloaded.tempPath).catch(() => {}); throw err; }
++    if (await settle(g, { status: 'completed', videoStoragePath: storagePath, mediaGenerationId: result.outputMediaGenerationId ?? g.mediaGenerationId, errorMessage: null, claimedAt: null, updatedAt: deps.now() })) {
++      console.log(`[worker] Gen ${g.id} completed → ${storagePath}`);
++    }
++  } catch (err) {
++    const now = deps.now();
++    const gone = err instanceof UnexpectedProviderError && (err.httpStatus === 404 || err.httpStatus === 410);
++    if (err instanceof PermanentDownloadError || err instanceof OutputExpiredError || gone) {
++      console.error(`[worker] Gen ${g.id} permanently unavailable: ${(err as Error).message}`);
++      await failed(g, 'The finished video is no longer available from the provider.', now);
++      return;
++    }
++    if (err instanceof AuthenticationError) console.error('[worker] Video provider authentication failed (check USEAPI_TOKEN); jobs are kept and retried.');
++    else console.error(`[worker] Gen ${g.id} check failed (will retry): ${(err as Error).message}`);
++    if (tooOld) await failed(g, giveUpMessage, now); else await release(g, now);
++  }
++}
++
++export function friendlyProviderFailure(raw: string | undefined): string {
++  if (raw && /unsafe|policy|minor|prohibited|safety/i.test(raw)) return 'Google Flow refused this prompt or image under its content policy. Change it and generate again.';
++  return 'Google Flow could not generate this video. You can generate it again.';
++}
++
++/** One pass over everything in flight: bounded, projects taking turns. */
++export async function pollInFlightGenerations(deps: PollDeps = defaultPollDeps()): Promise<number> {
++  const now = deps.now();
++  const rows = await db.select({ id: videoGenerations.id, projectId: videoScreens.videoProjectId }).from(videoGenerations)
++    .innerJoin(videoScreens, eq(videoScreens.id, videoGenerations.videoScreenId))
++    .where(and(inArray(videoGenerations.status, IN_FLIGHT), isNotNull(videoGenerations.jobId), or(isNull(videoGenerations.claimedAt), lt(videoGenerations.claimedAt, now - RULES.pollLeaseMs))))
++    .orderBy(asc(videoGenerations.createdAt), asc(videoGenerations.id));
++  if (rows.length === 0) return 0;
++  await mapLimit(roundRobin(rows, (r) => r.projectId), RULES.pollConcurrency(), (r) => pollOneGeneration(r.id, deps));
++  return rows.length;
++}
++
++/**
++ * Jobs abandoned by a process that ended. NOTHING IS EVER SENT AGAIN from here: a row without a provider job id may or may not have been accepted,
++ * so it is failed with that explanation; a row with a job id is simply released and followed.
++ */
++export async function recoverAbandonedGenerations(now = Date.now()): Promise<{ unconfirmed: number }> {
++  const unconfirmed = await db.update(videoGenerations).set({ status: 'failed', errorMessage: UNCONFIRMED_MESSAGE, claimedAt: null, updatedAt: now })
++    .where(and(eq(videoGenerations.status, 'processing'), isNull(videoGenerations.jobId), isNull(videoGenerations.videoStoragePath),
++      sql`coalesce(${videoGenerations.claimedAt}, ${videoGenerations.updatedAt}) < ${now - RULES.submitStaleMs}`))
++    .returning({ id: videoGenerations.id });
++  if (unconfirmed.length) console.warn(`[worker] ${unconfirmed.length} abandoned submission(s) marked unconfirmed (not re-sent): ${unconfirmed.map((r) => r.id).join(', ')}`);
++  return { unconfirmed: unconfirmed.length };
++}
+diff --git a/src/services/job-rules.ts b/src/services/job-rules.ts
+new file mode 100644
+index 0000000..7cbb8e7
+--- /dev/null
++++ b/src/services/job-rules.ts
+@@ -0,0 +1,50 @@
++/**
++ * The timing rules of the background jobs, with why each number is what it is. All can be changed here in one place.
++ */
++export const RULES = {
++  /** The provider's synchronous submit gives up by itself after 10 minutes (HTTP 408, documented); we wait one minute longer than that. */
++  submitTimeoutMs: 11 * 60_000,
++  /** A row claimed for submission and not heard from for this long belongs to a call that can no longer be running. */
++  submitStaleMs: 12 * 60_000,
++  /** A status check is a small read. */
++  pollTimeoutMs: 30_000,
++  /** Clips are a few MB; generous for a slow link. */
++  downloadTimeoutMs: 5 * 60_000,
++  referenceUploadTimeoutMs: 60_000,
++  /** How long one worker owns an in-flight job while checking / downloading it. Longer than poll + download timeouts together. */
++  pollLeaseMs: 6 * 60_000,
++  /** Observed: 90% of clips finish within about 4 minutes. A job still unfinished after 2 hours (the previous lease) will not finish. */
++  jobMaxAgeMs: 2 * 60 * 60_000,
++  /** A provider that keeps refusing (busy) is given up on after this long. */
++  busyGiveUpMs: 30 * 60_000,
++  submitConcurrency: () => clampInt(process.env.VIDEO_SUBMIT_CONCURRENCY, 3, 1, 6),
++  pollConcurrency: () => clampInt(process.env.VIDEO_POLL_CONCURRENCY, 4, 1, 8),
++} as const;
++
++function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
++  const n = parseInt(raw ?? '', 10);
++  return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback;
++}
++
++export const UNCONFIRMED_MESSAGE = 'We could not confirm whether the video provider accepted this request, so it was not sent again (that could charge twice). Check Google Flow before generating again.';
++
++/** Runs `fn` over items with at most `limit` at once. One item failing never stops the others. */
++export async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
++  let next = 0;
++  const worker = async () => {
++    while (next < items.length) {
++      const item = items[next++];
++      try { await fn(item); } catch (err) { console.error('[worker] job error (others continue):', (err as Error).message); }
++    }
++  };
++  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
++}
++
++/** Oldest first within a project, projects taking turns, so one large project cannot occupy every slot. */
++export function roundRobin<T>(rows: T[], projectOf: (row: T) => number): T[] {
++  const groups = new Map<number, T[]>();
++  for (const r of rows) { const k = projectOf(r); if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(r); }
++  const out: T[] = [];
++  for (let i = 0; out.length < rows.length; i++) for (const g of groups.values()) if (i < g.length) out.push(g[i]);
++  return out;
++}
+diff --git a/src/services/video-workflow.ts b/src/services/video-workflow.ts
+index 7a56dad..44f3b28 100644
+--- a/src/services/video-workflow.ts
++++ b/src/services/video-workflow.ts
+@@ -12,13 +12,16 @@ import {
+   promptGenerationTasks,
+ } from '@/db/schema.pg';
+ import { invalidateSceneApproval, incompleteScenes } from '@/services/scene-management';
+-import { and, desc, eq, gt, inArray, max } from 'drizzle-orm';
++import { and, desc, eq, gt, inArray, isNull, lte, max, or } from 'drizzle-orm';
+ import { callClaude, encodeImageFromStorage, loadConversation } from './anthropic';
+ import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
+ import { getSkillContent } from '@/lib/ugc-skill';
+ import { useapiProvider } from '@/providers/useapi/provider';
+ import type { VideoGenerationProvider } from '@/providers/useapi/interface';
+-import { RateLimitError } from '@/providers/useapi/errors';
++import { AuthenticationError, ConfigurationError, RateLimitError, UnexpectedProviderError } from '@/providers/useapi/errors';
++import { isDeletedProject, PROJECT_DELETED_MESSAGE } from '@/lib/project-deletion';
++import { RULES, UNCONFIRMED_MESSAGE } from '@/services/job-rules';
++import { friendlyProviderFailure } from '@/services/generation-polling';
+ import { getStorage, toLogicalBucket } from '../lib/object-store';
+ 
+ function stripNotesSection(text: string): string {
+@@ -663,134 +666,148 @@ export async function enqueueScreen1ApprovalTasks(
+ 
+ // ── Queued Generation Submission ──────────────────────────────────────────────
+ 
++/**
++ * Sends ONE queued generation to the provider. The row is claimed first (compare-and-set), so it can be sent at most once however many passes or
++ * workers try. Outcomes:
++ *   refused as busy            -> back to queued, not before the provider's Retry-After (claimed_at holds that time while queued)
++ *   refused for good           -> failed, with a plain explanation
++ *   answer lost / timed out    -> failed as UNCONFIRMED and never re-sent: it may have been accepted and charged
++ *   accepted                   -> the provider job id is saved at once, before any download, so nothing can lose it
++ */
+ export async function submitQueuedGeneration(
+   generationId: number,
+   provider: VideoGenerationProvider = useapiProvider,
+ ): Promise<void> {
+-  const genRows = await db
+-    .select()
+-    .from(videoGenerations)
+-    .where(eq(videoGenerations.id, generationId))
+-    .limit(1);
+-  const gen = genRows[0];
+-  if (!gen || gen.status !== 'queued') return;
+-
+-  const screenRows = await db
+-    .select()
+-    .from(videoScreens)
+-    .where(eq(videoScreens.id, gen.videoScreenId))
+-    .limit(1);
+-  const screen = screenRows[0];
+-
+-  const [projectRows, pvRows] = await Promise.all([
+-    screen ? db.select().from(videoProjects).where(eq(videoProjects.id, screen.videoProjectId)).limit(1) : Promise.resolve([]),
+-    db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, gen.promptVersionId)).limit(1),
+-  ]);
+-  const project = (projectRows as typeof projectRows)[0];
+-  const promptVersion = pvRows[0];
+-
+-  if (!screen || !project || !promptVersion) {
+-    await db
+-      .update(videoGenerations)
+-      .set({ status: 'failed', errorMessage: 'Missing related records', updatedAt: Date.now() })
+-      .where(eq(videoGenerations.id, generationId));
+-    return;
+-  }
+-
+-  const duration = gen.durationSeconds ?? screen.durationSeconds ?? DEFAULT_DURATION();
+-  const now = Date.now();
+-
+-  await db
++  const claimTime = Date.now();
++  const [gen] = await db
+     .update(videoGenerations)
+-    .set({ status: 'processing', updatedAt: now })
+-    .where(eq(videoGenerations.id, generationId));
++    .set({ status: 'processing', claimedAt: claimTime, updatedAt: claimTime })
++    .where(and(eq(videoGenerations.id, generationId), eq(videoGenerations.status, 'queued'), isNull(videoGenerations.jobId),
++      or(isNull(videoGenerations.claimedAt), lte(videoGenerations.claimedAt, claimTime))))
++    .returning();
++  if (!gen) return;
++
++  const mine = and(eq(videoGenerations.id, generationId), eq(videoGenerations.status, 'processing'), eq(videoGenerations.claimedAt, claimTime));
++  const fail = (message: string) => db.update(videoGenerations).set({ status: 'failed', errorMessage: message, claimedAt: null, updatedAt: Date.now() }).where(mine);
++  const requeue = (retryAfterMs: number, reason: string) => {
++    const now = Date.now();
++    if (now - gen.createdAt > RULES.busyGiveUpMs) return fail('Google Flow stayed busy for 30 minutes. Generate this scene again later.');
++    console.log(`[workflow] Gen ${generationId} not accepted (${reason}), will retry`);
++    return db.update(videoGenerations).set({ status: 'queued', claimedAt: now + Math.min(Math.max(retryAfterMs, 10_000), 5 * 60_000), updatedAt: now }).where(mine);
++  };
+ 
++  let sent = false;
+   try {
+-    let referenceImageMediaId = project.baseImageMediaId;
+-    if (!referenceImageMediaId) {
+-      if (process.env.MOCK_USEAPI === 'true') {
+-        referenceImageMediaId = 'mock-media-id';
+-      } else {
+-        const tmpPath = await downloadImageToTmp(project.baseImagePath, UPLOADS_BUCKET());
+-        try {
+-          const uploaded = await provider.uploadReferenceImage({
+-            imagePath: tmpPath,
+-            contentType: guessContentType(project.baseImagePath),
+-            email: process.env.GOOGLE_FLOW_EMAIL!,
+-          });
+-          referenceImageMediaId = uploaded.mediaGenerationId ?? null;
+-        } finally {
+-          fs.unlink(tmpPath, () => {});
+-        }
+-        if (referenceImageMediaId) {
+-          await db
+-            .update(videoProjects)
+-            .set({ baseImageMediaId: referenceImageMediaId, updatedAt: now })
+-            .where(eq(videoProjects.id, project.id));
+-        }
+-      }
+-    }
++    const [screen] = await db.select().from(videoScreens).where(eq(videoScreens.id, gen.videoScreenId)).limit(1);
++    const [projectRows, pvRows] = await Promise.all([
++      screen ? db.select().from(videoProjects).where(eq(videoProjects.id, screen.videoProjectId)).limit(1) : Promise.resolve([]),
++      db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, gen.promptVersionId)).limit(1),
++    ]);
++    const project = (projectRows as typeof projectRows)[0];
++    const promptVersion = pvRows[0];
++    if (!screen || !project || !promptVersion) { await fail('Missing related records'); return; }
++    if (isDeletedProject(project)) { await fail(PROJECT_DELETED_MESSAGE); return; }
+ 
+     if (process.env.MOCK_USEAPI === 'true') {
+-      await db
+-        .update(videoGenerations)
+-        .set({ jobId: `mock-job-${now}`, status: 'completed', updatedAt: now })
+-        .where(eq(videoGenerations.id, generationId));
++      await db.update(videoGenerations).set({ jobId: `mock-job-${claimTime}`, status: 'completed', claimedAt: null, updatedAt: claimTime }).where(mine);
+       return;
+     }
+ 
++    let referenceImageMediaId = project.baseImageMediaId;
++    if (!referenceImageMediaId) {
++      const tmpPath = await downloadImageToTmp(project.baseImagePath, UPLOADS_BUCKET());
++      try {
++        const uploaded = await provider.uploadReferenceImage({
++          imagePath: tmpPath,
++          contentType: guessContentType(project.baseImagePath),
++          email: process.env.GOOGLE_FLOW_EMAIL!,
++        });
++        referenceImageMediaId = uploaded.mediaGenerationId ?? null;
++      } finally {
++        fs.unlink(tmpPath, () => {});
++      }
++      if (referenceImageMediaId) {
++        await db.update(videoProjects).set({ baseImageMediaId: referenceImageMediaId, updatedAt: Date.now() }).where(eq(videoProjects.id, project.id));
++      }
++    }
++
++    sent = true;
+     const result = await provider.submitGeneration({
+       prompt: promptVersion.promptText,
+       model: DEFAULT_MODEL(),
+       referenceImageMediaId: referenceImageMediaId!,
+-      duration,
++      duration: gen.durationSeconds ?? screen.durationSeconds ?? DEFAULT_DURATION(),
+       aspectRatio: 'portrait',
+-      correlationId: `screen-${gen.videoScreenId}-v${gen.promptVersionId}-q`,
++      correlationId: `screen-${gen.videoScreenId}-v${gen.promptVersionId}-g${gen.id}`,
+     });
+ 
+-    if (result.videoUrl) {
+-      const downloaded = await provider.downloadVideo({
+-        jobId: result.jobId,
+-        signedUrl: result.videoUrl,
+-        outputMediaGenerationId: result.mediaGenerationId ?? null,
+-        jobCompletedAt: now,
+-      });
++    // Logged before anything else: if the database write below fails, the job can still be found.
++    console.log(`[workflow] Gen ${generationId} accepted by the provider as job ${result.jobId}`);
++    // Accepted (and charged): record the job id first. claimed_at stays set while this call downloads, so the poller leaves the row alone.
++    await db.update(videoGenerations)
++      .set({ jobId: result.jobId, mediaGenerationId: result.mediaGenerationId ?? null, status: result.videoUrl ? 'processing' : 'pending', claimedAt: result.videoUrl ? claimTime : null, updatedAt: Date.now() })
++      .where(mine);
++    if (!result.videoUrl) return;
++
++    try {
++      const downloaded = await provider.downloadVideo({ jobId: result.jobId, signedUrl: result.videoUrl, outputMediaGenerationId: result.mediaGenerationId ?? null, jobCompletedAt: Date.now() });
+       let storagePath: string;
+       try {
+         storagePath = await uploadVideoToStorage(downloaded.tempPath, gen.videoScreenId, generationId);
+-      } catch (uploadErr: unknown) {
++      } catch (uploadErr) {
+         fs.unlink(downloaded.tempPath, () => {});
+         throw uploadErr;
+       }
+-      await db
+-        .update(videoGenerations)
+-        .set({ jobId: result.jobId, status: 'completed', videoStoragePath: storagePath, mediaGenerationId: result.mediaGenerationId ?? null, updatedAt: now })
+-        .where(eq(videoGenerations.id, generationId));
+-    } else {
+-      await db
+-        .update(videoGenerations)
+-        .set({ jobId: result.jobId, status: 'pending', updatedAt: now })
+-        .where(eq(videoGenerations.id, generationId));
++      await db.update(videoGenerations)
++        .set({ status: 'completed', videoStoragePath: storagePath, errorMessage: null, claimedAt: null, updatedAt: Date.now() })
++        .where(and(eq(videoGenerations.id, generationId), eq(videoGenerations.jobId, result.jobId)));
++    } catch (err) {
++      // The video exists at the provider. Keep the job: the poller fetches it again.
++      console.error(`[workflow] Gen ${generationId} was generated but could not be saved yet (will retry): ${(err as Error).message}`);
++      await db.update(videoGenerations).set({ status: 'pending', claimedAt: null, updatedAt: Date.now() })
++        .where(and(eq(videoGenerations.id, generationId), eq(videoGenerations.jobId, result.jobId), isNull(videoGenerations.videoStoragePath)));
+     }
+   } catch (err: unknown) {
+-    if (err instanceof RateLimitError) {
+-      // All accounts busy — reset to queued so the worker retries on the next tick
+-      await db
+-        .update(videoGenerations)
+-        .set({ status: 'queued', updatedAt: Date.now() })
+-        .where(eq(videoGenerations.id, generationId));
+-      console.log(`[workflow] Gen ${generationId} rate-limited, reset to queued (retry next tick)`);
++    const raw = err instanceof Error ? err.message : String(err);
++    console.error(`[workflow] Gen ${generationId} submit error: ${raw}`);
++    if (err instanceof RateLimitError) { await requeue(err.retryAfterMs, 'busy'); return; }
++    if (err instanceof ConfigurationError) { await requeue(60_000, 'Google Flow session is being re-verified'); return; }   // 596, documented: retry in about a minute
++    if (err instanceof UnexpectedProviderError && err.httpStatus === 503) { await requeue(30_000, 'temporarily unavailable'); return; }
++    if (err instanceof AuthenticationError) { await fail('Video provider authentication failed. Ask an admin to check the provider token.'); return; }
++    if (err instanceof UnexpectedProviderError && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408) {
++      await fail(err.httpStatus === 402 ? 'The video provider subscription or credits need attention.' : friendlyProviderFailure(raw));
+       return;
+     }
+-    await db
+-      .update(videoGenerations)
+-      .set({ status: 'failed', errorMessage: (err instanceof Error ? err.message : String(err)), updatedAt: Date.now() })
+-      .where(eq(videoGenerations.id, generationId));
+-    throw err;
++    // Before anything was sent nothing can have been charged; after that, only a definite refusal (above) is safe to call a plain failure.
++    await fail(sent ? UNCONFIRMED_MESSAGE : 'The video request could not be prepared. Please generate again.');
+   }
+ }
+ 
+-// ── Generate All Scenes ───────────────────────────────────────────────────────
++/**
++ * Queues one generation of a scene, at most one ACTIVE job per scene and prompt version: the scene row is locked, so simultaneous requests (a double
++ * click, two people, Generate with Generate All) take turns and the later ones get the existing job back. After it finishes, the same prompt can be
++ * generated again (an intentional extra take).
++ */
++export async function queueGeneration(
++  videoScreenId: number,
++  promptVersionId: number,
++  durationSeconds: number,
++  opts: { skipIfSceneBusy?: boolean } = {},
++): Promise<{ generationId: number; deduped: boolean }> {
++  return db.transaction(async (tx) => {
++    await tx.select({ id: videoScreens.id }).from(videoScreens).where(eq(videoScreens.id, videoScreenId)).for('update');
++    const [active] = await tx.select({ id: videoGenerations.id }).from(videoGenerations)
++      .where(and(eq(videoGenerations.videoScreenId, videoScreenId), inArray(videoGenerations.status, ['queued', 'pending', 'processing']),
++        opts.skipIfSceneBusy ? undefined : eq(videoGenerations.promptVersionId, promptVersionId)))
++      .limit(1);
++    if (active) return { generationId: active.id, deduped: true };
++    const now = Date.now();
++    const [row] = await tx.insert(videoGenerations)
++      .values({ videoScreenId, promptVersionId, jobId: null, status: 'queued', videoStoragePath: null, durationSeconds, createdAt: now, updatedAt: now })
++      .returning({ id: videoGenerations.id });
++    return { generationId: row.id, deduped: false };
++  });
++}
+ 
+ export async function enqueueAllSceneGenerations(
+   videoProjectId: number,
+@@ -803,18 +820,10 @@ export async function enqueueAllSceneGenerations(
+     .filter((s) => !s.approvedGenerationId)
+     .sort((a, b) => a.position - b.position);
+ 
+-  const now = Date.now();
+   const generationIds: number[] = [];
+   let skipped = 0;
+ 
+   for (const screen of screens) {
+-    const allGens = await db
+-      .select()
+-      .from(videoGenerations)
+-      .where(eq(videoGenerations.videoScreenId, screen.id));
+-    const existingActive = allGens.find((g) => ['queued', 'pending', 'processing'].includes(g.status));
+-    if (existingActive) { skipped++; continue; }
+-
+     const allVersions = await db
+       .select()
+       .from(screenPromptVersions)
+@@ -822,20 +831,9 @@ export async function enqueueAllSceneGenerations(
+     const latestPrompt = allVersions.sort((a, b) => b.version - a.version)[0];
+     if (!latestPrompt) { skipped++; continue; }
+ 
+-    const inserted = await db
+-      .insert(videoGenerations)
+-      .values({
+-        videoScreenId: screen.id,
+-        promptVersionId: latestPrompt.id,
+-        jobId: null,
+-        status: 'queued',
+-        videoStoragePath: null,
+-        durationSeconds: screen.durationSeconds ?? DEFAULT_DURATION(),
+-        createdAt: now,
+-        updatedAt: now,
+-      })
+-      .returning({ id: videoGenerations.id });
+-    generationIds.push(inserted[0].id);
++    // Same lock and rule as a single Generate, and here any active job of the scene counts.
++    const q = await queueGeneration(screen.id, latestPrompt.id, screen.durationSeconds ?? DEFAULT_DURATION(), { skipIfSceneBusy: true });
++    if (q.deduped) skipped++; else generationIds.push(q.generationId);
+   }
+ 
+   return { enqueued: generationIds.length, skipped, generationIds };
+@@ -875,137 +873,24 @@ export async function saveManualPromptEdit(
+ 
+ // ── Video Generation ─────────────────────────────────────────────────────────
+ 
++/**
++ * The Generate button: records the job and returns at once. The WORKER sends it to the provider, so a closed tab, a request time limit or a crashed
++ * web function can no longer lose a paid job. See submitQueuedGeneration.
++ */
+ export async function submitVideoGeneration(
+   videoProjectId: number,
+   videoScreenId: number,
+   promptVersionId: number,
+   durationOverride?: number,
+-  provider: VideoGenerationProvider = useapiProvider,
+-): Promise<{ generationId: number }> {
++): Promise<{ generationId: number; deduped: boolean }> {
+   const [projectRows, pvRows, screenRows] = await Promise.all([
+     db.select().from(videoProjects).where(eq(videoProjects.id, videoProjectId)).limit(1),
+     db.select().from(screenPromptVersions).where(eq(screenPromptVersions.id, promptVersionId)).limit(1),
+     db.select().from(videoScreens).where(eq(videoScreens.id, videoScreenId)).limit(1),
+   ]);
+-  const project = projectRows[0];
+-  const promptVersion = pvRows[0];
+-  const screen = screenRows[0];
+-  if (!project) throw new Error(`Video project ${videoProjectId} not found`);
+-  if (!promptVersion) throw new Error(`Prompt version ${promptVersionId} not found`);
+-
+-  const duration = durationOverride ?? screen?.durationSeconds ?? DEFAULT_DURATION();
+-
+-  let referenceImageMediaId = project.baseImageMediaId;
+-  if (!referenceImageMediaId) {
+-    if (process.env.MOCK_USEAPI === 'true') {
+-      referenceImageMediaId = 'mock-media-id';
+-    } else {
+-      const tmpPath = await downloadImageToTmp(project.baseImagePath, UPLOADS_BUCKET());
+-      try {
+-        const uploaded = await provider.uploadReferenceImage({
+-          imagePath: tmpPath,
+-          contentType: guessContentType(project.baseImagePath),
+-          email: process.env.GOOGLE_FLOW_EMAIL!,
+-        });
+-        referenceImageMediaId = uploaded.mediaGenerationId ?? null;
+-      } finally {
+-        fs.unlink(tmpPath, () => {});
+-      }
+-      if (referenceImageMediaId) {
+-        await db
+-          .update(videoProjects)
+-          .set({ baseImageMediaId: referenceImageMediaId, updatedAt: Date.now() })
+-          .where(eq(videoProjects.id, videoProjectId));
+-      }
+-    }
+-  }
+-
+-  const now = Date.now();
+-
+-  if (process.env.MOCK_USEAPI === 'true') {
+-    const inserted = await db
+-      .insert(videoGenerations)
+-      .values({
+-        videoScreenId,
+-        promptVersionId,
+-        jobId: `mock-job-${now}`,
+-        status: 'completed',
+-        videoStoragePath: null,
+-        durationSeconds: duration,
+-        createdAt: now,
+-        updatedAt: now,
+-      })
+-      .returning({ id: videoGenerations.id });
+-    return { generationId: inserted[0].id };
+-  }
+-
+-  const result = await provider.submitGeneration({
+-    prompt: promptVersion.promptText,
+-    model: DEFAULT_MODEL(),
+-    referenceImageMediaId,
+-    duration,
+-    aspectRatio: 'portrait',
+-    correlationId: `screen-${videoScreenId}-v${promptVersionId}`,
+-  });
+-
+-  if (result.videoUrl) {
+-    const downloaded = await provider.downloadVideo({
+-      jobId: result.jobId,
+-      signedUrl: result.videoUrl,
+-      outputMediaGenerationId: result.mediaGenerationId ?? null,
+-      jobCompletedAt: now,
+-    });
+-    // Insert the row first so we have the real generation ID for the storage path.
+-    // Also saves mediaGenerationId here — previously this was omitted, causing
+-    // compilation to fail with "clip is missing its media ID".
+-    const inserted = await db
+-      .insert(videoGenerations)
+-      .values({
+-        videoScreenId,
+-        promptVersionId,
+-        jobId: result.jobId ?? null,
+-        status: 'processing',
+-        videoStoragePath: null,
+-        mediaGenerationId: result.mediaGenerationId ?? null,
+-        durationSeconds: duration,
+-        createdAt: now,
+-        updatedAt: now,
+-      })
+-      .returning({ id: videoGenerations.id });
+-    const generationId = inserted[0].id;
+-    let storagePath: string;
+-    try {
+-      storagePath = await uploadVideoToStorage(downloaded.tempPath, videoScreenId, generationId);
+-    } catch (uploadErr: unknown) {
+-      fs.unlink(downloaded.tempPath, () => {});
+-      await db
+-        .update(videoGenerations)
+-        .set({ status: 'failed', errorMessage: (uploadErr instanceof Error ? uploadErr.message : String(uploadErr)), updatedAt: Date.now() })
+-        .where(eq(videoGenerations.id, generationId));
+-      throw uploadErr;
+-    }
+-    await db
+-      .update(videoGenerations)
+-      .set({ status: 'completed', videoStoragePath: storagePath, updatedAt: Date.now() })
+-      .where(eq(videoGenerations.id, generationId));
+-    return { generationId };
+-  }
+-
+-  const inserted = await db
+-    .insert(videoGenerations)
+-    .values({
+-      videoScreenId,
+-      promptVersionId,
+-      jobId: result.jobId ?? null,
+-      status: 'pending',
+-      videoStoragePath: null,
+-      durationSeconds: duration,
+-      createdAt: now,
+-      updatedAt: now,
+-    })
+-    .returning({ id: videoGenerations.id });
+-
+-  return { generationId: inserted[0].id };
++  if (!projectRows[0]) throw new Error(`Video project ${videoProjectId} not found`);
++  if (!pvRows[0] || pvRows[0].videoScreenId !== videoScreenId) throw new Error(`Prompt version ${promptVersionId} not found`);
++  return queueGeneration(videoScreenId, promptVersionId, durationOverride ?? screenRows[0]?.durationSeconds ?? DEFAULT_DURATION());
+ }
+ 
+ // ── Helpers ──────────────────────────────────────────────────────────────────
+diff --git a/src/worker/index.ts b/src/worker/index.ts
+index 72a35d3..392cd8e 100644
+--- a/src/worker/index.ts
++++ b/src/worker/index.ts
+@@ -1,11 +1,12 @@
+ import * as path from 'node:path';
++import { isVideoProjectDeleted, PROJECT_DELETED_MESSAGE } from '../lib/project-deletion';
+ import dotenv from 'dotenv';
+ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
+ // provider.ts uses STORAGE_DIR ?? './storage'; Vercel/GH Actions cwd is read-only so we default to /tmp
+ process.env.STORAGE_DIR ??= '/tmp';
+ 
+ import { acquireLock, releaseLock, closeLockConnection } from './lock';
+-import { processPendingCompilation, recoverStaleCompilations } from './compilation';
++import { activeCompilationId, processPendingCompilation, recoverStaleCompilations } from './compilation';
+ import { logStartupMemory, safely } from './container-memory';
+ import { validateEnv } from '../lib/startup-checks';
+ import { db } from '../db';
+@@ -18,21 +19,21 @@ import {
+ } from '../db/schema.pg';
+ import { eq, inArray, isNull, lt, and } from 'drizzle-orm';
+ import { useapiProvider } from '../providers/useapi/provider';
+-import { PermanentDownloadError, OutputExpiredError, AuthenticationError } from '../providers/useapi/errors';
++import { pollInFlightGenerations, recoverAbandonedGenerations } from '../services/generation-polling';
++import { mapLimit, roundRobin, RULES } from '../services/job-rules';
+ import {
+   extractAndStoreCreativeBrief,
+   generateInitialScreenPrompt,
+   submitQueuedGeneration,
+ } from '../services/video-workflow';
+-import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
+ import { startStudioWorker, stopStudioWorker, withTimeout } from './studio';
+ import { processOverlayIngest } from './overlay-ingest';
+ import { processCharacterClips } from './character-clips';
+ 
+ const POLL_INTERVAL_MS = 5_000;
+ const PROMPT_TASK_LEASE_MS = 10 * 60 * 1000;   // 10 min — enough for a Claude call
+-const VIDEO_GEN_LEASE_MS  = 2 * 60 * 60 * 1000; // 2 hr  — enough for a slow generation
+ const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
++const HEARTBEAT_LOG_MS = 5 * 60 * 1000;           // one status line every 5 min
+ 
+ export async function main(): Promise<void> {
+   validateEnv();
+@@ -48,6 +49,7 @@ export async function main(): Promise<void> {
+ 
+   process.on('SIGTERM', () => shutdown('SIGTERM'));
+   process.on('SIGINT',  () => shutdown('SIGINT'));
++  installCrashLogging();
+ 
+   await recoverStaleTasks();
+   await recoverStaleCompilations();
+@@ -73,36 +75,71 @@ async function recoverStaleTasks(): Promise<void> {
+       ),
+     );
+ 
+-  // Video generations stuck in processing past lease
+-  const staleVideoThreshold = now - VIDEO_GEN_LEASE_MS;
+-  await db
+-    .update(videoGenerations)
+-    .set({ status: 'queued', updatedAt: now })
+-    .where(
+-      and(
+-        eq(videoGenerations.status, 'processing'),
+-        lt(videoGenerations.claimedAt, staleVideoThreshold),
+-      ),
+-    );
++  // Video generations: a job the provider accepted is simply followed again; one that may or may not have been sent is never sent again.
++  await recoverAbandonedGenerations();
+ 
+   console.log('[worker] Stale task recovery complete.');
+ }
+ 
+-let tickStep = 'idle';
+-const inStep = async <T,>(name: string, fn: () => Promise<T>): Promise<T> => { tickStep = name; return fn(); };
++// ── Independent loops ───────────────────────────────────────────────────────────
++// Each kind of work has its own loop, so a slow compilation or a slow provider call holds up only itself. Job claiming in the database
++// (compare-and-set) is what makes this, and a second worker process, safe.
+ 
+-async function runLoop(): Promise<void> {
+-  console.log('[worker] Polling loop started.');
++const lastPass = new Map<string, number>();
++
++async function runLoopOf(name: string, pass: () => Promise<unknown>): Promise<void> {
++  console.log(`[worker] ${name} loop started.`);
+   while (true) {
+-    // Say which step a slow pass is on, so a step that stops answering is named in the log instead of freezing the loop silently.
+-    const watchdog = setInterval(() => console.warn(`[worker] tick still running after 20 s, at step: ${tickStep}`), 20_000);
+-    try { await tick(); }
+-    catch (err) { console.error('[worker] tick error (continuing):', (err as Error).message); }
+-    finally { clearInterval(watchdog); tickStep = 'idle'; }
++    // Say which loop is slow, so work that stops answering is named in the log instead of freezing silently.
++    const watchdog = setInterval(() => console.warn(`[worker] ${name} pass still running after 60 s`), 60_000);
++    try { await pass(); lastPass.set(name, Date.now()); }
++    catch (err) { console.error(`[worker] ${name} loop error (continuing):`, (err as Error).message); }
++    finally { clearInterval(watchdog); }
+     await sleep(POLL_INTERVAL_MS);
+   }
+ }
+ 
++/** Nothing should wait long unnoticed: queued for 10 minutes, or unfinished for an hour, is written to the log as a warning. */
++export async function reportStuckWork(now = Date.now()): Promise<{ queued: number[]; unfinished: number[] }> {
++  try {
++    const rows = await db.select({ id: videoGenerations.id, status: videoGenerations.status, createdAt: videoGenerations.createdAt }).from(videoGenerations).where(inArray(videoGenerations.status, ['queued', 'pending', 'processing']));
++    const queued = rows.filter((r) => r.status === 'queued' && now - r.createdAt > 10 * 60_000).map((r) => r.id);
++    const unfinished = rows.filter((r) => r.status !== 'queued' && now - r.createdAt > 60 * 60_000).map((r) => r.id);
++    if (queued.length || unfinished.length) console.warn(`[worker] STUCK_WORK queued>10m=[${queued.join(',')}] unfinished>1h=[${unfinished.join(',')}]`);
++    return { queued, unfinished };
++  } catch (err) {
++    console.warn('[worker] could not check for stuck work:', (err as Error).message);
++    return { queued: [], unfinished: [] };
++  }
++}
++
++function startHeartbeat(): void {
++  setInterval(() => {
++    const ages = [...lastPass].map(([name, at]) => `${name}=${Math.round((Date.now() - at) / 1000)}s`).join(' ');
++    void reportStuckWork();
++    console.log(`[worker] heartbeat rss=${Math.round(process.memoryUsage().rss / 1048576)}MB submitting=${submitting.size} last-completed-pass: ${ages}`);
++  }, HEARTBEAT_LOG_MS).unref();
++}
++
++let lastRecovery = 0;
++async function submissionPass(): Promise<void> {
++  if (Date.now() - lastRecovery > 60_000) { lastRecovery = Date.now(); await recoverAbandonedGenerations(); }
++  await startQueuedSubmissions();
++}
++
++async function runLoop(): Promise<void> {
++  startHeartbeat();
++  const mock = process.env.MOCK_USEAPI === 'true';
++  await Promise.all([
++    runLoopOf('prompt', () => processPromptTasks()),
++    runLoopOf('submit', submissionPass),
++    ...(mock ? [] : [
++      runLoopOf('poll', () => pollInFlightGenerations()),
++      runLoopOf('compile', () => processPendingCompilation()),
++    ]),
++  ]);
++}
++
+ /**
+  * Library clips (prepared for the timeline) and Character B-roll videos (sent to the video model, polled, stored). They run on their own loop,
+  * and each pass has a time limit, so one database call that never answers becomes a logged error and the next pass tries again.
+@@ -127,17 +164,6 @@ async function runBrollLoop(): Promise<void> {
+   }
+ }
+ 
+-async function tick(): Promise<void> {
+-  await inStep('prompt tasks', () => processPromptTasks());
+-  await inStep('queued generations', () => processQueuedGenerations());
+-
+-  if (process.env.MOCK_USEAPI === 'true') return;
+-
+-  await inStep('in-flight generations', () => pollInFlightGenerations());
+-  // Library clips and Character videos run on their own loop (runBrollLoop), not here.
+-  await inStep('pending compilations', () => processPendingCompilation());
+-}
+-
+ export async function processPromptTasks(): Promise<void> {
+   const allPending = await db
+     .select()
+@@ -182,17 +208,26 @@ export async function processPromptTasks(): Promise<void> {
+     }
+ 
+     const now = Date.now();
+-    await db
++    const claimed = await db
+       .update(promptGenerationTasks)
+       .set({ status: 'processing', claimedAt: now, updatedAt: now })
+-      .where(eq(promptGenerationTasks.id, task.id));
++      .where(and(eq(promptGenerationTasks.id, task.id), eq(promptGenerationTasks.status, 'pending')))
++      .returning({ id: promptGenerationTasks.id });
++    if (claimed.length === 0) continue;
++
++    // Never spend an AI call on a deleted project (a request that was already on its way can queue a task just after the delete).
++    if (await isVideoProjectDeleted(task.videoProjectId)) {
++      await db.update(promptGenerationTasks).set({ status: 'failed', claimedAt: null, errorMessage: PROJECT_DELETED_MESSAGE, updatedAt: Date.now() }).where(eq(promptGenerationTasks.id, task.id));
++      continue;
++    }
+ 
+     // Heartbeat interval: renew claimedAt while Claude is running
+     const heartbeat = setInterval(async () => {
+       await db
+         .update(promptGenerationTasks)
+         .set({ claimedAt: Date.now(), updatedAt: Date.now() })
+-        .where(eq(promptGenerationTasks.id, task.id));
++        .where(eq(promptGenerationTasks.id, task.id))
++        .catch((err) => console.warn(`[worker] prompt task ${task.id} lease renewal failed:`, (err as Error).message));
+     }, HEARTBEAT_MS);
+ 
+     try {
+@@ -253,123 +288,80 @@ export async function processPromptTasks(): Promise<void> {
+   }
+ }
+ 
+-export async function processQueuedGenerations(): Promise<void> {
++/** Queued jobs that may be sent now (not waiting out a "busy" delay), oldest first, projects taking turns. */
++async function readyToSubmit(): Promise<number[]> {
+   const queued = await db
+     .select()
+     .from(videoGenerations)
+     .where(eq(videoGenerations.status, 'queued'));
+-
+-  if (queued.length === 0) return;
+-  console.log(`[worker] Submitting ${queued.length} queued generation(s)…`);
+-
+-  for (const gen of queued) {
+-    try {
+-      await submitQueuedGeneration(gen.id, useapiProvider);
+-      console.log(`[worker] Queued gen ${gen.id} submitted`);
+-    } catch (err: unknown) {
+-      console.error(`[worker] Error submitting queued gen ${gen.id}:`, err);
+-    }
+-  }
++  const now = Date.now();
++  const ready = queued.filter((g) => !g.jobId && (!g.claimedAt || g.claimedAt <= now)).sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
++  if (ready.length === 0) return [];
++  const screens = await db.select({ id: videoScreens.id, projectId: videoScreens.videoProjectId }).from(videoScreens).where(inArray(videoScreens.id, ready.map((g) => g.videoScreenId)));
++  const projectOf = new Map(screens.map((sc) => [sc.id, sc.projectId]));
++  return roundRobin(ready, (g) => projectOf.get(g.videoScreenId) ?? 0).map((g) => g.id);
+ }
+ 
+-async function pollInFlightGenerations(): Promise<void> {
+-  const pending = await db
+-    .select()
+-    .from(videoGenerations)
+-    .where(inArray(videoGenerations.status, ['pending', 'processing']));
+-
+-  if (pending.length === 0) return;
+-  console.log(`[worker] Polling ${pending.length} job(s)…`);
+-
+-  for (const gen of pending) {
+-    if (!gen.jobId) continue;
+-    try {
+-      const result = await useapiProvider.pollJob(gen.jobId);
+-      const now = Date.now();
+-
+-      if (typeof result.remainingCredits === 'number') {
+-        db.update(adminSettings)
+-          .set({ lastSeenCredits: result.remainingCredits, lastSeenCreditsAt: now })
+-          .where(eq(adminSettings.id, 1))
+-          .catch(() => {});
+-      }
++const submitOne = async (id: number) => {
++  try { await submitQueuedGeneration(id, useapiProvider); }
++  catch (err: unknown) { console.error(`[worker] Error submitting queued gen ${id}:`, err); }
++};
++
++const submitting = new Set<number>();
++/** Fills the free submission slots without waiting for them: a submission can take minutes and must not hold up the ones behind it. */
++export async function startQueuedSubmissions(): Promise<Promise<void>[]> {
++  const free = RULES.submitConcurrency() - submitting.size;
++  if (stopping || free <= 0) return [];
++  const ids = (await readyToSubmit()).filter((id) => !submitting.has(id)).slice(0, free);
++  return ids.map((id) => {
++    submitting.add(id);
++    console.log(`[worker] Submitting gen ${id}`);
++    const run = submitOne(id).finally(() => { submitting.delete(id); inFlightSubmissions.delete(run); });
++    inFlightSubmissions.add(run);
++    return run;
++  });
++}
+ 
+-      if (result.status === 'completed' && result.videoUrl) {
+-        try {
+-          const downloaded = await useapiProvider.downloadVideo({
+-            jobId: gen.jobId,
+-            signedUrl: result.videoUrl,
+-            outputMediaGenerationId: result.outputMediaGenerationId ?? null,
+-            jobCompletedAt: now,
+-          });
+-          let storagePath: string;
+-          try {
+-            storagePath = await uploadVideoToStorage(downloaded.tempPath, gen.videoScreenId, gen.id);
+-          } catch (uploadErr: unknown) {
+-            const fsP = await import('node:fs/promises');
+-            await fsP.unlink(downloaded.tempPath).catch(() => {});
+-            throw uploadErr;
+-          }
+-          await db
+-            .update(videoGenerations)
+-            .set({ status: 'completed', videoStoragePath: storagePath, mediaGenerationId: result.outputMediaGenerationId ?? null, claimedAt: null, updatedAt: now })
+-            .where(eq(videoGenerations.id, gen.id));
+-          console.log(`[worker] Gen ${gen.id} completed → ${storagePath}`);
+-        } catch (dlErr: unknown) {
+-          if (
+-            dlErr instanceof PermanentDownloadError ||
+-            dlErr instanceof OutputExpiredError ||
+-            dlErr instanceof AuthenticationError
+-          ) {
+-            await db
+-              .update(videoGenerations)
+-              .set({ status: 'failed', errorMessage: (dlErr as Error).message, claimedAt: null, updatedAt: now })
+-              .where(eq(videoGenerations.id, gen.id));
+-            console.error(`[worker] Gen ${gen.id} download permanently failed: ${(dlErr as Error).message}`);
+-          } else {
+-            console.error(`[worker] Gen ${gen.id} download transient error (will retry):`, dlErr);
+-          }
+-        }
+-      } else if (result.status === 'completed' && !result.videoUrl) {
+-        if (gen.videoStoragePath) {
+-          // The synchronous submit path already downloaded and stored the video.
+-          // The poll saw 'completed' but no URL because the signed URL expired.
+-          // Trust the stored path and mark it done.
+-          await db
+-            .update(videoGenerations)
+-            .set({ status: 'completed', errorMessage: null, claimedAt: null, updatedAt: now })
+-            .where(eq(videoGenerations.id, gen.id));
+-          console.log(`[worker] Gen ${gen.id} already stored at ${gen.videoStoragePath}, marking completed`);
+-        } else {
+-          await db
+-            .update(videoGenerations)
+-            .set({ status: 'failed', errorMessage: 'Video completed but URL was not returned by provider', claimedAt: null, updatedAt: now })
+-            .where(eq(videoGenerations.id, gen.id));
+-        }
+-      } else if (result.status === 'failed') {
+-        await db
+-          .update(videoGenerations)
+-          .set({ status: 'failed', errorMessage: result.errorMessage ?? 'Provider reported failure', claimedAt: null, updatedAt: now })
+-          .where(eq(videoGenerations.id, gen.id));
+-        console.log(`[worker] Gen ${gen.id} failed: ${result.errorMessage}`);
+-      } else if (result.status === 'started' && gen.status === 'pending') {
+-        await db
+-          .update(videoGenerations)
+-          .set({ status: 'processing', claimedAt: now, updatedAt: now })
+-          .where(eq(videoGenerations.id, gen.id));
+-      }
+-    } catch (err: unknown) {
+-      console.error(`[worker] Error polling gen ${gen.id}:`, err);
+-    }
+-  }
++/** One complete pass over the queue (used by tests and for a single run). */
++export async function processQueuedGenerations(): Promise<void> {
++  await mapLimit(await readyToSubmit(), RULES.submitConcurrency(), submitOne);
+ }
+ 
+ function sleep(ms: number): Promise<void> {
+   return new Promise((resolve) => setTimeout(resolve, ms));
+ }
+ 
++/** A crash still ends the process (the host restarts it), but never silently: what was running and how much memory it held are written first. */
++function installCrashLogging(): void {
++  const report = (kind: string, err: unknown) => {
++    const loops = [...lastPass].map(([name, at]) => `${name}=${Math.round((Date.now() - at) / 1000)}s`).join(' ');
++    console.error(`[worker] FATAL ${kind}: ${(err as Error)?.stack ?? String(err)}\n[worker] at crash: rss=${Math.round(process.memoryUsage().rss / 1048576)}MB submitting=[${[...submitting].join(',')}] compiling=${activeCompilationId ?? 'none'} ${loops}`);
++    process.exit(1);
++  };
++  process.on('uncaughtException', (err) => report('uncaughtException', err));
++  process.on('unhandledRejection', (reason) => report('unhandledRejection', reason));
++}
++
++let stopping = false;
++/** How long a shutdown waits for submissions already with the provider, so their job ids get saved. Render allows 30 s after SIGTERM. */
++const SHUTDOWN_DRAIN_MS = 25_000;
++const inFlightSubmissions = new Set<Promise<void>>();
++
++/** Stops taking new submissions and waits (bounded) for the ones already sent. Returns how many were still unanswered. */
++export async function drainSubmissions(limitMs = SHUTDOWN_DRAIN_MS): Promise<number> {
++  stopping = true;
++  await Promise.race([Promise.allSettled([...inFlightSubmissions]), new Promise((r) => setTimeout(r, limitMs).unref?.())]);
++  return inFlightSubmissions.size;
++}
++export const resumeSubmissionsForTests = () => { stopping = false; };
++
++let shuttingDown = false;
+ async function shutdown(signal: string): Promise<void> {
+-  console.log(`[worker] ${signal} received. Releasing lock and exiting.`);
++  if (shuttingDown) return;                                  // a second signal must not cut the wait short
++  shuttingDown = true;
++  console.log(`[worker] ${signal} received. Finishing in-flight submissions, then exiting.`);
++  const left = await drainSubmissions();
++  if (left > 0) console.warn(`[worker] ${left} submission(s) had no answer yet (gens ${[...submitting].join(',')}). They will be marked "could not confirm" and not re-sent.`);
+   // Hand back claimed Studio images before the process ends, but never let that hold up the shutdown (at most 5 s).
+   await Promise.race([stopStudioWorker().catch(() => {}), sleep(5_000)]);
+   await releaseLock();

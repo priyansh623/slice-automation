@@ -33,7 +33,8 @@ function makeChain(resolveValue: unknown) {
   chain.from      = self;
   chain.where     = self;
   chain.orderBy   = self;
-  chain.limit     = () => Promise.resolve(resolveValue);
+  chain.limit     = () => Object.assign(Promise.resolve(resolveValue), { offset: () => Promise.resolve(resolveValue) });
+  chain.offset    = () => Promise.resolve(resolveValue);
   chain.update    = self;
   chain.set       = self;
   chain.insert    = self;
@@ -285,7 +286,7 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
   it('returns 401 when unauthenticated', async () => {
     await mockAuth(null);
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     expect(res.status).toBe(401);
   });
 
@@ -297,15 +298,16 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     let call = 0;
     (db as Record<string, unknown>).select = vi.fn(() => {
       call++;
-      if (call === 1) return makeChain([freshProject(), freshProject({ id: 2, name: 'P2' })]); // both fresh
+      if (call === 1) return makeChain([{ all: 1, needs: 0, prod: 0, comp: 0 }]); // the page's counts
+      if (call === 2) return makeChain([freshProject(), freshProject({ id: 2, name: 'P2' })]); // both fresh
       return makeChain([]); // screens
     });
     (db as Record<string, unknown>).update = vi.fn(() => makeChain([]));
 
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     expect(res.status).toBe(200);
-    const body = await res.json() as Array<{ baseImagePreviewUrl: string }>;
+    const body = ((await res.json()) as { projects: Array<{ baseImagePreviewUrl: string }> }).projects;
     // The only Storage call is the one batched lookup for the (here missing) thumbnails; the originals' cached URLs are used.
     expect(signUrlsMock).toHaveBeenCalledOnce();
     expect((signUrlsMock.mock.calls[0] as unknown[])[0]).toEqual(expect.arrayContaining([expect.stringContaining('/thumbs/')]));
@@ -324,15 +326,16 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     let call = 0;
     (db as Record<string, unknown>).select = vi.fn(() => {
       call++;
-      if (call === 1) return makeChain([freshProject({ baseImageSignedUrl: null, baseImageSignedUrlExpiresAt: null })]);
+      if (call === 1) return makeChain([{ all: 1, needs: 0, prod: 0, comp: 0 }]); // the page's counts
+      if (call === 2) return makeChain([freshProject({ baseImageSignedUrl: null, baseImageSignedUrlExpiresAt: null })]);
       return makeChain([]);
     });
     (db as Record<string, unknown>).update = updateMock;
 
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     expect(res.status).toBe(200);
-    const body = await res.json() as Array<{ baseImagePreviewUrl: string }>;
+    const body = ((await res.json()) as { projects: Array<{ baseImagePreviewUrl: string }> }).projects;
     // One batched lookup for thumbnails (none exist here), then the original is signed as before.
     expect(signUrlsMock).toHaveBeenCalledTimes(2);
     expect(body[0].baseImagePreviewUrl).toBe(newUrl);
@@ -349,15 +352,16 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     let call = 0;
     (db as Record<string, unknown>).select = vi.fn(() => {
       call++;
-      if (call === 1) return makeChain([freshProject({ baseImageSignedUrl: oldUrl, baseImageSignedUrlExpiresAt: soonExpiry })]);
+      if (call === 1) return makeChain([{ all: 1, needs: 0, prod: 0, comp: 0 }]); // the page's counts
+      if (call === 2) return makeChain([freshProject({ baseImageSignedUrl: oldUrl, baseImageSignedUrlExpiresAt: soonExpiry })]);
       return makeChain([]);
     });
     (db as Record<string, unknown>).update = vi.fn(() => makeChain([]));
 
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     expect(res.status).toBe(200);
-    const body = await res.json() as Array<{ baseImagePreviewUrl: string }>;
+    const body = ((await res.json()) as { projects: Array<{ baseImagePreviewUrl: string }> }).projects;
     expect(body[0].baseImagePreviewUrl).toBe(oldUrl);
   });
 
@@ -370,7 +374,8 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     let call = 0;
     (db as Record<string, unknown>).select = vi.fn(() => {
       call++;
-      if (call === 1) return makeChain([freshProject({
+      if (call === 1) return makeChain([{ all: 1, needs: 0, prod: 0, comp: 0 }]); // the page's counts
+      if (call === 2) return makeChain([freshProject({
         baseImageSignedUrl: 'https://cdn.example.com/expired.jpg',
         baseImageSignedUrlExpiresAt: expiredAt,
       })]);
@@ -379,9 +384,9 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     (db as Record<string, unknown>).update = vi.fn(() => makeChain([]));
 
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     expect(res.status).toBe(200);
-    const body = await res.json() as Array<{ baseImagePreviewUrl: string | null }>;
+    const body = ((await res.json()) as { projects: Array<{ baseImagePreviewUrl: string | null }> }).projects;
     expect(body[0].baseImagePreviewUrl).toBeNull();
   });
 
@@ -395,15 +400,16 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     let call = 0;
     (db as Record<string, unknown>).select = vi.fn(() => {
       call++;
-      if (call === 1) return makeChain([freshProject({ userId: 'user-1' })]);
+      if (call === 1) return makeChain([{ all: 1, needs: 0, prod: 0, comp: 0 }]); // the page's counts
+      if (call === 2) return makeChain([freshProject({ userId: 'user-1' })]);
       return makeChain([]);
     });
     (db as Record<string, unknown>).update = vi.fn(() => makeChain([]));
 
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     expect(res.status).toBe(200);
-    const body = await res.json() as Array<{ id: number }>;
+    const body = ((await res.json()) as { projects: Array<{ id: number }> }).projects;
     // All returned projects belong to user-1 (the mock only returns theirs)
     expect(body).toHaveLength(1);
     expect(body[0].id).toBe(1);
@@ -427,15 +433,16 @@ describe('GET /api/v1/video-projects (dashboard) — signed URL cache [actual-ro
     let call = 0;
     (db as Record<string, unknown>).select = vi.fn(() => {
       call++;
-      if (call === 1) return makeChain([freshProject({ baseImageSignedUrl: null, baseImageSignedUrlExpiresAt: null })]);
+      if (call === 1) return makeChain([{ all: 1, needs: 0, prod: 0, comp: 0 }]); // the page's counts
+      if (call === 2) return makeChain([freshProject({ baseImageSignedUrl: null, baseImageSignedUrlExpiresAt: null })]);
       return makeChain([]);
     });
 
     const { GET } = await import('@/app/api/v1/video-projects/route');
-    const res = await GET();
+    const res = await GET(req());
     // Should still return 200 — cache write failure is non-fatal
     expect(res.status).toBe(200);
-    const body = await res.json() as Array<{ baseImagePreviewUrl: string }>;
+    const body = ((await res.json()) as { projects: Array<{ baseImagePreviewUrl: string }> }).projects;
     expect(body[0].baseImagePreviewUrl).toBe(newUrl);
   });
 });

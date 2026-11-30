@@ -69,6 +69,8 @@ export interface CompositeOverlay {
   /** Where in the overlay clip it starts playing. */
   sourceStartMs: number;
   file: string;
+  /** Hold the picture to the very end of its window (the editor's inserts), so no single frame of the base shows between two of them. */
+  hold?: boolean;
 }
 
 const sec = (ms: number): string => (ms / 1000).toFixed(6);
@@ -82,11 +84,14 @@ export function buildOverlayFilterComplex(base: Pick<ClipInfo, 'width' | 'height
     const input = i + 1;
     // Cover the whole frame (crop what overflows), match the base's frame rate and pixel format, and start its first frame at the
     // start of its window on the base video's own clock.
-    const start = base.videoStartSec + o.startMs / 1000;
-    const end = base.videoStartSec + o.endMs / 1000;
-    parts.push(`[${input}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps},format=yuv420p,setpts=PTS-STARTPTS+${start.toFixed(6)}/TB[ov${i}]`);
+    // A held insert sits on the base's frame grid: its first and last frame are whole frames, and the end of one is the start of the next.
+    const grid = (ms: number) => (o.hold ? Math.round((ms / 1000) * fps) / fps : ms / 1000);
+    const start = base.videoStartSec + grid(o.startMs);
+    const end = base.videoStartSec + grid(o.endMs);
+    const when = o.hold ? `gte(t,${(start - 0.004).toFixed(6)})*lt(t,${(end - 0.004).toFixed(6)})` : `between(t,${start.toFixed(6)},${end.toFixed(6)})`;
+    parts.push(`[${input}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps},format=yuv420p,setpts=PTS-STARTPTS+${(o.hold ? start - 0.004 : start).toFixed(6)}/TB[ov${i}]`);
     const out = i === overlays.length - 1 ? 'vout' : `v${i}`;
-    parts.push(`[${last}][ov${i}]overlay=0:0:enable='between(t,${start.toFixed(6)},${end.toFixed(6)})':eof_action=pass:format=yuv420[${out}]`);
+    parts.push(`[${last}][ov${i}]overlay=0:0:enable='${when}':eof_action=${o.hold ? 'repeat' : 'pass'}:format=yuv420[${out}]`);
     last = out;
   });
   return parts.join(';');
@@ -96,7 +101,7 @@ export function buildOverlayArgs(base: ClipInfo, overlays: readonly CompositeOve
   const inputs: string[] = ['-threads', '1', '-i', basePath];
   for (const o of overlays) {
     // -an: the overlay's audio is never even decoded. -ss/-t cut the part that is shown.
-    inputs.push('-an', '-threads', '1', '-ss', sec(o.sourceStartMs), '-t', sec(o.endMs - o.startMs), '-i', o.file);
+    inputs.push('-an', '-threads', '1', '-ss', sec(o.sourceStartMs), '-t', sec(o.endMs - o.startMs + (o.hold ? 100 : 0)), '-i', o.file);
   }
   const audio = !base.hasAudio ? ['-an'] : base.audioCodec === 'aac' ? ['-map', '0:a', '-c:a', 'copy'] : ['-map', '0:a', '-c:a', 'aac', '-b:a', '128k'];
   return [
@@ -173,6 +178,15 @@ export async function normaliseOverlayClipSync(inputPath: string, outputPath: st
   if (info.hasAudio) throw new Error('The prepared clip unexpectedly has an audio stream');
   const stat = await fs.stat(outputPath);
   return { width: info.width, height: info.height, fps: info.fps, durationMs: Math.round(info.durationSec * 1000), bytes: stat.size };
+}
+
+/** A still picture as a silent 9:16 video (fills the frame, cropping what does not fit). Used for picture B-roll. */
+export async function stillToClip(imagePath: string, outputPath: string, seconds: number, timeoutMs = 45_000): Promise<void> {
+  if (!ffmpegStaticPath) throw new Error('ffmpeg-static binary not found');
+  const run = runWithKillTimeout(ffmpegStaticPath, ['-y', '-nostdin', '-loglevel', 'error', '-loop', '1', '-i', imagePath, '-t', String(seconds), '-an',
+    '-vf', `scale=${NORMALISED_WIDTH}:${NORMALISED_HEIGHT}:force_original_aspect_ratio=increase,crop=${NORMALISED_WIDTH}:${NORMALISED_HEIGHT},setsar=1,fps=${NORMALISED_FPS},format=yuv420p`,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-movflags', '+faststart', outputPath], timeoutMs);
+  if (run.timedOut || run.spawnError || run.status !== 0) throw new Error(`FFmpeg could not read the image: ${(run.spawnError ?? run.stderr ?? 'timed out').toString().slice(-300)}`);
 }
 
 /** A scratch directory under the OS temp dir. The caller removes it. */

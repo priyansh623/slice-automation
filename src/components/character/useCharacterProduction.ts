@@ -3,12 +3,13 @@
 import { visibleInterval } from '@/lib/client/visible-interval';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, post, type CompItem, type Composition } from '@/components/composition/types';
+import { invalidate } from '@/lib/client-cache';
 
 export interface CharRow {
   key: string; assetId: number; screenId: number; sceneNumber: number | string; action: string;
   itemId?: number; item?: CompItem; /** the Scene Pack image the pick came from */ thumb: string | null; startError?: string; starting: boolean;
 }
-interface SelResponse { selection: { character: Array<{ assetId: number; screenId: number; action: string; itemId?: number }> }; scenes: Array<{ screenId: number; sceneNumber: number }>; previews?: { assets: Record<number, string | null> } }
+interface SelResponse { items: CompItem[]; imageGeneration: Composition['imageGeneration']; videoGeneration: Composition['videoGeneration']; selection: { character: Array<{ assetId: number; screenId: number; action: string; itemId?: number }> }; scenes: Array<{ screenId: number; sceneNumber: number }>; previews?: { assets: Record<number, string | null> } }
 
 /**
  * The Character B-roll of a project on the Generation screen. Entering the screen only reads. The personalised image of a picked image starts when the
@@ -25,9 +26,10 @@ export function useCharacterProduction(projectId: string) {
   const startErrorsRef = useRef(startErrors); startErrorsRef.current = startErrors;
 
   const load = useCallback(async () => {
-    const [s, c] = await Promise.all([api<SelResponse>(`${base}/broll-selection`), api<Composition>(`${base}/composition`)]);
-    if (!s.ok || !c.ok) { setLoaded(true); return null; }
-    const comp2 = c.data as unknown as Composition; setComp(comp2); setEnabled(true);
+    // ONE narrow read (picks, scenes' words, the Character items and whether generation can run). The whole composition is not read here.
+    const s = await api<SelResponse>(`${base}/broll-selection/character-overview`);
+    if (!s.ok) { setLoaded(true); return null; }
+    const comp2 = { items: s.data.items, imageGeneration: s.data.imageGeneration, videoGeneration: s.data.videoGeneration } as unknown as Composition; setComp(comp2); setEnabled(true);
     const no = new Map(s.data.scenes.map((x) => [x.screenId, x.sceneNumber]));
     const next: CharRow[] = s.data.selection.character.map((p) => ({
       key: `${p.assetId}-${p.screenId}`, assetId: p.assetId, screenId: p.screenId, sceneNumber: no.get(p.screenId) ?? '?', action: p.action, itemId: p.itemId,
@@ -42,6 +44,7 @@ export function useCharacterProduction(projectId: string) {
     setStarting((p) => new Set(p).add(r.key));
     const res = await post(`${base}/broll-selection/character-start`, { assetId: r.assetId, screenId: r.screenId });
     setStarting((p) => { const n = new Set(p); n.delete(r.key); return n; });
+    invalidate(`${base}/broll-selection`);
     if (!res.ok && res.data.code !== 'already_started') setStartErrors((p) => ({ ...p, [r.key]: res.data.error ?? 'Could not start this image.' }));
     else setStartErrors((p) => { const { [r.key]: _gone, ...rest } = p; void _gone; return rest; });
     await load();
@@ -67,6 +70,7 @@ export function useCharacterProduction(projectId: string) {
   const removeOne = useCallback(async (r: Pick<CharRow, 'assetId' | 'screenId'>) => {
     setError('');
     const res = await post(`${base}/broll-selection/character-remove`, { assetId: r.assetId, screenId: r.screenId });
+    invalidate(`${base}/broll-selection`);
     if (!res.ok) setError(res.data.error ?? 'Could not remove it.');
     await load();
     return res.ok;

@@ -17,6 +17,7 @@
  * Clips are matched by the database id in imported.json and checked against storagePath and
  * title before anything is written. Safe to re-run.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import dotenv from 'dotenv';

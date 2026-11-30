@@ -22,6 +22,8 @@ export interface VideoProject {
   id: number;
   name: string;
   baseImagePreviewUrl?: string;
+  /** How many scenes are in the deleted list (the list itself is read when that section is opened). */
+  deletedSceneCount?: number;
   screens: Screen[];
 }
 

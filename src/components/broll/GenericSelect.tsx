@@ -2,13 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Search, Sparkles } from 'lucide-react';
-import { api } from '@/components/composition/types';
-import { searchClips } from '@/lib/broll-search';
-import { recommendClips } from '@/lib/broll-recommend';
+import { cachedGet } from '@/lib/client-cache';
 import { SceneHint, ScenePicker, ScriptRail, Tray, type TrayItem } from './parts';
 import type { useBrollSelection } from './useBrollSelection';
 
-interface Clip { id: number; title: string; signedUrl: string | null; durationSeconds: number | null; userTags: string | null; subject: string | null; activity: string | null; setting: string | null; brand: string | null; description: string | null; categoryIds: number[]; brands?: { brandName: string | null; role: string }[]; createdAt: number }
+interface Clip { id: number; title: string; signedUrl: string | null; durationSeconds: number | null; userTags: string | null; subject: string | null; activity: string | null; setting: string | null; categoryIds: number[]; /** why the script points to it (recommended clips only) */ note?: string; /** the scenes it was matched for */ scenes?: number[] }
 interface Cat { id: number; name: string; slug: string; scope: string; brandScope: string | null; parentId: number | null; sortOrder: number; children: Cat[] }
 const tagsOf = (raw: string | null): string[] => { if (!raw) return []; try { const v = JSON.parse(raw); return Array.isArray(v) ? v : []; } catch { return []; } };
 const dur = (s: number | null) => (s ? `0:${String(Math.floor(s)).padStart(2, '0')}` : '');
@@ -20,47 +18,53 @@ const flat = (nodes: Cat[]): Cat[] => nodes.flatMap((n) => [n, ...flat(n.childre
  * Ticking a clip asks which scene it is for. Nothing is generated here.
  */
 export default function GenericSelect({ b, onDone }: { b: ReturnType<typeof useBrollSelection>; onDone: () => void }) {
-  const { scenes, sel, saving, message, save, setClipScenes, removeClip } = b;
-  const [clips, setClips] = useState<Clip[] | null>(null); const [cats, setCats] = useState<Cat[]>([]);
-  const [q, setQ] = useState(''); const [catId, setCatId] = useState<number | null>(null); const [focus, setFocus] = useState<number | null>(null);
+  const { base, scenes, sel, saving, message, save, setClipScenes, removeClip, clipPreviews } = b;
+  const [items, setItems] = useState<Clip[]>([]); const [cats, setCats] = useState<Cat[]>([]);
+  const [meta, setMeta] = useState<{ page: number; total: number; hasMore: boolean; recCats: Set<number> }>({ page: 0, total: 0, hasMore: false, recCats: new Set() });
+  const [loading, setLoading] = useState(true); const [loadingMore, setLoadingMore] = useState(false); const [error, setError] = useState('');
+  const [q, setQ] = useState(''); const [debounced, setDebounced] = useState(''); const [catId, setCatId] = useState<number | null>(null); const [focus, setFocus] = useState<number | null>(null);
   const [picker, setPicker] = useState<Clip | null>(null);
+  const [known, setKnown] = useState<Record<number, Clip>>({});      // every clip seen so far, so the tray and the picker never need the whole library
+  const seq = useRef(0);
 
+  // The category chips (small, and the same for everyone): kept for a while, shared with any other picker.
   useEffect(() => {
-    api<Clip[]>('/api/v1/broll').then((r) => r.ok && setClips(r.data as unknown as Clip[]));
-    api<unknown>('/api/v1/broll/categories').then((r) => { const d = r.data as unknown; setCats((Array.isArray(d) ? d : (d as { categories?: Cat[] })?.categories ?? []) as Cat[]); }).catch(() => undefined);
+    cachedGet<unknown>('/api/v1/broll/categories', 5 * 60_000).then((r) => { const d = r.data as unknown; setCats((Array.isArray(d) ? d : (d as { categories?: Cat[] })?.categories ?? []) as Cat[]); }).catch(() => undefined);
   }, []);
+  useEffect(() => { const t = setTimeout(() => setDebounced(q.trim()), 300); return () => clearTimeout(t); }, [q]);
+
+  // ONE page (20 clips) from the server: searched, filtered by category and ordered by what the chosen scene (or the whole script) points to. Another page is only
+  // read when "Load more" is pressed. Changing the scene, search or category starts again from the first page; an older answer is never shown.
+  const fetchPage = async (page: number) => {
+    const mine = ++seq.current;
+    const qs = new URLSearchParams({ page: String(page), pageSize: '20' }); if (debounced) qs.set('q', debounced); if (catId !== null) qs.set('categoryId', String(catId)); if (focus !== null) qs.set('screenId', String(focus));
+    const r = await cachedGet<{ clips: Clip[]; page: number; total: number; hasMore: boolean; recommendedCategoryIds: number[] }>(`${base}/broll-library?${qs}`);
+    if (mine !== seq.current) return;
+    if (!r.ok) { setError(r.data.error ?? 'Could not load the library.'); setLoading(false); setLoadingMore(false); return; }
+    setError('');
+    setItems((cur) => (page === 1 ? r.data.clips : [...cur, ...r.data.clips.filter((c) => !cur.some((x) => x.id === c.id))]));
+    setKnown((cur) => ({ ...cur, ...Object.fromEntries(r.data.clips.map((c) => [c.id, c])) }));
+    setMeta({ page, total: r.data.total, hasMore: r.data.hasMore, recCats: page === 1 ? new Set(r.data.recommendedCategoryIds) : meta.recCats });
+    setLoading(false); setLoadingMore(false);
+  };
+  useEffect(() => { setLoading(true); void fetchPage(1); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [debounced, catId, focus, base]);
+
   const all = useMemo(() => flat(cats), [cats]);
-  const topOf = useMemo(() => { const parent = new Map(all.map((c) => [c.id, c.parentId])); return (id: number): number => { let cur = id; for (let i = 0; i < 8; i++) { const p = parent.get(cur); if (p == null) return cur; cur = p; } return cur; }; }, [all]);
-  const descendants = (c: Cat): number[] => [c.id, ...(c.children ?? []).flatMap(descendants)];
-
-  // What the script points to (see lib/broll-recommend.ts): the clips, and the top-level categories those clips belong to.
-  const rec = useMemo(() => {
-    const list = clips ? recommendClips(scenes.filter((x) => focus === null || x.screenId === focus), clips, all) : [];
-    const catScore = new Map<number, number>();
-    for (const e of list) for (const cid of e.clip.categoryIds ?? []) { const t = topOf(cid); catScore.set(t, (catScore.get(t) ?? 0) + 1); }
-    return { clips: list, cats: catScore };
-  }, [clips, scenes, focus, all, topOf]);
-
-  const top = useMemo(() => cats.filter((c) => c.parentId == null).sort((a, b2) => (rec.cats.get(b2.id) ?? 0) - (rec.cats.get(a.id) ?? 0) || a.sortOrder - b2.sortOrder), [cats, rec]);
+  const top = useMemo(() => cats.filter((c) => c.parentId == null).sort((a, b2) => Number(meta.recCats.has(b2.id)) - Number(meta.recCats.has(a.id)) || a.sortOrder - b2.sortOrder), [cats, meta.recCats]);
+  void all;
   const activeCat = top.find((c) => c.id === catId) ?? null;
-  const shown = useMemo(() => {
-    if (!clips) return [];
-    let list = q.trim() ? searchClips(q, clips, all).hits.map((h) => h.clip) : clips;
-    if (activeCat) { const ids = new Set(descendants(activeCat)); list = list.filter((c) => (c.categoryIds ?? []).some((x) => ids.has(x))); }
-    return list;
-  }, [clips, q, activeCat, all]);
-  const recIds = new Set(rec.clips.map((r) => r.clip.id));
+  const recommended = !debounced ? items.filter((c) => c.note) : [];
+  const rest = items.filter((c) => !(recommended.length > 0 && c.note));
 
   const counts: Record<number, number> = {}; for (const g of sel.generic) counts[g.screenId] = (counts[g.screenId] ?? 0) + 1;
   const sceneNo = (sid: number) => scenes.find((s) => s.screenId === sid)?.sceneNumber ?? '?';
-  const clipOf = (id: number) => clips?.find((c) => c.id === id);
-  const tray: TrayItem[] = sel.generic.map((g) => ({ key: `${g.clipId}:${g.screenId}`, url: clipOf(g.clipId)?.signedUrl ?? null, kind: 'video', sceneNumber: sceneNo(g.screenId), onRemove: () => removeClip(g.clipId, g.screenId) }));
-  const chip = (label: string, active: boolean, recommended: boolean, onClick: () => void) => (
-    <button key={label} onClick={onClick} aria-pressed={active} style={{ height: 38, padding: '0 16px', borderRadius: 10, border: active ? '2px solid #6C47FF' : recommended ? '1.5px solid #B7A6FF' : '1px solid #E4E4E0', background: active ? '#fff' : recommended ? '#F5F3FF' : '#fff', font: '500 14px/1 Satoshi', cursor: 'pointer', color: '#111113', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-      {recommended && <Sparkles size={13} color="#6C47FF" />}{label}
+  const tray: TrayItem[] = sel.generic.map((g) => ({ key: `${g.clipId}:${g.screenId}`, url: known[g.clipId]?.signedUrl ?? clipPreviews[g.clipId] ?? null, kind: 'video', sceneNumber: sceneNo(g.screenId), onRemove: () => removeClip(g.clipId, g.screenId) }));
+  const chip = (label: string, active: boolean, recommendedChip: boolean, onClick: () => void) => (
+    <button key={label} onClick={onClick} aria-pressed={active} style={{ height: 38, padding: '0 16px', borderRadius: 10, border: active ? '2px solid #6C47FF' : recommendedChip ? '1.5px solid #B7A6FF' : '1px solid #E4E4E0', background: active ? '#fff' : recommendedChip ? '#F5F3FF' : '#fff', font: '500 14px/1 Satoshi', cursor: 'pointer', color: '#111113', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+      {recommendedChip && <Sparkles size={13} color="#6C47FF" />}{label}
     </button>
   );
-  const card = (clip: Clip, note?: string) => <ClipCard key={clip.id} clip={clip} note={note} scenes={sel.generic.filter((g) => g.clipId === clip.id).map((g) => g.screenId)} sceneNo={sceneNo} onOpen={() => setPicker(clip)} />;
+  const card = (clip: Clip) => <ClipCard key={clip.id} clip={clip} note={clip.note} scenes={sel.generic.filter((g) => g.clipId === clip.id).map((g) => g.screenId)} sceneNo={sceneNo} onOpen={() => setPicker(clip)} />;
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -72,30 +76,36 @@ export default function GenericSelect({ b, onDone }: { b: ReturnType<typeof useB
             <Search size={16} color="#9A9AA0" style={{ position: 'absolute', left: 14, top: 13 }} />
             <input aria-label="Search the B-roll library" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search clips, tags or categories…" style={{ width: '100%', boxSizing: 'border-box', height: 42, borderRadius: 10, border: '1px solid #E4E4E0', padding: '0 14px 0 40px', font: '400 14px/1 Satoshi', background: '#fff' }} />
           </div>
-          {message && <div role="alert" style={{ padding: '10px 14px', borderRadius: 10, background: '#FEF2F2', border: '1px solid #FECACA', color: '#DC2626', font: '500 13px/1.4 Satoshi', marginBottom: 12 }}>{message}</div>}
+          {(message || error) && <div role="alert" style={{ padding: '10px 14px', borderRadius: 10, background: '#FEF2F2', border: '1px solid #FECACA', color: '#DC2626', font: '500 13px/1.4 Satoshi', marginBottom: 12 }}>{message || error}</div>}
           <div style={{ font: '600 12px/1 Satoshi', color: '#75757C', marginBottom: 9 }}>Browse categories</div>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 24 }}>
             {chip('All clips', catId === null, false, () => setCatId(null))}
-            {top.map((c) => chip(c.name, catId === c.id, rec.cats.has(c.id), () => setCatId(catId === c.id ? null : c.id)))}
+            {top.map((c) => chip(c.name, catId === c.id, meta.recCats.has(c.id), () => setCatId(catId === c.id ? null : c.id)))}
           </div>
 
-          {rec.clips.length > 0 && !q.trim() && (
+          {recommended.length > 0 && (
             <section style={{ marginBottom: 28 }}>
               <div style={{ font: '700 16px/1.3 Satoshi', marginBottom: 4 }}><Sparkles size={15} color="#6C47FF" style={{ verticalAlign: -2 }} /> Recommended for {focus === null ? 'your script' : `Scene ${sceneNo(focus)}`}</div>
               <div style={{ font: '400 12px/1.4 Satoshi', color: '#75757C', marginBottom: 12 }}>Matched on the words in your script. Nothing is chosen for you.</div>
-              <Grid>{rec.clips.filter((r) => !activeCat || (r.clip.categoryIds ?? []).some((x) => descendants(activeCat).includes(x))).map((r) => card(r.clip, `fits: ${r.why.slice(0, 2).join(', ')}`))}</Grid>
+              <Grid>{recommended.map((c) => card(c))}</Grid>
             </section>
           )}
-          <div style={{ font: '700 16px/1.3 Satoshi', marginBottom: 12 }}>{activeCat ? activeCat.name : q.trim() ? 'Search results' : 'All clips'}</div>
-          {clips === null && <div style={{ font: '400 13px/1.5 Satoshi', color: '#75757C' }}>Loading…</div>}
-          {clips && shown.length === 0 && <div style={{ font: '400 13px/1.5 Satoshi', color: '#75757C' }}>No clips match.</div>}
-          <Grid>{shown.filter((c) => !(recIds.has(c.id) && !q.trim() && !activeCat && rec.clips.length > 0)).map((c) => card(c))}</Grid>
+          <div style={{ font: '700 16px/1.3 Satoshi', marginBottom: 12 }}>{activeCat ? activeCat.name : debounced ? 'Search results' : recommended.length > 0 ? 'More clips' : 'All clips'}</div>
+          {loading && <div style={{ font: '400 13px/1.5 Satoshi', color: '#75757C' }}>Loading…</div>}
+          {!loading && items.length === 0 && <div style={{ font: '400 13px/1.5 Satoshi', color: '#75757C' }}>No clips match.</div>}
+          <Grid>{rest.map((c) => card(c))}</Grid>
+          {meta.hasMore && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 20 }}>
+              <button onClick={() => { setLoadingMore(true); void fetchPage(meta.page + 1); }} disabled={loadingMore} style={{ height: 38, padding: '0 18px', borderRadius: 10, border: '1px solid #E4E4E0', background: '#fff', font: '600 14px/1 Satoshi', cursor: loadingMore ? 'wait' : 'pointer' }}>{loadingMore ? 'Loading…' : 'Load more'}</button>
+              <span style={{ font: '400 13px/1 Satoshi', color: '#75757C' }}>Showing {items.length} of {meta.total}</span>
+            </div>
+          )}
         </div>
       </div>
       <Tray items={tray} saving={saving} onClear={() => save({ ...sel, generic: [] })} onDone={onDone} doneLabel={sel.generic.length ? `Add ${sel.generic.length} to project` : 'Done'} />
       {picker && (
         <ScenePicker title={picker.title} subtitle={dur(picker.durationSeconds) ? `${dur(picker.durationSeconds)} · library clip` : 'Library clip'} thumb={{ kind: 'video', url: picker.signedUrl }} scenes={scenes}
-          initial={(() => { const e = sel.generic.filter((g) => g.clipId === picker.id).map((g) => g.screenId); return e.length || !focus ? e : [focus]; })()} suggested={rec.clips.find((r) => r.clip.id === picker.id)?.scenes ?? []} withAction={false} initialAction=""
+          initial={(() => { const e = sel.generic.filter((g) => g.clipId === picker.id).map((g) => g.screenId); return e.length || !focus ? e : [focus]; })()} suggested={picker.scenes ?? []} withAction={false} initialAction=""
           onSave={(screens) => setClipScenes(picker.id, screens)} onClose={() => setPicker(null)} />
       )}
     </div>

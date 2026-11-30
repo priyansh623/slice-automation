@@ -1,0 +1,322 @@
+diff --git a/src/__tests__/db-options.test.ts b/src/__tests__/db-options.test.ts
+new file mode 100644
+index 0000000..fcec9a2
+--- /dev/null
++++ b/src/__tests__/db-options.test.ts
+@@ -0,0 +1,10 @@
++import { describe, it, expect } from 'vitest';
++import { connectionOptions } from '@/db/options';
++
++describe('database connection options', () => {
++  it('turns prepared statements off for the transaction pooler, and only there', () => {
++    expect(connectionOptions('postgres://u:p@aws-0-eu.pooler.supabase.com:6543/postgres?pgbouncer=true')).toMatchObject({ prepare: false });
++    expect(connectionOptions('postgres://u:p@db.ref.supabase.co:5432/postgres')).not.toHaveProperty('prepare');
++    expect(connectionOptions('not a url')).toMatchObject({ max: 10, connect_timeout: 10 });
++  });
++});
+diff --git a/src/app/api/v1/studio/projects/route.ts b/src/app/api/v1/studio/projects/route.ts
+index f6563e6..69de959 100644
+--- a/src/app/api/v1/studio/projects/route.ts
++++ b/src/app/api/v1/studio/projects/route.ts
+@@ -4,6 +4,9 @@ import { createProject, listProjects } from '@/lib/studio/projects';
+ import { serializeProject } from '@/lib/studio/project-api';
+ 
+ // Every Studio project (shared workspace: all signed-in users see and manage all of them).
++// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
++export const maxDuration = 60;
++
+ export const GET = studioRoute(async ({ req, user }) => {
+   const rows = await listProjects({ includeArchived: req.nextUrl.searchParams.get('includeArchived') === '1' });
+   const projects = await Promise.all(rows.map(async (r) => ({ ...(await serializeProject(r)), ownerEmail: r.createdBy === user.id ? (user.email ?? null) : null, approvedPackCount: r.approvedPackCount, selectionCount: r.selectionCount, jobCount: r.jobCount, jobsSucceeded: r.jobsSucceeded, jobsActive: r.jobsActive, outputCount: r.outputCount, outputsSaved: r.outputsSaved })));
+diff --git a/src/app/api/v1/video-projects/[id]/broll-selection/route.ts b/src/app/api/v1/video-projects/[id]/broll-selection/route.ts
+index 2f224d1..44b2a0f 100644
+--- a/src/app/api/v1/video-projects/[id]/broll-selection/route.ts
++++ b/src/app/api/v1/video-projects/[id]/broll-selection/route.ts
+@@ -7,6 +7,9 @@ import { getSelection, saveSelection } from '@/lib/overlays/selection';
+ import { overlayErrorResponse, overlayGuard } from '@/lib/overlays/route-helpers';
+ 
+ // The B-roll a person picked for this project (IDs only) and the Flow scenes it can be attached to. Reading this never selects, creates or generates anything.
++// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
++export const maxDuration = 60;
++
+ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }): Promise<NextResponse> {
+   const g = await overlayGuard(params);
+   if (g instanceof NextResponse) return g;
+diff --git a/src/app/api/v1/video-projects/[id]/screens/[n]/scene-data/route.ts b/src/app/api/v1/video-projects/[id]/screens/[n]/scene-data/route.ts
+index 4d2f38d..83b180c 100644
+--- a/src/app/api/v1/video-projects/[id]/screens/[n]/scene-data/route.ts
++++ b/src/app/api/v1/video-projects/[id]/screens/[n]/scene-data/route.ts
+@@ -4,6 +4,9 @@ import { videoProjects, videoScreens, screenPromptVersions, videoGenerations } f
+ import { createClient } from '@/lib/supabase/server';
+ import { and, eq } from 'drizzle-orm';
+ 
++// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
++export const maxDuration = 60;
++
+ export async function GET(
+   _req: NextRequest,
+   { params }: { params: Promise<{ id: string; n: string }> },
+diff --git a/src/components/LoadError.tsx b/src/components/LoadError.tsx
+new file mode 100644
+index 0000000..8420034
+--- /dev/null
++++ b/src/components/LoadError.tsx
+@@ -0,0 +1,16 @@
++'use client';
++
++/** Shown when a screen's data could not be loaded: says so and offers Retry, instead of loading for ever or looking empty. */
++export default function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
++  return (
++    <div className="page-body" style={{ padding: 40 }}>
++      <div style={{ background: '#fff', border: '1px solid #ECECE8', borderRadius: 14, padding: '48px 40px', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
++        <h2 style={{ margin: 0, font: '700 20px/1.3 Satoshi' }}>This page could not be loaded</h2>
++        <p style={{ margin: '8px 0 24px', maxWidth: 440, color: '#75757C', font: '400 14px/1.55 Satoshi' }}>{message} Your work is safe.</p>
++        <button onClick={onRetry} style={{ height: 38, padding: '0 16px', borderRadius: 9, background: '#6C47FF', color: '#fff', border: 'none', font: '500 14px/1 Satoshi', cursor: 'pointer' }}>
++          Retry
++        </button>
++      </div>
++    </div>
++  );
++}
+diff --git a/src/db/index.ts b/src/db/index.ts
+index 8a204e7..662c58e 100644
+--- a/src/db/index.ts
++++ b/src/db/index.ts
+@@ -1,16 +1,13 @@
+ import postgres from 'postgres';
+ import { drizzle } from 'drizzle-orm/postgres-js';
+ import * as schema from './schema.pg';
++import { connectionOptions } from './options';
+ 
+ // Uses the Supabase pooler URL (port 6543, transaction mode) for serverless/Next.js.
+ // The Railway worker uses a separate direct connection (port 5432) for advisory locks.
+ const connectionString = process.env.DATABASE_URL!;
+ 
+-const client = postgres(connectionString, {
+-  max: 10,
+-  idle_timeout: 20,
+-  connect_timeout: 10,
+-});
++const client = postgres(connectionString, connectionOptions(connectionString));
+ 
+ export const db = drizzle(client, { schema });
+ 
+diff --git a/src/db/options.ts b/src/db/options.ts
+new file mode 100644
+index 0000000..bff6544
+--- /dev/null
++++ b/src/db/options.ts
+@@ -0,0 +1,18 @@
++/**
++ * Connection settings for postgres.js, decided from the connection string.
++ *
++ * `prepare: false`: the application connects through Supabase's TRANSACTION pooler (port 6543), which hands each transaction to any server
++ * connection. Prepared statements belong to one server connection, so they are not supported there (Supabase and postgres.js both say to turn
++ * them off). A direct or session-mode connection keeps them.
++ * `connect_timeout` 10 s and `idle_timeout` 20 s are unchanged. `max_lifetime` replaces connections after 10 minutes, so a serverless instance
++ * that was frozen and woken does not keep using a connection the pooler has long dropped. The server's own statement timeout (2 minutes) is
++ * left as it is: the pooler does not reliably accept per-connection settings.
++ */
++export function connectionOptions(connectionString: string) {
++  let transactionPooler = false;
++  try {
++    const url = new URL(connectionString);
++    transactionPooler = url.port === '6543' || url.searchParams.get('pgbouncer') === 'true';
++  } catch { transactionPooler = false; }
++  return { max: 10, idle_timeout: 20, connect_timeout: 10, max_lifetime: 10 * 60, ...(transactionPooler ? { prepare: false } : {}) };
++}
+diff --git a/src/lib/client/fetch-json.ts b/src/lib/client/fetch-json.ts
+new file mode 100644
+index 0000000..2a7f93f
+--- /dev/null
++++ b/src/lib/client/fetch-json.ts
+@@ -0,0 +1,35 @@
++/**
++ * GET (or send) JSON from our own API, treating anything that is not a successful JSON answer as an ERROR, never as data.
++ * Every request has a time limit, so a screen can never sit on a loading state forever, and can be cancelled when the page goes away.
++ */
++export class RequestError extends Error {
++  constructor(message: string, readonly status: number | null) { super(message); this.name = 'RequestError'; }
++}
++
++/** Long enough for a cold function plus a slow database round trip; far below the platform's 300 s cut-off, after which nobody is still waiting. */
++export const READ_TIMEOUT_MS = 30_000;
++
++export async function fetchJson<T>(url: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
++  const { timeoutMs = READ_TIMEOUT_MS, signal, ...rest } = init;
++  const controller = new AbortController();
++  let timedOut = false;
++  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
++  const onAbort = () => controller.abort();
++  if (signal?.aborted) controller.abort(); else signal?.addEventListener('abort', onAbort, { once: true });
++  try {
++    const res = await fetch(url, { ...rest, signal: controller.signal });
++    let body: unknown = null;
++    try { body = await res.json(); } catch { /* an error page or an empty body */ }
++    if (!res.ok) throw new RequestError((body as { error?: string } | null)?.error ?? `The server answered ${res.status}.`, res.status);
++    if (body === null) throw new RequestError('The server sent an unreadable answer.', res.status);
++    return body as T;
++  } catch (err) {
++    if (err instanceof RequestError) throw err;
++    if (timedOut) throw new RequestError('The server took too long to answer.', null);
++    if (signal?.aborted) throw err;
++    throw new RequestError('Could not reach the server. Check your connection.', null);
++  } finally {
++    clearTimeout(timer);
++    signal?.removeEventListener('abort', onAbort);
++  }
++}
+diff --git a/src/lib/client/visible-interval.ts b/src/lib/client/visible-interval.ts
+new file mode 100644
+index 0000000..a79375d
+--- /dev/null
++++ b/src/lib/client/visible-interval.ts
+@@ -0,0 +1,19 @@
++/**
++ * setInterval for status polling: skips ticks while the browser tab is hidden (nothing is being looked at; the worker carries on regardless), never
++ * starts a second tick while the first is still running, and refreshes at once when the tab becomes visible again. Returns a function that stops it.
++ */
++export function visibleInterval(tick: () => unknown, everyMs: number): () => void {
++  let running = false;
++  const run = async () => {
++    if (running || (typeof document !== 'undefined' && document.hidden)) return;
++    running = true;
++    try { await tick(); } catch { /* the next tick tries again */ } finally { running = false; }
++  };
++  const timer = setInterval(() => void run(), everyMs);
++  const onVisible = () => { if (!document.hidden) void run(); };
++  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
++  return () => {
++    clearInterval(timer);
++    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
++  };
++}
+diff --git a/src/lib/object-store/index.ts b/src/lib/object-store/index.ts
+index 23c3b12..430c997 100644
+--- a/src/lib/object-store/index.ts
++++ b/src/lib/object-store/index.ts
+@@ -48,10 +48,15 @@ export class Storage {
+ 
+   async signedReadUrl(bucket: BucketName, key: string, expiresInSeconds: number): Promise<string | null> {
+     const order = await this.readOrder(bucket, key);
++    let lastResort: StorageProvider | null = null;
+     for (const p of order) {
+       try {
+         // Presigning R2 does not look at the object, so while a fallback exists check it is really there first.
+-        if (p.name === 'r2' && order.length > 1 && !(await p.head(bucket, key))) continue;
++        if (p.name === 'r2' && order.length > 1) {
++          const state = await this.r2State(p, bucket, key);
++          if (state === 'unknown') lastResort = p;
++          if (state !== 'present') continue;
++        }
+         const url = await p.signedReadUrl(bucket, key, expiresInSeconds);
+         if (url) return url;
+       } catch (err) {
+@@ -59,37 +64,70 @@ export class Storage {
+         console.warn(`[storage] ${p.name} could not sign ${bucket}/${key}, trying the other provider:`, (err as Error).message.slice(0, 120));
+       }
+     }
+-    return null;
++    return lastResort ? lastResort.signedReadUrl(bucket, key, expiresInSeconds).catch(() => null) : null;
+   }
+ 
+-  /** Signed URLs for many keys at once. Keys with no URL are left out of the result. */
+-  async signedReadUrls(bucket: BucketName, keys: string[], expiresInSeconds: number): Promise<Map<string, string>> {
++  /**
++   * Whether an R2 object is really there, for choosing between the two providers. 'unknown' means R2 could not be asked (an error that is not "not
++   * found": an outage, or a bad credential). Then the OTHER provider's copy is preferred, and an R2 link is only given when there is nothing else,
++   * because a link signed with a credential R2 is refusing does not work either.
++   */
++  private async r2State(r2: StorageProvider, bucket: BucketName, key: string): Promise<'present' | 'missing' | 'unknown'> {
++    try {
++      return (await r2.head(bucket, key)) ? 'present' : 'missing';
++    } catch (err) {
++      console.warn(`[storage] could not check ${bucket}/${key} in R2, preferring the other copy:`, (err as Error).message.slice(0, 120));
++      return 'unknown';
++    }
++  }
++
++  /**
++   * Signed URLs for many keys at once. Keys with no URL are left out of the result. ONE BAD FILE NEVER FAILS THE BATCH: every provider call is
++   * guarded, so a caller gets URLs for everything that could be signed.
++   * `check: false` skips the per-file existence request to R2, for callers that accept a link that may not work.
++   */
++  async signedReadUrls(bucket: BucketName, keys: string[], expiresInSeconds: number, opts: { check?: boolean } = {}): Promise<Map<string, string>> {
+     const out = new Map<string, string>();
+     if (keys.length === 0) return out;
++    const check = opts.check !== false;
+     const where = await this.d.locate(bucket, keys);
+     const byProvider: Record<ProviderName, string[]> = { supabase: [], r2: [] };
+     for (const key of keys) byProvider[where.get(key) ?? 'supabase'].push(key);
+     if (byProvider.r2.length > 0 && !this.d.r2) { byProvider.supabase.push(...byProvider.r2); byProvider.r2 = []; }
+ 
+     const needFallback: string[] = [];
+-    const sup = await this.d.supabase.signedReadUrls(bucket, byProvider.supabase, expiresInSeconds);
+-    for (const key of byProvider.supabase) { const u = sup.get(key); if (u) out.set(key, u); else needFallback.push(key); }
++    if (byProvider.supabase.length > 0) {
++      const sup = await this.d.supabase.signedReadUrls(bucket, byProvider.supabase, expiresInSeconds).catch((err) => {
++        console.warn(`[storage] supabase could not sign ${byProvider.supabase.length} file(s) in ${bucket}:`, (err as Error).message.slice(0, 120));
++        return new Map<string, string>();
++      });
++      for (const key of byProvider.supabase) { const u = sup.get(key); if (u) out.set(key, u); else needFallback.push(key); }
++    }
+ 
+     if (this.d.r2 && byProvider.r2.length > 0) {
+       const r2 = this.d.r2;
+       const alt = this.d.failover();
+       await Promise.all(byProvider.r2.map(async (key) => {
+-        if (alt && !(await r2.head(bucket, key))) { needFallback.push(key); return; }
+-        const u = await r2.signedReadUrl(bucket, key, expiresInSeconds);
+-        if (u) out.set(key, u);
++        try {
++          if (alt && check && (await this.r2State(r2, bucket, key)) !== 'present') { needFallback.push(key); return; }
++          const u = await r2.signedReadUrl(bucket, key, expiresInSeconds);
++          if (u) out.set(key, u);
++        } catch (err) {
++          console.warn(`[storage] r2 could not sign ${bucket}/${key}:`, (err as Error).message.slice(0, 120));
++          needFallback.push(key);
++        }
+       }));
+     }
+     if (this.d.failover()) {
+       // Anything unresolved may be in the other provider (R2 file not registered yet, or R2 file missing).
+-      for (const key of needFallback) {
+-        const u = await this.signedReadUrl(bucket, key, expiresInSeconds);
+-        if (u) out.set(key, u);
+-      }
++      await Promise.all(needFallback.map(async (key) => {
++        try {
++          const u = await this.signedReadUrl(bucket, key, expiresInSeconds);
++          if (u) out.set(key, u);
++        } catch (err) {
++          console.warn(`[storage] no URL for ${bucket}/${key}:`, (err as Error).message.slice(0, 120));
++        }
++      }));
+     }
+     return out;
+   }
+@@ -133,7 +171,8 @@ export class Storage {
+         return { provider: 'r2' };
+       } catch (err) {
+         if (err instanceof ObjectExistsError || !this.d.failover()) throw err;
+-        console.warn(`[storage] R2 write of ${bucket}/${key} failed, storing in Supabase instead:`, (err as Error).message.slice(0, 120));
++        // An error, not a warning: new files going to the other provider is how an R2 outage or a bad credential stays invisible for days.
++        console.error(`[storage] R2_WRITE_FAILED ${bucket}/${key} (stored in Supabase instead): ${(err as Error).name}: ${(err as Error).message.slice(0, 200)}`);
+       }
+     }
+     await this.d.supabase.put(bucket, key, body, opts);
+diff --git a/src/worker/lock.ts b/src/worker/lock.ts
+index ca4d0d2..9deb5af 100644
+--- a/src/worker/lock.ts
++++ b/src/worker/lock.ts
+@@ -11,6 +11,10 @@ let _lockHeld = false;
+ function getSql(): ReturnType<typeof postgres> {
+   if (!_sql) {
+     const url = process.env.DATABASE_DIRECT_URL ?? process.env.DATABASE_URL!;
++    if (new URL(url).port === '6543') {
++      // A session-level advisory lock does not hold through a transaction pooler. Job claiming in the database still prevents double work.
++      console.warn('[worker] DATABASE_DIRECT_URL is not set to a direct connection: the single-worker lock is not reliable.');
++    }
+     _sql = postgres(url, { max: 1, idle_timeout: 0 });
+   }
+   return _sql;

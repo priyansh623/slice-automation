@@ -163,13 +163,13 @@ describe('project list: saved preview URLs', () => {
     const future = Date.now() + 20 * 3_600_000;
     await db.update(schema.videoProjects).set({ baseImageSignedUrl: 'https://old-supabase.example/saved', baseImageSignedUrlExpiresAt: future });
 
-    let res = await listProjects();
-    expect(((await res.json()) as { baseImagePreviewUrl: string }[])[0].baseImagePreviewUrl).toBe('https://old-supabase.example/saved');
+    let res = await listProjects(new NextRequest('http://localhost/api/v1/video-projects'));
+    expect(((await res.json()) as { projects: { baseImagePreviewUrl: string }[] }).projects[0].baseImagePreviewUrl).toBe('https://old-supabase.example/saved');
     expect(holder.calls).toEqual(['signMany uploads 1 86400']); // only the lookup for the (not yet existing) thumbnail; the fresh saved URL is used for the original
 
     holder.locations.set(`uploads/${p.baseImagePath}`, 'r2');
-    res = await listProjects();
-    expect(((await res.json()) as { baseImagePreviewUrl: string }[])[0].baseImagePreviewUrl).toBe(`https://signed.example/uploads/${p.baseImagePath}`);
+    res = await listProjects(new NextRequest('http://localhost/api/v1/video-projects'));
+    expect(((await res.json()) as { projects: { baseImagePreviewUrl: string }[] }).projects[0].baseImagePreviewUrl).toBe(`https://signed.example/uploads/${p.baseImagePath}`);
     const saved = (await db.select().from(schema.videoProjects))[0];
     expect(saved.baseImageSignedUrl).toBe('https://old-supabase.example/saved'); // an R2 URL is never written over the saved one
   });

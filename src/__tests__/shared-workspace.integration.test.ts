@@ -99,7 +99,7 @@ describe('projects are one shared workspace', () => {
     const b = await makeProject(BOB, 'Bob project');
     for (const who of [ALICE, BOB]) {
       as(who);
-      const ids = ((await (await listProjects()).json()) as { id: number }[]).map((p) => p.id);
+      const ids = ((await (await listProjects(new NextRequest('http://localhost/api/v1/video-projects'))).json()) as { projects: { id: number }[] }).projects.map((p) => p.id);
       expect(ids).toEqual(expect.arrayContaining([a.projectId, b.projectId]));
     }
   });
@@ -206,7 +206,7 @@ describe('signed-out callers are refused everywhere', () => {
     const { projectId, generationId } = await makeProject(ALICE, 'Private to the public');
     as(null);
     const calls: [string, () => Promise<Response>][] = [
-      ['projects list', () => listProjects()],
+      ['projects list', () => listProjects(new NextRequest('http://localhost/api/v1/video-projects'))],
       ['project get', () => getProject(req(), ctx(projectId))],
       ['project delete', () => deleteProject(req('DELETE'), ctx(projectId))],
       ['brief get', () => getBrief(req(), ctx(projectId))],

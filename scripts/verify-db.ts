@@ -2,6 +2,7 @@
  * Phase 1 runtime verification — database checks only.
  * Tests: init, WAL mode, foreign keys, CRUD, integer timestamps.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { eq } from 'drizzle-orm';

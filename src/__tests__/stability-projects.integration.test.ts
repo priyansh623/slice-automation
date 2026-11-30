@@ -59,7 +59,9 @@ async function makeProject(name: string, userId = ALICE, image = `${userId}/${na
 }
 const ctx = (id: number) => ({ params: Promise.resolve({ id: String(id) }) });
 const req = (method = 'GET') => new NextRequest('http://x/api', { method });
-const list = async () => (await listProjects()).json() as Promise<Array<{ id: number; name: string; ownerEmail: string | null; baseImagePreviewUrl: string | null }>>;
+// V1 pages the list: { projects, ... } instead of a bare array.
+const listRequest = () => new NextRequest('http://localhost/api/v1/video-projects');
+const list = async () => ((await (await listProjects(listRequest())).json()) as { projects: Array<{ id: number; name: string; ownerEmail: string | null; baseImagePreviewUrl: string | null }> }).projects;
 const countOf = async (table: string) => Number(((await pg.query(`select count(*)::int as n from ${table}`)).rows[0] as { n: number }).n);
 
 /** A project with every kind of record that references it, including those that used to make the delete fail half-way. */
@@ -136,9 +138,9 @@ describe('the project list survives image problems', () => {
     const { a, b } = await two();
     onR2.add(a.p.baseImagePath); onR2.add(b.p.baseImagePath);
     fail.head.add(a.p.baseImagePath); fail.sign.add(a.p.baseImagePath);
-    const res = await listProjects();
+    const res = await listProjects(listRequest());
     expect(res.status).toBe(200);
-    const rows = await res.json();
+    const rows = (await res.json()).projects;
     expect(rows).toHaveLength(2);
     expect(rows.find((r: { id: number }) => r.id === b.p.id).baseImagePreviewUrl).toBeTruthy();
   });
@@ -157,9 +159,9 @@ describe('the project list survives image problems', () => {
   it('even a total signing outage still returns every project, without pictures', async () => {
     await two();
     fail.supabaseAll = true;
-    const res = await listProjects();
+    const res = await listProjects(listRequest());
     expect(res.status).toBe(200);
-    expect((await res.json()).map((r: { name: string }) => r.name).sort()).toEqual(['a', 'b']);
+    expect((await res.json()).projects.map((r: { name: string }) => r.name).sort()).toEqual(['a', 'b']);
   });
 
   it('the storage layer never rejects a whole batch because one existence check failed', async () => {

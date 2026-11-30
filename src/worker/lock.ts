@@ -6,7 +6,7 @@ import postgres from 'postgres';
 const ADVISORY_LOCK_KEY = 1n; // bigint advisory lock key
 
 let _sql: ReturnType<typeof postgres> | null = null;
-let _lockHeld = false;
+const _held = new Set<string>();
 
 function getSql(): ReturnType<typeof postgres> {
   if (!_sql) {
@@ -20,20 +20,24 @@ function getSql(): ReturnType<typeof postgres> {
   return _sql;
 }
 
-export async function acquireLock(): Promise<boolean> {
-  if (_lockHeld) return true;
+/**
+ * With no argument this is the one global lock the worker has always used (a second process exits). `acquireLock(key)` takes a separate key, which is
+ * how WORKER_ROLES lets several processes split the work (for example one for compilations, whose FFmpeg step blocks its process) without two of them
+ * ever running the same role. A process that does NOT set WORKER_ROLES behaves exactly as before.
+ */
+export async function acquireLock(key: bigint = ADVISORY_LOCK_KEY): Promise<boolean> {
+  if (_held.has(String(key))) return true;
   const sql = getSql();
-  // pg_advisory_lock_int8 tries immediately; returns true if acquired, false if not
-  const rows = await sql`SELECT pg_try_advisory_lock(${ADVISORY_LOCK_KEY}::bigint) AS acquired`;
-  _lockHeld = rows[0]?.acquired === true;
-  return _lockHeld;
+  const rows = await sql`SELECT pg_try_advisory_lock(${key}::bigint) AS acquired`;
+  const ok = rows[0]?.acquired === true;
+  if (ok) _held.add(String(key));
+  return ok;
 }
 
 export async function releaseLock(): Promise<void> {
-  if (!_lockHeld) return;
+  if (_held.size === 0) return;
   const sql = getSql();
-  await sql`SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY}::bigint)`;
-  _lockHeld = false;
+  for (const key of [..._held]) { await sql`SELECT pg_advisory_unlock(${key}::bigint)`; _held.delete(key); }
 }
 
 export async function closeLockConnection(): Promise<void> {

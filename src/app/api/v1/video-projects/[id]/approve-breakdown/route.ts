@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isDeletedProject } from '@/lib/project-deletion';
+import { queueScene1 } from '@/services/scene-production';
 import { db } from '@/db';
 import { videoProjects } from '@/db/schema.pg';
 import { createClient } from '@/lib/supabase/server';
@@ -26,6 +27,9 @@ export async function POST(
     .update(videoProjects)
     .set({ breakdownApprovedAt: now, updatedAt: now })
     .where(eq(videoProjects.id, projectId));
+
+  // V1: Scene 1's prompt and its three takes start now, in the background (a repeat queues nothing).
+  if (project.workflow === 'v1') await queueScene1(projectId);
 
   return NextResponse.json({ breakdownApprovedAt: now });
 }

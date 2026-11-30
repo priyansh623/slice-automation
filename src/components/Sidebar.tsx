@@ -107,50 +107,13 @@ export default function Sidebar() {
         </button>
       </Link>
 
-      <>
-      {/* Settings */}
-      <Link href="/admin/settings" style={{ textDecoration: 'none' }}>
-        <button style={{
-          width: 60,
-          padding: '9px 0 8px',
-          border: 'none',
-          borderRadius: 10,
-          background: navBg(settingsActive),
-          color: navFg(settingsActive),
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          gap: 6,
-          cursor: 'pointer',
-          font: '500 11px/1 Satoshi',
-        }}>
-          <Settings2 size={19} />
-          Settings
-        </button>
-      </Link>
-
-      {/* Dashboard */}
-      <Link href="/admin/dashboard" style={{ textDecoration: 'none' }}>
-        <button style={{
-          width: 60,
-          padding: '9px 0 8px',
-          border: 'none',
-          borderRadius: 10,
-          background: navBg(dashboardActive),
-          color: navFg(dashboardActive),
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          gap: 6,
-          cursor: 'pointer',
-          font: '500 11px/1 Satoshi',
-        }}>
+      {/* The new first-cut workflow, beside the existing one */}
+      <Link href="/v1/new" style={{ textDecoration: 'none' }}>
+        <button style={{ width: 60, padding: '9px 0 8px', border: 'none', borderRadius: 10, background: 'transparent', color: '#75757C', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, cursor: 'pointer', font: '500 11px/1 Satoshi' }}>
           <LayoutDashboard size={19} />
-          Testers
+          New flow
         </button>
       </Link>
-
-      </>
 
       {/* Spacer */}
       <div style={{ flex: 1 }} />

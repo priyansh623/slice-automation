@@ -7,6 +7,7 @@
  *
  * Needs ANTHROPIC_API_KEY (and optionally BROLL_ANALYSIS_MODEL) in .env.local, plus the usual database settings.
  */
+import '../src/lib/script-guard'; // must stay the first import: refuses anything but a local development environment
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';

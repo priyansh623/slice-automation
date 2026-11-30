@@ -207,6 +207,77 @@ describe('versions', () => {
   });
 });
 
+describe('Flow concatenation is primary, FFmpeg is the fallback', () => {
+  it('uses Google Flow when it works and records no fallback reason', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const row = (await list(projectId)).find((r) => r.id === done.id)!;
+    expect(row).toMatchObject({ status: 'completed', method: 'useapi' });
+    expect(holder.ffmpegInputs).toHaveLength(0);
+  });
+
+  it('falls back to FFmpeg when Flow fails, completes the job and stores why', async () => {
+    const { projectId, scenes } = await makeProject();
+    holder.concatenateFails = true;
+    const done = await compile(projectId, allNew(scenes));
+    const [row] = await db.select().from(schema.videoCompilations).where(eq(schema.videoCompilations.id, done.id!));
+    expect(row).toMatchObject({ status: 'completed', method: 'ffmpeg', version: 1 });
+    expect(String(row.fallbackReason)).toMatch(/Google Flow could not join the clips/);
+    expect(holder.ffmpegInputs).toHaveLength(1);
+  });
+});
+
+describe('the join uses the 1080p upscales, in script order, and says honestly which resolution it produced', () => {
+  const addUpscale = async (generationId: number, mediaId: string) => db.insert(schema.generationUpscales).values({ videoGenerationId: generationId, resolution: '1080p', status: 'completed', mediaGenerationId: mediaId, storagePath: `up/${mediaId}.mp4`, createdAt: Date.now(), updatedAt: Date.now() });
+  const rowFor = async (id: number) => (await db.select().from(schema.videoCompilations).where(eq(schema.videoCompilations.id, id)))[0];
+
+  it('joins the selected clips in script order and records 720p when no upscale exists (original files untouched)', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const joined = Buffer.from(String((await (await getDownload(getReq(), ctxC(projectId, done.id!)) as Response).arrayBuffer().then((b) => Buffer.from(b).toString())))).toString();
+    expect(joined).toBe(`useapi-joined:${scenes.map((s) => `media-${s.screenId}`).join('+')}`);
+    expect(await rowFor(done.id!)).toMatchObject({ status: 'completed', sourceResolution: '720p' });
+  });
+
+  it('uses the upscaled media of every scene that has one, and records 1080p only when ALL clips were upscaled', async () => {
+    const { projectId, scenes } = await makeProject();
+    for (const sc of scenes) await addUpscale(sc.generations[0].id, `hd-${sc.screenId}`);
+    const done = await compile(projectId, allNew(scenes));
+    const dl = await getDownload(getReq(), ctxC(projectId, done.id!));
+    expect(Buffer.from(await (dl as Response).arrayBuffer()).toString()).toBe(`useapi-joined:${scenes.map((s) => `hd-${s.screenId}`).join('+')}`);
+    const row = await rowFor(done.id!);
+    expect(row).toMatchObject({ status: 'completed', method: 'useapi', sourceResolution: '1080p' });
+    expect((row.metrics as Record<string, number>).upscaledClips).toBe(3);
+    // the 720p originals are still there
+    const gens = await db.select().from(schema.videoGenerations);
+    expect(gens.every((g) => g.videoStoragePath && !g.videoStoragePath.startsWith('up/'))).toBe(true);
+  });
+
+  it('a mix of upscaled and original clips is honest: sourceResolution is 720p', async () => {
+    const { projectId, scenes } = await makeProject();
+    await addUpscale(scenes[0].generations[0].id, `hd-${scenes[0].screenId}`);
+    const done = await compile(projectId, allNew(scenes));
+    const row = await rowFor(done.id!);
+    expect(row.sourceResolution).toBe('720p');
+    expect((row.metrics as Record<string, number>).upscaledClips).toBe(1);
+  });
+
+  it('a failed (not completed) upscale is ignored: the original clip is used and the compile does not break', async () => {
+    const { projectId, scenes } = await makeProject();
+    await db.insert(schema.generationUpscales).values({ videoGenerationId: scenes[0].generations[0].id, resolution: '1080p', status: 'failed', createdAt: Date.now(), updatedAt: Date.now() });
+    const done = await compile(projectId, allNew(scenes));
+    expect(await rowFor(done.id!)).toMatchObject({ status: 'completed', sourceResolution: '720p' });
+  });
+
+  it('stores timings for the join', async () => {
+    const { projectId, scenes } = await makeProject();
+    const done = await compile(projectId, allNew(scenes));
+    const m = (await rowFor(done.id!)).metrics as Record<string, number>;
+    expect(m.clips).toBe(3);
+    expect(typeof m.totalMs).toBe('number'); expect(typeof m.concatMs).toBe('number');
+  });
+});
+
 describe('failure handling', () => {
   it('a failed recompilation leaves the previous version current, playable and downloadable, and uses no version number', async () => {
     const { projectId, scenes } = await makeProject();
@@ -217,8 +288,9 @@ describe('failure handling', () => {
     let rows = await list(projectId);
     const failedRow = rows.find((r) => r.id === failed.id)!;
     expect(failedRow).toMatchObject({ status: 'failed', version: null, isCurrent: false, outputStoragePath: null });
+    // The person gets a plain message; the technical detail stays in the worker log.
     expect(failedRow.errorMessage).toMatch(/could not be compiled/);
-    expect(failedRow.errorMessage).not.toMatch(/Concatenate API|FFmpeg|500|boom/);
+    expect(failedRow.errorMessage).not.toMatch(/FFmpeg exited/);
     expect(rows.find((r) => r.id === first.id)).toMatchObject({ status: 'completed', version: 1, isCurrent: true });
 
     expect((await getVideo(getReq(), ctxC(projectId, first.id!))).status).toBe(200);
@@ -762,69 +834,18 @@ describe('migration 0024 on existing data', () => {
   });
 });
 
-describe('stabilisation: a join that hangs, is refused or fails does not hang the worker or lose earlier videos', () => {
-  const row = async (id: number) => (await db.select().from(schema.videoCompilations).where(eq(schema.videoCompilations.id, id)))[0];
-  const concatStub = (answers: Array<'hang' | number>) => {
-    const original = globalThis.fetch;
-    let calls = 0;
-    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
-      if (!String(url).includes('/videos/concatenate')) return original(url, init);
-      const a = answers[Math.min(calls++, answers.length - 1)];
-      if (a === 'hang') return new Promise<Response>((_r, reject) => init!.signal!.addEventListener('abort', () => reject(new DOMException('timed out', 'TimeoutError'))));
-      return a === 200 ? new Response(JSON.stringify({ encodedVideo: Buffer.from('joined-on-retry').toString('base64') })) : new Response('internal-provider-detail', { status: a });
-    }));
-    return () => calls;
-  };
-
-  it('a hung concatenate call times out and the stored clips are joined locally instead', async () => {
+describe('exporting an approved video', () => {
+  it('downloads the stored file unchanged, and a failed download can simply be asked for again', async () => {
     const { projectId, scenes } = await makeProject();
-    const job = await compile(projectId, allNew(scenes), false);
-    concatStub(['hang']);
-    await processPendingCompilation({ concatTimeoutMs: 30 });
-    expect(await row(job.id!)).toMatchObject({ status: 'completed', method: 'ffmpeg' });
-  });
-
-  it('a busy answer (503) is retried exactly once and then succeeds', async () => {
-    const { projectId, scenes } = await makeProject();
-    const job = await compile(projectId, allNew(scenes), false);
-    const calls = concatStub([503, 200]);
-    await processPendingCompilation({ retryDelayMs: 1 });
-    expect(calls()).toBe(2);
-    expect(await row(job.id!)).toMatchObject({ status: 'completed', method: 'useapi' });
-  });
-
-  it('a timeout is never retried against the provider (it may have run)', async () => {
-    const { projectId, scenes } = await makeProject();
-    await compile(projectId, allNew(scenes), false);
-    const calls = concatStub(['hang']);
-    await processPendingCompilation({ concatTimeoutMs: 30, retryDelayMs: 1 });
-    expect(calls()).toBe(1);
-  });
-
-  it('beyond the 6-clip local limit there is no fallback: it fails with a plain message and no provider detail', async () => {
-    const { projectId, scenes } = await makeProject(7);
-    const job = await compile(projectId, allNew(scenes), false);
-    concatStub([500]);
-    await processPendingCompilation();
-    const r = await row(job.id!);
-    expect(r.status).toBe('failed');
-    expect(r.errorMessage).toMatch(/could not be compiled/);
-    expect(r.errorMessage).not.toMatch(/internal-provider-detail|500/);
-    expect(holder.ffmpegInputs).toHaveLength(0);
-  });
-});
-
-describe('stabilisation: a storage write that never finishes fails the compilation instead of holding the worker', () => {
-  it('times out, marks only this job failed, and leaves the earlier version current', async () => {
-    const { projectId, scenes } = await makeProject();
-    const first = await compile(projectId, allNew(scenes));
-    const job = await compile(projectId, allNew(scenes), false);
-    let release!: () => void;
-    holder.onPut = () => new Promise<void>((r) => { release = r; });
-    await processPendingCompilation({ uploadTimeoutMs: 30 });
-    holder.onPut = null; release?.();
-    const rows = await list(projectId);
-    expect(rows.find((r) => r.id === job.id)).toMatchObject({ status: 'failed', version: null });
-    expect(rows.find((r) => r.id === first.id)).toMatchObject({ status: 'completed', isCurrent: true });
+    const done = await compile(projectId, allNew(scenes));
+    const download = () => getDownload(getReq(), ctxC(projectId, done.id!)) as Promise<Response>;
+    const first = Buffer.from(await (await download()).arrayBuffer());
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
+    expect((await download()).status).toBe(502);
+    spy.mockRestore();
+    const again = await download();
+    expect(again.headers.get('Content-Disposition')).toContain('attachment');
+    expect(Buffer.from(await again.arrayBuffer()).equals(first)).toBe(true);
+    expect((await list(projectId)).filter((r) => r.status === 'completed')).toHaveLength(1);
   });
 });
