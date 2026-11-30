@@ -5,7 +5,7 @@ import { api, type ProgressTask } from '@/lib/v1/client';
 import { Icon, Stage, card, muted, title } from '../../kit';
 import { Loading, Notes, useV1 } from '../../ui';
 
-type Row = { label: string; status: string; done: number; total: number; state: 'done' | 'running' | 'waiting' | 'failed'; error?: string | null; retry?: () => void };
+type Row = { label: string; status: string; done: number; total: number; state: 'done' | 'running' | 'waiting' | 'failed'; error?: string | null; retry?: () => void; editScene?: number };
 
 /** Producing: real counts only, no invented percentages. */
 export default function Producing() {
@@ -39,7 +39,7 @@ export default function Producing() {
   const character = broll.filter((t) => t.label === 'Character B-roll');
   const video = tasks.find((t) => t.row === 'video');
   const sceneRow: Row = broken
-    ? { label: 'Generating scenes', status: broken.state === 'failed' ? 'Failed' : 'Not confirmed', done: ready, total: rest.length || 1, state: 'failed', error: `${broken.label}: ${broken.error ?? 'not confirmed'}`, retry: retryScene }
+    ? { label: 'Generating scenes', status: broken.state === 'failed' ? 'Failed' : 'Not confirmed', done: ready, total: rest.length || 1, state: 'failed', error: `${broken.label}: ${broken.error ?? 'not confirmed'}`, retry: retryScene, editScene: brokenScene?.number }
     : planTask?.state === 'failed'
       ? { label: 'Generating scenes', status: 'Failed', done: 0, total: 1, state: 'failed', error: planTask.error, retry: () => void v1.run(() => api.retryTask(id, planTask.key)) }
       : { label: rest.length > 1 ? `Generating scenes 2 to ${scenes.length}` : 'Generating scene 2', done: ready, total: rest.length || 1, status: planned && !rest.length ? 'Nothing to add' : `${ready} of ${rest.length}`, state: planned && ready === rest.length ? 'done' : 'running' };
@@ -72,7 +72,7 @@ export default function Producing() {
                 <span style={{ font: '500 14px/1 Satoshi', flexShrink: 0, color: r.state === 'failed' ? '#B42318' : r.state === 'running' ? '#5B3DF5' : '#71717A' }}>{r.status}</span>
               </div>
               <div style={{ height: 4, background: '#ECECE8', margin: '14px 0 0 52px' }}><div style={{ height: '100%', width: `${Math.round((r.done / r.total) * 100)}%`, background: '#111113' }} /></div>
-              {r.error && <div style={{ margin: '8px 0 0 52px', font: '400 13px/1.45 Satoshi', color: '#B42318', display: 'flex', gap: 10, alignItems: 'center' }}>{r.error}{r.retry && <button className="secondary" disabled={v1.busy} onClick={r.retry} style={{ height: 28, padding: '0 10px', borderRadius: 8, fontSize: 12 }}>Try again</button>}</div>}
+              {r.error && <div style={{ margin: '8px 0 0 52px', font: '400 13px/1.45 Satoshi', color: '#B42318', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>{r.error}{r.retry && <button className="secondary" disabled={v1.busy} onClick={r.retry} style={{ height: 28, padding: '0 10px', borderRadius: 8, fontSize: 12 }}>Try again</button>}{r.editScene != null && <button className="secondary" disabled={v1.busy} onClick={() => router.push(`/v1/${id}/scenes?edit=${r.editScene}`)} style={{ height: 28, padding: '0 10px', borderRadius: 8, fontSize: 12 }}>Edit prompt</button>}</div>}
             </div>
           ))}
         </div>

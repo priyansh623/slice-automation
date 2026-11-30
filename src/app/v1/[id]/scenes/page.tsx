@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { api, type PendingChange, type Take, type V1State } from '@/lib/v1/client';
 import { Dialog, Icon, PlayGlyph, Shimmer, Stage, Video, card, tenths } from '../../kit';
 import { ChangesMenu, ConfirmApply, type Change } from '../../changes';
@@ -19,10 +19,15 @@ export default function Scenes() {
 
 function MakeChanges({ id, v1, state }: { id: string; v1: V1; state: V1State }) {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const row = useRef<HTMLDivElement>(null);
-  const [selected, setSelected] = useState(state.scenes[0]?.id);
+  const [selected, setSelected] = useState(() => {
+    const editN = searchParams.get('edit');
+    if (editN) { const s = state.scenes.find((x) => x.number === parseInt(editN, 10)); if (s) return s.id; }
+    return state.scenes[0]?.id;
+  });
   const [held, setHeld] = useState<PendingChange[]>([]);
-  const [dialog, setDialog] = useState<'takes' | 'prompt' | 'apply' | null>(null);
+  const [dialog, setDialog] = useState<'takes' | 'prompt' | 'apply' | null>(() => searchParams.get('edit') ? 'prompt' : null);
   const [seconds, setSeconds] = useState<number | null>(null);
   const [playing, setPlaying] = useState(-1);
   const [elapsed, setElapsed] = useState(0);
