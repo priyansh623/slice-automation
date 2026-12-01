@@ -39,11 +39,15 @@ export async function applyRecommendation(projectId: number, userId: string, r: 
   const [screen] = await db.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), eq(videoScreens.screenNumber, r.sceneNumber))).limit(1);
   if (!screen) return { status: 'unknown_scene' };
   const now = Date.now();
+  // Clamp startMs so it always falls within the scene. The skill works from estimated timings and can overshoot.
+  const sceneDurationMs = (screen.durationSeconds ?? 8) * 1000;
+  const startMs = Math.min(Math.round(r.startMs), Math.max(0, sceneDurationMs - 1000));
+  const durationMs = Math.min(Math.round(r.durationMs), sceneDurationMs - startMs);
   // Character videos are paid: what the skill proposes waits as a suggestion until a person asks for it.
   const suggestion = r.kind === 'character' && !!opts.suggestOnly;
   // Asking for exactly what was suggested replaces the suggestion.
-  if (!suggestion) await db.delete(brollRecommendations).where(and(eq(brollRecommendations.videoScreenId, screen.id), eq(brollRecommendations.kind, r.kind), eq(brollRecommendations.assetRef, String(r.assetId)), eq(brollRecommendations.startOffsetMs, Math.round(r.startMs)), eq(brollRecommendations.status, 'suggested')));
-  const [rec] = await db.insert(brollRecommendations).values({ videoProjectId: projectId, videoScreenId: screen.id, kind: r.kind, assetRef: String(r.assetId), startOffsetMs: Math.round(r.startMs), durationMs: Math.round(r.durationMs), details: { category: r.category, action: r.action, ...r.details }, status: r.kind === 'generic' ? 'unplaced' : suggestion ? 'suggested' : 'generating', identityStatus: r.kind === 'character' && !suggestion ? 'queued' : null, createdAt: now, updatedAt: now })
+  if (!suggestion) await db.delete(brollRecommendations).where(and(eq(brollRecommendations.videoScreenId, screen.id), eq(brollRecommendations.kind, r.kind), eq(brollRecommendations.assetRef, String(r.assetId)), eq(brollRecommendations.startOffsetMs, startMs), eq(brollRecommendations.status, 'suggested')));
+  const [rec] = await db.insert(brollRecommendations).values({ videoProjectId: projectId, videoScreenId: screen.id, kind: r.kind, assetRef: String(r.assetId), startOffsetMs: startMs, durationMs, details: { category: r.category, action: r.action, ...r.details }, status: r.kind === 'generic' ? 'unplaced' : suggestion ? 'suggested' : 'generating', identityStatus: r.kind === 'character' && !suggestion ? 'queued' : null, createdAt: now, updatedAt: now })
     .onConflictDoNothing().returning();
   if (!rec) return { status: 'duplicate' };
   const set = async (status: string, note: string | null, extra: Partial<typeof brollRecommendations.$inferInsert> = {}) => { await db.update(brollRecommendations).set({ status, note, updatedAt: Date.now(), ...extra }).where(eq(brollRecommendations.id, rec.id)); return { status, recommendationId: rec.id }; };

@@ -22,6 +22,7 @@ import { withdrawApprovalsTx } from '@/services/scene-management';
 import { buildSnapshot, currentSelectionKey, markStaleCompilations } from '@/services/compilation-snapshot';
 import { isVideoProjectDeleted } from '@/lib/project-deletion';
 import { ensureUpscale, finalUpscaleEnabled, selectedGenerationId } from '@/services/upscale-jobs';
+import { recommendBroll } from '@/services/broll-v1';
 
 /** Only the first call per project wins; it starts the remaining production. Returns what it started, or { started: false } for every later call. */
 export async function startProductionOnce(projectId: number, userId: string): Promise<{ started: boolean; production?: GenerateAllResult }> {
@@ -33,6 +34,12 @@ export async function startProductionOnce(projectId: number, userId: string): Pr
   const [flow] = await db.select({ workflow: videoProjects.workflow }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   if (flow?.workflow === 'v1') {
     const queued = await queueRemainingPlan(projectId);
+    // Run B-roll matching in the background — it only needs the script, not the generated scenes.
+    recommendBroll(projectId, userId).then(({ applied, skill }) => {
+      console.log(`[production] B-roll recommendations: ${applied} applied (skill=${skill})`);
+    }).catch((err) => {
+      console.warn('[production] B-roll recommendation failed (non-fatal):', (err as Error).message);
+    });
     return { started: true, production: { promptsQueued: queued ? 1 : 0, videosQueued: 0, running: 0, alreadyHaveVideo: 0, blocked: [] } };
   }
   const production = await generateAllScenes(projectId, userId);
