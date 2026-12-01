@@ -103,7 +103,8 @@ export function buildOverlayArgs(base: ClipInfo, overlays: readonly CompositeOve
     // -an: the overlay's audio is never even decoded. -ss/-t cut the part that is shown.
     inputs.push('-an', '-threads', '1', '-ss', sec(o.sourceStartMs), '-t', sec(o.endMs - o.startMs + (o.hold ? 100 : 0)), '-i', o.file);
   }
-  const audio = !base.hasAudio ? ['-an'] : base.audioCodec === 'aac' ? ['-map', '0:a', '-c:a', 'copy'] : ['-map', '0:a', '-c:a', 'aac', '-b:a', '128k'];
+  // Always re-encode audio: -c:a copy does not honour -t precisely for AAC streams, causing A/V drift.
+  const audio = !base.hasAudio ? ['-an'] : ['-map', '0:a', '-c:a', 'aac', '-b:a', '160k'];
   return [
     '-y', '-nostdin', '-nostats', '-loglevel', 'error',
     ...inputs,
