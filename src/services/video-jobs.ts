@@ -382,10 +382,12 @@ export async function recoverVideoJobs(now = Date.now(), opts: { staleSubmitting
 
 /** A person's explicit decision to generate again after an unknown outcome: it creates a NEW queued generation (the old row stays as history). */
 export async function retryUnknownGeneration(generationId: number, confirmDuplicate: boolean): Promise<{ generationId: number }> {
-  if (!confirmDuplicate) throw new QueueError('We could not confirm whether the last request was accepted. Generating again could be charged twice: confirm to continue.', 409, 'outcome_unknown');
   const [g] = await db.select().from(videoGenerations).where(eq(videoGenerations.id, generationId)).limit(1);
   if (!g) throw new QueueError('Generation not found.', 404, 'not_found');
   if (!['submit_unknown', 'failed'].includes(g.status)) throw new QueueError('Only a failed or unconfirmed generation can be generated again.', 409, 'not_retryable');
+  // submit_unknown means the request may have been accepted — require explicit confirmation to avoid a double charge.
+  // A clean 'failed' status means the provider definitively rejected it, so no confirmation needed.
+  if (g.status === 'submit_unknown' && !confirmDuplicate) throw new QueueError('We could not confirm whether the last request was accepted. Generating again could be charged twice: confirm to continue.', 409, 'outcome_unknown');
   const q = await queueSceneGeneration({ screenId: g.videoScreenId, promptVersionId: g.promptVersionId, durationSeconds: (g.params as { durationSeconds?: number } | null)?.durationSeconds ?? g.durationSeconds ?? undefined, priority: 10, origin: 'retry', dedupe: true, ignoreIds: [g.id] });
   return { generationId: q.generationId };
 }
