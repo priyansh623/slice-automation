@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api, type Take, type V1State } from '@/lib/v1/client';
 import { v4Seconds } from '@/lib/skills';
@@ -177,133 +177,148 @@ function Review({ id, v1, state }: { id: string; v1: V1; state: V1State }) {
 
 type Scene = V1State['scenes'][number];
 
-function BreakdownEditor({ id, state, approved, v1 }: { id: string; state: V1State; approved: boolean; v1: V1 }) {
-  const [editing, setEditing] = useState<{ screenId: number; field: 'dialogue' | 'duration' } | null>(null);
-  const [draftText, setDraftText] = useState('');
-  const [draftDur, setDraftDur] = useState(0);
-  const [localError, setLocalError] = useState('');
-  const [adding, setAdding] = useState<{ afterScreenId: number | null } | null>(null);
+const DUR_OPTIONS = [3,4,5,6,7,8,9,10,11,12,13,14,15];
+
+function SceneRow({ id, s, approved, onReload, onError }: { id: string; s: Scene; approved: boolean; onReload: () => void; onError: (e: string) => void }) {
+  const [dialogue, setDialogue] = useState(s.dialogue ?? '');
+  const [saving, setSaving] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [addText, setAddText] = useState('');
   const [addBusy, setAddBusy] = useState(false);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const startEdit = (s: Scene, field: 'dialogue' | 'duration') => {
-    if (approved) return;
-    setEditing({ screenId: s.id, field });
-    setDraftText(s.dialogue ?? '');
-    setDraftDur(s.duration ?? 6);
-    setLocalError('');
-    setTimeout(() => textareaRef.current?.focus(), 0);
-  };
+  // Keep local state in sync when parent reloads (e.g. after another scene changes).
+  useEffect(() => { setDialogue(s.dialogue ?? ''); }, [s.dialogue]);
 
-  const save = async (s: Scene) => {
-    if (!editing) return;
-    setLocalError('');
-    const patch = editing.field === 'dialogue' ? { dialogue: draftText } : { durationSeconds: draftDur };
+  const saveDialogue = async () => {
+    const trimmed = dialogue.trim();
+    if (!trimmed || trimmed === (s.dialogue ?? '')) return;
+    setSaving(true);
     try {
-      await api.updateScene(id, s.number, s.id, patch);
-      setEditing(null);
-      await v1.reload();
-    } catch (e) { setLocalError(e instanceof Error ? e.message : 'Could not save.'); }
+      await api.updateScene(id, s.number, s.id, { dialogue: trimmed });
+      onReload();
+    } catch (e) { onError(e instanceof Error ? e.message : 'Could not save.'); setDialogue(s.dialogue ?? ''); }
+    finally { setSaving(false); }
   };
 
-  const remove = async (s: Scene) => {
+  const saveDuration = async (val: number) => {
+    try {
+      await api.updateScene(id, s.number, s.id, { durationSeconds: val });
+      onReload();
+    } catch (e) { onError(e instanceof Error ? e.message : 'Could not save duration.'); }
+  };
+
+  const remove = async () => {
     if (!window.confirm(`Delete Scene ${s.number}? This cannot be undone.`)) return;
-    try {
-      await api.deleteScene(id, s.number, s.id);
-      await v1.reload();
-    } catch (e) { setLocalError(e instanceof Error ? e.message : 'Could not delete.'); }
+    try { await api.deleteScene(id, s.number, s.id); onReload(); }
+    catch (e) { onError(e instanceof Error ? e.message : 'Could not delete.'); }
   };
 
-  const submitAdd = async (afterScreenId: number | null) => {
+  const submitAdd = async () => {
+    const dialogue = addText.trim();
+    if (!dialogue) return;
+    setAddBusy(true);
+    try {
+      await api.addScene(id, dialogue, s.id, `add-${Date.now()}`);
+      setAdding(false); setAddText(''); onReload();
+    } catch (e) { onError(e instanceof Error ? e.message : 'Could not add scene.'); }
+    finally { setAddBusy(false); }
+  };
+
+  return (
+    <div style={{ padding: '14px 0', borderBottom: '1px solid #F0F0EC' }}>
+      {/* Header row */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <span style={{ font: '600 12px/1 Satoshi', color: '#5B3DF5' }}>Scene {s.number}</span>
+        {approved ? (
+          <span style={{ font: '500 12px/1 Satoshi', color: '#71717A', background: '#F4F4F1', borderRadius: 6, padding: '2px 8px' }}>{s.duration ?? '?'}s</span>
+        ) : (
+          <select value={s.duration ?? 6} onChange={(e) => saveDuration(Number(e.target.value))}
+            style={{ height: 26, borderRadius: 7, border: '1px solid #E2E2DD', padding: '0 6px', font: '500 12px/1 Satoshi', color: '#111113', background: '#fff', cursor: 'pointer', appearance: 'auto' }}>
+            {DUR_OPTIONS.map((d) => <option key={d} value={d}>{d}s</option>)}
+          </select>
+        )}
+        {!approved && (
+          <button onClick={remove} style={{ marginLeft: 'auto', height: 24, padding: '0 8px', borderRadius: 6, border: 'none', font: '500 11px/1 Satoshi', cursor: 'pointer', background: '#FEE2E2', color: '#B42318' }}>Delete</button>
+        )}
+      </div>
+      {/* Dialogue */}
+      {approved ? (
+        <div style={{ font: '400 14px/1.6 Satoshi', color: '#111113' }}>{s.dialogue}</div>
+      ) : (
+        <textarea
+          value={dialogue}
+          onChange={(e) => setDialogue(e.target.value)}
+          onBlur={saveDialogue}
+          disabled={saving}
+          rows={Math.max(2, Math.ceil((dialogue.length || 1) / 60))}
+          style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', border: '1px solid #E2E2DD', borderRadius: 10, padding: '10px 12px', font: '400 14px/1.6 Satoshi', color: '#111113', background: saving ? '#FAFAF8' : '#fff', outline: 'none', transition: 'border-color 0.15s' }}
+          onFocus={(e) => { e.currentTarget.style.borderColor = '#5B3DF5'; }}
+          onBlurCapture={(e) => { e.currentTarget.style.borderColor = '#E2E2DD'; }}
+        />
+      )}
+      {/* Add scene after */}
+      {!approved && (
+        <div style={{ marginTop: 8 }}>
+          {adding ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <textarea value={addText} onChange={(e) => setAddText(e.target.value)} placeholder="Dialogue for the new scene…"
+                rows={2} autoFocus style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', border: '1px solid #5B3DF5', borderRadius: 10, padding: '10px 12px', font: '400 13px/1.5 Satoshi', outline: 'none' }} />
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button disabled={addBusy || !addText.trim()} onClick={submitAdd}
+                  style={{ height: 30, padding: '0 14px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#5B3DF5', color: '#fff', opacity: addBusy || !addText.trim() ? 0.5 : 1 }}>
+                  {addBusy ? 'Adding… (this takes ~20s)' : 'Add scene'}
+                </button>
+                <button onClick={() => { setAdding(false); setAddText(''); }} style={{ height: 30, padding: '0 12px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#F4F4F1', color: '#5E5E65' }}>Cancel</button>
+              </div>
+            </div>
+          ) : (
+            <button onClick={() => setAdding(true)} style={{ height: 24, padding: '0 10px', borderRadius: 6, border: '1px dashed #D4D4D0', font: '400 11.5px/1 Satoshi', cursor: 'pointer', background: 'transparent', color: '#A1A1AA' }}>+ Add scene after</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BreakdownEditor({ id, state, approved, v1 }: { id: string; state: V1State; approved: boolean; v1: V1 }) {
+  const [localError, setLocalError] = useState('');
+  const [addingAtEnd, setAddingAtEnd] = useState(false);
+  const [addText, setAddText] = useState('');
+  const [addBusy, setAddBusy] = useState(false);
+
+  const submitAddAtEnd = async () => {
     const dialogue = addText.trim();
     if (!dialogue) return;
     setAddBusy(true); setLocalError('');
     try {
-      await api.addScene(id, dialogue, afterScreenId, `add-${Date.now()}`);
-      setAdding(null); setAddText('');
-      await v1.reload();
+      await api.addScene(id, dialogue, null, `add-${Date.now()}`);
+      setAddingAtEnd(false); setAddText(''); await v1.reload();
     } catch (e) { setLocalError(e instanceof Error ? e.message : 'Could not add scene.'); }
     finally { setAddBusy(false); }
   };
 
-  const row: React.CSSProperties = { padding: '12px 0', borderBottom: '1px solid #F0F0EC', display: 'flex', flexDirection: 'column', gap: 6 };
-  const label: React.CSSProperties = { font: '500 12px/1 Satoshi', color: '#5B3DF5', display: 'flex', alignItems: 'center', gap: 8 };
-  const btn = (variant: 'ghost' | 'danger'): React.CSSProperties => ({ height: 24, padding: '0 8px', borderRadius: 6, border: 'none', font: '500 11.5px/1 Satoshi', cursor: 'pointer', background: variant === 'danger' ? '#FEE2E2' : '#F4F4F1', color: variant === 'danger' ? '#B42318' : '#5E5E65' });
-
   return (
-    <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '8px 22px' }}>
+    <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '4px 22px 16px' }}>
       {localError && <div style={{ font: '400 12.5px/1.4 Satoshi', color: '#B42318', marginBottom: 8 }}>{localError}</div>}
-      {state.scenes.map((s) => {
-        const isEditingDialogue = editing?.screenId === s.id && editing.field === 'dialogue';
-        const isEditingDur = editing?.screenId === s.id && editing.field === 'duration';
-        return (
-          <div key={s.id} style={row}>
-            <div style={label}>
-              <span>Scene {s.number}</span>
-              {!approved && (
-                <>
-                  <button style={btn('ghost')} onClick={() => isEditingDur ? save(s) : startEdit(s, 'duration')}>
-                    {isEditingDur ? 'Save' : `${s.duration ?? '?'}s`}
-                  </button>
-                  {isEditingDur && (
-                    <input type="number" min={3} max={15} value={draftDur} onChange={(e) => setDraftDur(Number(e.target.value))}
-                      style={{ width: 56, height: 24, borderRadius: 6, border: '1px solid #E2E2DD', padding: '0 6px', font: '500 12px/1 Satoshi', textAlign: 'center' }} />
-                  )}
-                  {!isEditingDur && !isEditingDialogue && (
-                    <button style={btn('danger')} onClick={() => remove(s)}>Delete</button>
-                  )}
-                  {isEditingDialogue && <button style={btn('ghost')} onClick={() => setEditing(null)}>Cancel</button>}
-                </>
-              )}
-              {!approved && !isEditingDur && !isEditingDialogue && (
-                <span style={{ font: '400 11px/1 Satoshi', color: '#A1A1AA', marginLeft: 'auto', cursor: 'pointer', textDecoration: 'underline' }} onClick={() => startEdit(s, 'dialogue')}>edit</span>
-              )}
-            </div>
-            {isEditingDialogue ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <textarea ref={textareaRef} value={draftText} onChange={(e) => setDraftText(e.target.value)}
-                  rows={3} style={{ resize: 'vertical', border: '1px solid #E2E2DD', borderRadius: 8, padding: '8px 10px', font: '400 14px/1.6 Satoshi', color: '#111113' }} />
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button style={{ ...btn('ghost'), background: '#5B3DF5', color: '#fff' }} onClick={() => save(s)}>Save</button>
-                  <button style={btn('ghost')} onClick={() => setEditing(null)}>Cancel</button>
-                </div>
-              </div>
-            ) : (
-              <div style={{ font: '400 15px/1.6 Satoshi' }}>{s.dialogue}</div>
-            )}
-            {!approved && (
-              <div style={{ marginTop: 2 }}>
-                {adding?.afterScreenId === s.id ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 0' }}>
-                    <textarea value={addText} onChange={(e) => setAddText(e.target.value)} placeholder="Enter dialogue for the new scene…"
-                      rows={2} style={{ resize: 'vertical', border: '1px solid #E2E2DD', borderRadius: 8, padding: '8px 10px', font: '400 13px/1.5 Satoshi' }} />
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button disabled={addBusy || !addText.trim()} style={{ ...btn('ghost'), background: '#5B3DF5', color: '#fff' }} onClick={() => submitAdd(s.id)}>{addBusy ? 'Adding…' : 'Add scene'}</button>
-                      <button style={btn('ghost')} onClick={() => { setAdding(null); setAddText(''); }}>Cancel</button>
-                    </div>
-                  </div>
-                ) : (
-                  <button style={{ ...btn('ghost'), fontSize: 11, opacity: 0.7 }} onClick={() => { setAdding({ afterScreenId: s.id }); setAddText(''); }}>+ Add scene after</button>
-                )}
-              </div>
-            )}
-          </div>
-        );
-      })}
+      {state.scenes.map((s) => (
+        <SceneRow key={s.id} id={id} s={s} approved={approved} onReload={() => void v1.reload()} onError={setLocalError} />
+      ))}
       {!approved && (
-        <div style={{ padding: '10px 0' }}>
-          {adding?.afterScreenId === null ? (
+        <div style={{ paddingTop: 12 }}>
+          {addingAtEnd ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <textarea value={addText} onChange={(e) => setAddText(e.target.value)} placeholder="Enter dialogue for the new scene at the end…"
-                rows={2} style={{ resize: 'vertical', border: '1px solid #E2E2DD', borderRadius: 8, padding: '8px 10px', font: '400 13px/1.5 Satoshi', width: '100%', boxSizing: 'border-box' }} />
+              <textarea value={addText} onChange={(e) => setAddText(e.target.value)} placeholder="Dialogue for the new scene at the end…"
+                rows={2} autoFocus style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', border: '1px solid #5B3DF5', borderRadius: 10, padding: '10px 12px', font: '400 13px/1.5 Satoshi', outline: 'none' }} />
               <div style={{ display: 'flex', gap: 6 }}>
-                <button disabled={addBusy || !addText.trim()} style={{ ...btn('ghost'), background: '#5B3DF5', color: '#fff' }} onClick={() => submitAdd(null)}>{addBusy ? 'Adding…' : 'Add scene'}</button>
-                <button style={btn('ghost')} onClick={() => { setAdding(null); setAddText(''); }}>Cancel</button>
+                <button disabled={addBusy || !addText.trim()} onClick={submitAddAtEnd}
+                  style={{ height: 30, padding: '0 14px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#5B3DF5', color: '#fff', opacity: addBusy || !addText.trim() ? 0.5 : 1 }}>
+                  {addBusy ? 'Adding… (this takes ~20s)' : 'Add scene'}
+                </button>
+                <button onClick={() => { setAddingAtEnd(false); setAddText(''); }} style={{ height: 30, padding: '0 12px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#F4F4F1', color: '#5E5E65' }}>Cancel</button>
               </div>
             </div>
           ) : (
-            <button style={{ ...btn('ghost'), fontSize: 12 }} onClick={() => { setAdding({ afterScreenId: null }); setAddText(''); }}>+ Add scene at end</button>
+            <button onClick={() => setAddingAtEnd(true)} style={{ height: 32, padding: '0 14px', borderRadius: 8, border: '1px dashed #D4D4D0', font: '500 12px/1 Satoshi', cursor: 'pointer', background: 'transparent', color: '#71717A' }}>+ Add scene at end</button>
           )}
         </div>
       )}
