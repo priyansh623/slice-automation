@@ -59,7 +59,7 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
       </div>
       {!comp ? <p role={error ? 'alert' : undefined} style={{ textAlign: 'center', marginTop: 80, color: error ? '#B42318' : '#71717A' }}>{error || 'Loading…'}</p> : (
         <div style={{ width: 1160, margin: '18px auto 20px', display: 'flex', gap: 36, alignItems: 'center' }}>
-          <Player comp={comp} segs={segs} />
+          <Player comp={comp} segs={segs} latest={latest ?? null} projectId={id} />
           <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ ...card, padding: '16px 20px 14px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 18, marginBottom: 10 }}>
@@ -117,12 +117,15 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
   );
 }
 
-/** Plays the scenes in order with the B-roll laid over them, as the timeline describes. */
-function Player({ comp, segs }: { comp: Composition; segs: Segment[] }) {
+/** Plays the scenes in order with the B-roll laid over them, as the timeline describes.
+ *  When a completed first-cut video is available, shows that instead to avoid dead-air gaps. */
+function Player({ comp, segs, latest, projectId }: { comp: Composition; segs: Segment[]; latest: V1State['videos'][number] | null; projectId: string }) {
   const base = useRef<HTMLVideoElement>(null);
+  const compiledRef = useRef<HTMLVideoElement>(null);
   const [index, setIndex] = useState(0);
   const [at, setAt] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [compiledUrl, setCompiledUrl] = useState<string | null>(null);
   const wanted = useRef(false);
   const scene = comp.scenes[Math.min(index, comp.scenes.length - 1)];
   const ms = at * 1000;
@@ -130,6 +133,33 @@ function Player({ comp, segs }: { comp: Composition; segs: Segment[] }) {
   const toggle = () => { const v = base.current; if (!v) return; wanted.current = v.paused; if (v.paused) void v.play(); else v.pause(); };
   const reset = () => { wanted.current = false; base.current?.pause(); setIndex(0); setAt(0); if (base.current) base.current.currentTime = 0; };
   const ended = () => { if (index + 1 < comp.scenes.length) { setIndex(index + 1); setAt(0); } else { wanted.current = false; setPlaying(false); } };
+
+  useEffect(() => {
+    if (!latest) { setCompiledUrl(null); return; }
+    api.videoUrl(projectId, latest.id).then((r) => setCompiledUrl(r.signedUrl)).catch(() => setCompiledUrl(null));
+  }, [latest?.id, projectId]);
+
+  const toggleCompiled = () => { const v = compiledRef.current; if (!v) return; if (v.paused) void v.play(); else v.pause(); };
+  const resetCompiled = () => { const v = compiledRef.current; if (!v) return; v.pause(); v.currentTime = 0; };
+
+  if (compiledUrl) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: 340, flexShrink: 0 }}>
+        <div style={{ width: 340, height: 604, position: 'relative', overflow: 'hidden', background: '#111', boxShadow: '0 14px 36px rgba(20,16,40,.2)' }}>
+          <video ref={compiledRef} src={compiledUrl} playsInline preload="metadata" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => setAt(e.currentTarget.currentTime)} onEnded={() => setPlaying(false)} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+          <button aria-label={playing ? 'Pause' : 'Play'} onClick={toggleCompiled} style={{ position: 'absolute', inset: 0, width: '100%', border: 'none', background: 'transparent', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            {!playing && <span style={{ width: 60, height: 60, borderRadius: '50%', background: 'rgba(255,255,255,.94)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><PlayGlyph size={22} /></span>}
+          </button>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 14 }}>
+          <button aria-label={playing ? 'Pause' : 'Play'} onClick={toggleCompiled} style={{ width: 42, height: 42, border: 'none', borderRadius: '50%', background: '#111113', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 }}><PlayGlyph size={14} playing={playing} color="#fff" /></button>
+          <button aria-label="Back to the start" onClick={resetCompiled} style={{ width: 32, height: 32, border: 'none', background: 'transparent', padding: 0 }}><Icon name="reset" size={18} /></button>
+          <span style={{ font: '500 14px/1 Satoshi', fontVariantNumeric: 'tabular-nums' }}>{tenths(at)} <span style={{ color: '#71717A', font: '400 12px/1 Satoshi' }}>First cut</span></span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: 340, flexShrink: 0 }}>
       <div style={{ width: 340, height: 604, position: 'relative', overflow: 'hidden', background: '#111', boxShadow: '0 14px 36px rgba(20,16,40,.2)' }}>

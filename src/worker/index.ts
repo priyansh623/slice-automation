@@ -23,6 +23,7 @@ import {
   queueSceneVideoOnce,
 } from '../services/video-workflow';
 import { runScriptAnalysis, runScriptReanalysis } from '../services/script-analysis';
+import { startScene1AfterAnalysis } from '../services/scene-production';
 import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
 import { onUpscaleCompleted, productionSweep } from '../services/production-pipeline';
@@ -243,6 +244,8 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
       // The script breakdown, started by Create Project: the scenes appear when this finishes. The scenes and the typos it found are persisted on the project (video_projects.analysis).
       const analysed = await runScriptAnalysis(task.videoProjectId);
       console.log(`[worker] analyze_script task ${task.id} completed for project ${task.videoProjectId} (${analysed.screens.length} scenes)`);
+      const queued = await startScene1AfterAnalysis(task.videoProjectId);
+      console.log(`[worker] scene1_candidates for project ${task.videoProjectId}: ${queued ? 'queued' : 'skipped (non-v1 or already queued)'}`);
     } else if (task.taskType === 'reanalyse_script') {
       // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
       const r = await runScriptReanalysis(task.videoProjectId);
