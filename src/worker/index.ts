@@ -147,7 +147,7 @@ async function runBrollLoop(): Promise<void> {
     try {
       const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
-      await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 120_000);
+      await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 600_000);
       if (prepared || handled) reason = 'handled work';
     } catch (err) {
       reason = `error: ${(err as Error).message}`;
