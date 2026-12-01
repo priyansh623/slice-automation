@@ -33,12 +33,13 @@ async function fetchJobResult(jobId: string): Promise<string> {
   const res = await fetch(`${BASE_URL}/jobs/${encodeURIComponent(jobId)}`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`UseAPI job fetch failed: ${res.status} ${await res.text().catch(() => '')}`);
   const json = (await res.json()) as Record<string, unknown>;
-  type GeneratedImage = { url?: string; imageUrl?: string; gcsUri?: string; mediaGenerationId?: string };
+  type GeneratedImage = { url?: string; imageUrl?: string; gcsUri?: string; fifeUrl?: string; mediaGenerationId?: string };
   type MediaItem = { url?: string; imageUrl?: string; thumbnailUrl?: string; image?: { generatedImage?: GeneratedImage } };
-  const media = json.media as MediaItem[] | undefined;
+  const inner = json.response && typeof json.response === 'object' ? (json.response as Record<string, unknown>) : null;
+  const media = (inner?.media ?? json.media) as MediaItem[] | undefined;
   const first = media?.[0];
   const generated = first?.image?.generatedImage;
-  const url = generated?.url ?? generated?.imageUrl ?? generated?.gcsUri
+  const url = generated?.url ?? generated?.imageUrl ?? generated?.gcsUri ?? generated?.fifeUrl
     ?? first?.url ?? first?.imageUrl ?? first?.thumbnailUrl
     ?? (json.url as string | undefined);
   if (!url) throw new Error(`UseAPI job: no URL for job ${jobId}: ${JSON.stringify(json).slice(0, 500)}`);
@@ -63,14 +64,14 @@ async function submitImageJobSync(templateMediaId: string, identityMediaId: stri
   });
   if (!res.ok) throw new Error(`UseAPI images submit failed: ${res.status} ${await res.text().catch(() => '')}`);
   const json = (await res.json()) as Record<string, unknown>;
-  type GeneratedImage = { url?: string; imageUrl?: string; gcsUri?: string; mediaGenerationId?: string };
+  type GeneratedImage = { url?: string; imageUrl?: string; gcsUri?: string; fifeUrl?: string; mediaGenerationId?: string };
   type MediaItem = { url?: string; imageUrl?: string; thumbnailUrl?: string; image?: { generatedImage?: GeneratedImage } };
   const inner = json.response && typeof json.response === 'object' ? (json.response as Record<string, unknown>) : null;
   const media = (inner?.media ?? json.media ?? json.images) as MediaItem[] | undefined;
   const first = media?.[0];
   // The images endpoint returns the image under media[0].image.generatedImage, not media[0].url
   const generated = first?.image?.generatedImage;
-  const url = generated?.url ?? generated?.imageUrl ?? generated?.gcsUri
+  const url = generated?.url ?? generated?.imageUrl ?? generated?.gcsUri ?? generated?.fifeUrl
     ?? first?.url ?? first?.imageUrl ?? first?.thumbnailUrl
     ?? (json.url as string | undefined);
   if (!url) {
