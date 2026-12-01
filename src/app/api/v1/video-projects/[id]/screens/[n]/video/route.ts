@@ -64,13 +64,21 @@ export async function GET(
     return NextResponse.json({ error: 'No completed video found' }, { status: 404 });
   }
 
+  // Prefer the silence-cut preview when available; fall back to the original take.
+  const cutPath = (generation.params as { edit?: { cutPath?: string } } | null)?.edit?.cutPath;
+  const storagePath = cutPath ?? generation.videoStoragePath;
+
   // The storage layer signs with server-side credentials (the videos bucket is private) and knows which provider
   // holds the file. The sign-in check above is what lets a request reach this point.
   let signedUrl: string | null = null;
   try {
-    signedUrl = await getStorage().signedReadUrl('videos', generation.videoStoragePath, 3600);
+    signedUrl = await getStorage().signedReadUrl('videos', storagePath, 3600);
   } catch (err) {
     console.error('[video] signed URL failed:', (err as Error).message);
+    // If cut preview signing failed, fall back to the original.
+    if (cutPath) {
+      try { signedUrl = await getStorage().signedReadUrl('videos', generation.videoStoragePath, 3600); } catch { /* handled below */ }
+    }
   }
 
   if (!signedUrl) {

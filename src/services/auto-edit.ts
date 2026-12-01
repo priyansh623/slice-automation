@@ -23,7 +23,7 @@ import { makeWorkDir } from '@/worker/compilation-overlay';
 
 export const MAX_EDIT_RETRIES = 3;
 
-export interface TakeCheck extends Verification { line: string; words: Word[]; segments: Segment[]; durationMs: number; editedMs: number; terminal?: string; error?: string }
+export interface TakeCheck extends Verification { line: string; words: Word[]; segments: Segment[]; durationMs: number; editedMs: number; terminal?: string; error?: string; cutPath?: string }
 type Params = { durationSeconds?: number; origin?: string; edit?: TakeCheck; editLine?: string } & Record<string, unknown>;
 type Gen = typeof videoGenerations.$inferSelect;
 
@@ -67,6 +67,20 @@ export async function checkTake(projectId: number, g: Gen, line: string, deps: E
     }
     const segs = keepSegments(levels);
     const check: TakeCheck = { ...v, line, words, segments: segs, durationMs: levels.length * 20, editedMs: keptMs(segs), ...(error ? { error } : {}) };
+
+    // When the take passes, produce the silence-cut preview and store it so the scenes page can show the edited version.
+    if (check.verdict === 'passed' && !error) {
+      try {
+        const cut = renderScene(file, path.join(dir, `cut-${g.id}.mov`), segs);
+        const cutBytes = await fs.readFile(cut.file);
+        const cutPath = `cuts/${g.id}.mov`;
+        await getStorage().put('videos', cutPath, cutBytes, { contentType: 'video/quicktime' });
+        check.cutPath = cutPath;
+      } catch (cutErr) {
+        console.warn(`[edit] cut preview for gen ${g.id} failed:`, (cutErr as Error).message.slice(0, 160));
+      }
+    }
+
     await save(g, check);
     return check;
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
