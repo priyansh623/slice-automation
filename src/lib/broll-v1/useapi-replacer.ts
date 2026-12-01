@@ -21,7 +21,7 @@ async function uploadImage(imageBytes: Buffer, contentType: string, email: strin
   const res = await fetch(`${BASE_URL}/assets/${encodeURIComponent(email)}`, {
     method: 'POST',
     headers: { ...authHeaders(), 'Content-Type': contentType },
-    body: imageBytes,
+    body: imageBytes as unknown as BodyInit,
   });
   if (!res.ok) throw new Error(`UseAPI upload failed: ${res.status} ${await res.text().catch(() => '')}`);
   const json = (await res.json()) as Record<string, unknown>;
