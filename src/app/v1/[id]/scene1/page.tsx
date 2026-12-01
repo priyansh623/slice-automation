@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { api, type Take, type V1State } from '@/lib/v1/client';
 import { Icon, Shimmer, Stage, Video, card, muted, title } from '../../kit';
 import { Loading, Notes, useV1, type V1 } from '../../ui';
+import Link from 'next/link';
 
 const BUSY = ['queued', 'generating', 'saving'];
 
@@ -21,20 +22,50 @@ export default function Scene1() {
   return <Review id={id} v1={v1} state={v1.state} />;
 }
 
+const SCRIPT_STEP_LABELS: Record<string, string> = {
+  analyze_script: 'Analysing script',
+  extract_briefs: 'Extracting scene briefs',
+  generate_prompts: 'Writing prompts',
+};
+
+function ScriptProgress({ v1 }: { v1: V1 }) {
+  const tasks = v1.progress?.tasks.filter((t) => t.row === 'script') ?? [];
+  if (!tasks.length) return <div style={{ font: '400 13px/1 Satoshi', color: '#A1A1AA' }}>Starting up…</div>;
+  const done = tasks.filter((t) => t.state === 'ready').length;
+  const total = tasks.length;
+  const active = tasks.find((t) => t.state === 'generating' || t.state === 'saving' || t.state === 'queued');
+  const label = active ? (SCRIPT_STEP_LABELS[active.key.replace('task:', '').split(':')[0]] ?? active.label) : done === total ? 'Wrapping up…' : 'Starting up…';
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, width: '100%' }}>
+      <div style={{ font: '400 13px/1 Satoshi', color: '#71717A' }}>{label}</div>
+      <div style={{ width: '100%', height: 4, borderRadius: 2, background: '#E4E4E0', overflow: 'hidden' }}>
+        <div style={{ height: '100%', borderRadius: 2, background: '#5B3DF5', width: `${Math.max(8, pct)}%`, transition: 'width 0.5s ease' }} />
+      </div>
+      <div style={{ font: '400 12px/1 Satoshi', color: '#A1A1AA' }}>{done} of {total} steps done</div>
+    </div>
+  );
+}
+
 function Generating({ id, v1, failed }: { id: string; v1: V1; failed?: { key: string; label: string; error: string | null } }) {
   const [image, setImage] = useState<string | null>(null);
   useEffect(() => { api.characterImage(id).then((r) => setImage(r.url)).catch(() => {}); }, [id]);
   return (
-    <Stage width={600} height={720} overlay={<Notes v1={v1} />}>
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 22, padding: '12px 24px 24px', textAlign: 'center' }}>
+    <Stage width={600} height={760} overlay={<Notes v1={v1} />}>
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 20, padding: '12px 24px 24px', textAlign: 'center' }}>
         <div>
           <h1 style={title(30)}>{failed ? 'Scene 1 could not be generated' : 'Generating Scene 1'}</h1>
           <div style={{ ...muted, marginTop: 8 }}>{failed ? `${failed.label}: ${failed.error}` : 'You can leave this page. It carries on.'}</div>
         </div>
-        <div style={{ height: 520, aspectRatio: '9 / 16', borderRadius: 16, overflow: 'hidden', position: 'relative', background: image ? `#222 url('${image}') center/cover` : '#ECECE8', boxShadow: '0 10px 30px rgba(20,16,40,.16)' }}>{!failed && <Shimmer />}</div>
+        <div style={{ height: 480, aspectRatio: '9 / 16', borderRadius: 16, overflow: 'hidden', position: 'relative', background: image ? `#222 url('${image}') center/cover` : '#ECECE8', boxShadow: '0 10px 30px rgba(20,16,40,.16)' }}>{!failed && <Shimmer />}</div>
         {failed
           ? <button className="primary" disabled={v1.busy} onClick={() => void v1.run(() => api.retryTask(id, failed.key))} style={{ height: 50, padding: '0 30px', borderRadius: 12, font: '500 16px/1 Satoshi' }}>Try again</button>
-          : <div style={{ font: '400 13.5px/1.5 Satoshi', color: '#71717A' }}>Your character reference, being brought to life for Scene 1.</div>}
+          : <div style={{ width: '100%', maxWidth: 320 }}><ScriptProgress v1={v1} /></div>}
+        {!failed && (
+          <Link href="/v1/new" style={{ font: '500 13.5px/1 Satoshi', color: '#5B3DF5', textDecoration: 'none', padding: '8px 16px', borderRadius: 8, border: '1px solid #DDD8F5', display: 'inline-block' }}>
+            + Start another project
+          </Link>
+        )}
       </div>
     </Stage>
   );
