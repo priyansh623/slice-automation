@@ -70,8 +70,7 @@ export const api = {
 };
 
 /** Which screen a project belongs on right now. */
-export function screenFor(s: V1State): 'scene1' | 'progress' | 'review' {
-  if (s.latest) return 'review';
+export function screenFor(s: V1State): 'scene1' | 'progress' {
   if (!s.scenes[0]?.approvedGenerationId) return 'scene1';
   return 'progress';
 }

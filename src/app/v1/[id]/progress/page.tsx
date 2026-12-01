@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api, type ProgressTask } from '@/lib/v1/client';
 import { Icon, Stage, card, muted, title } from '../../kit';
@@ -58,11 +59,14 @@ export default function Producing() {
     { label: video?.state === 'generating' && checks.length ? video.label : checks.length ? 'Editing and rendering the video' : 'Assembling the complete video', retry: video?.state === 'failed' ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
   ];
 
+  const allDone = rows.every((r) => r.state === 'done');
+  useEffect(() => { if (allDone) router.replace(`/v1/${id}/scenes`); }, [allDone, id, router]);
+
   return (
     <Stage width={880} height={checks.length ? 850 : 760} overlay={<Notes v1={v1} />}>
       <div style={{ width: 640, margin: '0 auto', padding: '24px 0', textAlign: 'center' }}>
-        <h1 style={title(30)}>{latest ? 'Your first cut is ready' : 'Producing your video'}</h1>
-        <div style={{ ...muted, fontSize: 15.5, margin: '12px -100px 0' }}>Scene 1 is approved. Soma is generating the remaining scenes and B-roll, then assembling the video.</div>
+        <h1 style={title(30)}>{allDone ? 'Production complete' : 'Producing your video'}</h1>
+        <div style={{ ...muted, fontSize: 15.5, margin: '12px -100px 0' }}>Scene 1 is approved. Soma is generating the remaining scenes and B-roll.</div>
         <div style={{ ...card, borderRadius: 20, marginTop: 30, padding: '6px 24px', textAlign: 'left' }}>
           {rows.map((r, i) => (
             <div key={i} style={{ padding: '18px 0 16px', borderBottom: i < rows.length - 1 ? '1px solid #F0F0EC' : 'none' }}>
@@ -76,8 +80,8 @@ export default function Producing() {
             </div>
           ))}
         </div>
-        {!latest && <div style={{ font: '400 13.5px/1.5 Satoshi', color: '#71717A', marginTop: 16 }}>Production continues in the background. You can close this tab and come back.</div>}
-        {latest && <button className="primary" onClick={() => router.push(`/v1/${id}/review`)} style={{ marginTop: 24, height: 50, padding: '0 30px', borderRadius: 12, font: '500 16px/1 Satoshi' }}>Open production review</button>}
+        {!allDone && <div style={{ font: '400 13.5px/1.5 Satoshi', color: '#71717A', marginTop: 16 }}>Production continues in the background. You can close this tab and come back.</div>}
+        {allDone && <div style={{ font: '400 13.5px/1.5 Satoshi', color: '#71717A', marginTop: 16 }}>Redirecting to your scenes…</div>}
         <div style={{ marginTop: 28, background: '#F4F0FE', border: '1px solid #D9CCFA', borderRadius: 16, padding: '16px 18px 16px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, font: '500 15.5px/1.3 Satoshi' }}>
           Have another script ready?
           <button className="primary" onClick={() => router.push('/video-projects/new')} style={{ height: 46, padding: '0 22px', borderRadius: 11, font: '500 15.5px/1 Satoshi', display: 'flex', alignItems: 'center', gap: 8 }}><Icon name="plus" size={16} width={2.4} />Start a new project</button>
