@@ -74,6 +74,16 @@ export function Notes({ v1 }: { v1: V1 }) {
   const notices = v1.progress?.notices ?? [];
   const notice = notices[0];
   const state = v1.state;
+  const autoRead = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Auto-dismiss the current notification after 30s.
+  useEffect(() => {
+    if (!notice || !state) return;
+    if (autoRead.current) clearTimeout(autoRead.current);
+    autoRead.current = setTimeout(() => { void v1.run(() => api.markRead([notice.id])); }, 30_000);
+    return () => { if (autoRead.current) clearTimeout(autoRead.current); };
+  }, [notice?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (!state || (!v1.error && !notice)) return null;
   const action = notice && noticeAction(notice, { productionStarted: state.project.productionStarted, hasVideo: !!state.latest });
   const target = action && `/v1/${state.project.id}${action.path ? `/${action.path}` : ''}`;

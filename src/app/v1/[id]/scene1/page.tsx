@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api, type Take, type V1State } from '@/lib/v1/client';
+import { v4Seconds } from '@/lib/skills';
 import { Icon, Shimmer, Stage, Video, card, muted, title } from '../../kit';
 import { Loading, Notes, useV1, type V1 } from '../../ui';
 import Link from 'next/link';
@@ -87,8 +88,9 @@ function Review({ id, v1, state }: { id: string; v1: V1; state: V1State }) {
   useEffect(() => { void load(); }, [load, refresh]);
   useEffect(() => { setText(scene.prompt?.text ?? ''); }, [scene.prompt?.id, scene.prompt?.text]);
 
-  // One entry per length, the newest usable take of it.
-  const lengths = [...new Set((takes ?? []).map((t) => t.durationSeconds))];
+  // One entry per length, the newest usable take of it. Filter out durations too short for the dialogue.
+  const minDuration = scene.dialogue ? v4Seconds(scene.dialogue) : 0;
+  const lengths = [...new Set((takes ?? []).map((t) => t.durationSeconds))].filter((d) => (d ?? 0) >= minDuration);
   const shown = lengths.map((d) => { const mine = takes!.filter((t) => t.durationSeconds === d); const newest = mine[mine.length - 1];
     // A take being made is shown as such; a failed newer one does not hide a finished one.
     return ['failed', 'needs_confirmation'].includes(newest.status) ? [...mine].reverse().find((t) => t.status === 'ready') ?? newest : newest; });
