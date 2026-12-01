@@ -5,13 +5,13 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 process.env.STORAGE_DIR ??= '/tmp';
 
 import { acquireLock, releaseLock, closeLockConnection } from './lock';
-import { processPendingCompilation, recoverStaleCompilations, lastCompileUsedWhisper } from './compilation';
+import { processPendingCompilation, recoverStaleCompilations } from './compilation';
 import { logStartupMemory, safely } from './container-memory';
 import { validateEnv } from '../lib/startup-checks';
 import { db } from '../db';
 import {
   videoGenerations,
-  promptGenerationTasks, videoProjects,
+  promptGenerationTasks,
   videoScreens,
   screenPromptVersions,
   adminSettings,
@@ -29,25 +29,13 @@ import { onUpscaleCompleted, productionSweep } from '../services/production-pipe
 import { startStudioWorker, stopStudioWorker, withTimeout } from './studio';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
-
-import { registerIdentityProvider, type ImageProvider } from '../lib/broll-v1/nano-banana';
-import { videoWorkDisabled } from '../lib/local-safety';
+import { runCharacterTakePass, defaultBrollDeps } from '../services/broll-v1';
+import { setIdentityReplacer } from '../lib/broll-v1/identity';
+import { UseapiNanoBananaProReplacer } from '../lib/broll-v1/useapi-replacer';
 import { useapiProvider } from '../providers/useapi/provider';
-import { defaultBrollDeps, recommendBroll, runCharacterTakePass } from '../services/broll-v1';
-import { editSweep } from '../services/auto-edit';
-import { preloadWhisper } from '../lib/edit/audio';
-import { autoEditEnabled } from '../services/auto-edit-gate';
-import { setBrollRecommender } from '../lib/broll-v1/skill';
-import { createClaudeBrollRecommender } from '../lib/broll-v1/recommender';
-import { applyScriptChange } from '../services/script-change';
-import { planRemaining, retrySweep, runScene1Candidates, startScene1AfterAnalysis } from '../services/scene-production';
-import { applySweep, settleExports, v1Sweep } from '../services/first-cut';
-import { isVideoProjectDeleted, PROJECT_DELETED_MESSAGE } from '../lib/project-deletion';
+
 const POLL_INTERVAL_MS = 5_000;
 const PROMPT_TASK_LEASE_MS = 10 * 60 * 1000;   // 10 min — enough for a Claude call
-const LOCK_RETRY_MS = 5_000;
-const LOCK_WAIT_MS = 10 * 60 * 1000;
-const SHUTDOWN_DRAIN_MS = 25_000;      // the host allows 30 s after SIGTERM
 const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
 
 /**
@@ -64,20 +52,13 @@ const requestedRoles = (env: NodeJS.ProcessEnv = process.env): Role[] | 'all' =>
 };
 
 export async function main(): Promise<void> {
-  if (registerIdentityProvider(useapiProvider as unknown as ImageProvider)) console.log('[worker] character replacement: Nano Banana Pro (output not yet validated).');
   validateEnv();
-  if (process.env.ANTHROPIC_API_KEY) setBrollRecommender(createClaudeBrollRecommender());
 
   const wanted = requestedRoles();
   let roles: Role[];
   if (wanted === 'all') {
-    // During a deploy the old worker still holds the lock, and the host only stops it once this one stays up: wait, do not exit.
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    while (!(await acquireLock())) {
-      if (Date.now() > deadline) { console.log('[worker] Another worker still holds the advisory lock. Exiting.'); process.exit(0); }
-      console.log('[worker] Another worker holds the advisory lock. Waiting for it to stop.');
-      await sleep(LOCK_RETRY_MS);
-    }
+    // The global lock, exactly as before: a second process that wants everything exits.
+    if (!(await acquireLock())) { console.log('[worker] Another worker holds the advisory lock. Exiting.'); process.exit(0); }
     roles = [...ALL_ROLES];
   } else {
     roles = [];
@@ -97,14 +78,15 @@ export async function main(): Promise<void> {
   if (roles.includes('compile')) await recoverStaleCompilations();
   // Each kind of work has its own loop: a slow model call, a provider status check or an encode never holds up the others
   // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
-  // Whisper (~150-200 MB) is loaded on first use, not at startup, to stay within the 512 MB instance limit.
   if (roles.includes('studio')) startStudioWorker();
-  if (roles.includes('broll')) void runBrollLoop();
+  if (roles.includes('broll')) {
+    if (process.env.USEAPI_TOKEN) setIdentityReplacer(new UseapiNanoBananaProReplacer());
+    void runBrollLoop();
+  }
   if (roles.includes('video')) void runVideoLoop();
   if (roles.includes('upscale')) void runUpscaleLoop();
   if (roles.includes('prompts')) void runPromptLoop();
   if (roles.includes('compile')) void runCompileLoop();
-  setInterval(() => { void reportStuckWork().catch(() => {}); }, 5 * 60_000).unref();
   await new Promise<void>(() => {});   // the loops run for the life of the process
 }
 
@@ -117,35 +99,13 @@ async function recoverStalePromptTasks(): Promise<void> {
   console.log('[worker] Stale prompt task recovery complete.');
 }
 
-let stopping = false;
-/** Passes running right now. A shutdown waits for them (bounded), so an answer already on its way from a provider is saved. */
-const activePasses = new Set<Promise<unknown>>();
-export async function drainPasses(limitMs = SHUTDOWN_DRAIN_MS): Promise<number> {
-  stopping = true;
-  await Promise.race([Promise.allSettled([...activePasses]), new Promise((r) => setTimeout(r, limitMs).unref?.())]);
-  return activePasses.size;
-}
-export const resumePassesForTests = () => { stopping = false; };
-
-/** Work that has waited or run far longer than normal, said out loud. Reads only. */
-export async function reportStuckWork(now = Date.now()): Promise<{ queued: number[]; unfinished: number[] }> {
-  const rows = await db.select({ id: videoGenerations.id, status: videoGenerations.status, createdAt: videoGenerations.createdAt }).from(videoGenerations)
-    .where(inArray(videoGenerations.status, ['queued', 'submitting', 'pending', 'processing', 'downloading']));
-  const queued = rows.filter((r) => r.status === 'queued' && now - r.createdAt > 15 * 60_000).map((r) => r.id);
-  const unfinished = rows.filter((r) => r.status !== 'queued' && now - r.createdAt > 30 * 60_000).map((r) => r.id);
-  if (queued.length || unfinished.length) console.warn(`[worker] STUCK_WORK queued>15m: [${queued.join(',')}] unfinished>30m: [${unfinished.join(',')}]`);
-  return { queued, unfinished };
-}
-
 const guardedLoop = async (name: string, everyMs: () => number, work: () => Promise<unknown>): Promise<void> => {
   console.log(`[worker] ${name} loop started.`);
-  while (!stopping) {
+  while (true) {
     const watchdog = setInterval(() => console.warn(`[worker] ${name}: pass still running after 20 s`), 20_000);
-    const pass = work();
-    activePasses.add(pass);
-    try { await pass; }
+    try { await work(); }
     catch (err) { console.error(`[worker] ${name} error (continuing):`, (err as Error).message); }
-    finally { clearInterval(watchdog); activePasses.delete(pass); }
+    finally { clearInterval(watchdog); }
     await sleep(everyMs());
   }
 };
@@ -155,7 +115,7 @@ const runPromptLoop = () => guardedLoop('prompt', () => 2_000, () => processProm
 /** Scene videos: submit, check and download run side by side within the provider limits (services/video-jobs.ts). Quiet passes sleep longer. */
 let videoBusy = false;
 const runVideoLoop = () => guardedLoop('video', () => (videoBusy ? 1_500 : POLL_INTERVAL_MS), async () => {
-  if (videoWorkDisabled()) { videoBusy = false; return; }
+  if (process.env.MOCK_USEAPI === 'true') { videoBusy = false; return; }
   const r = await runVideoPass(defaultJobDeps(), flowLimits());
   videoBusy = r.submitted + r.polled > 0;
   if (videoBusy) { const c = await jobCounts(); console.log(`[worker] video pass: submitted ${r.submitted}, checked ${r.polled}; queued ${c.queued ?? 0}, at provider ${(c.submitting ?? 0) + (c.pending ?? 0) + (c.processing ?? 0)}, downloading ${c.downloading ?? 0}`); }
@@ -163,22 +123,15 @@ const runVideoLoop = () => guardedLoop('video', () => (videoBusy ? 1_500 : POLL_
 /** 1080p upscaling of the selected clips: its own loop and role, so it never holds a generation, status check or compile. */
 let upscaleBusy = false;
 const runUpscaleLoop = () => guardedLoop('upscale', () => (upscaleBusy ? 1_500 : POLL_INTERVAL_MS), async () => {
-  if (videoWorkDisabled()) { upscaleBusy = false; return; }
+  if (process.env.MOCK_USEAPI === 'true') { upscaleBusy = false; return; }
   const r = await runUpscalePass(defaultUpscaleDeps(), upscaleLimits(), onUpscaleCompleted);
   upscaleBusy = r.submitted + r.polled > 0;
 });
 /** Final compilations. First the sweep (a started project whose clips are all ready and upscaled gets its ONE automatic compilation), then the oldest waiting one. */
 const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, async () => {
-  if (videoWorkDisabled()) return;
+  if (process.env.MOCK_USEAPI === 'true') return;
   await productionSweep();
-  await retrySweep();
-  await editSweep();
-  await v1Sweep();
-  await applySweep();
-  await settleExports();
   await processPendingCompilation();
-  // Whisper (~150-200 MB) is not unloadable in Node. Exit so Render restarts us with clean memory.
-  if (lastCompileUsedWhisper()) { console.log('[worker] Whisper was used; exiting for clean memory on restart.'); process.exit(0); }
 });
 
 /**
@@ -190,11 +143,11 @@ async function runBrollLoop(): Promise<void> {
   let lastLogged: string | undefined; let lastLoggedAt = 0;
   while (true) {
     let reason = 'idle (nothing to do)';
-    if (videoWorkDisabled()) { await sleep(POLL_INTERVAL_MS * 6); continue; }
+    if (process.env.MOCK_USEAPI === 'true') { await sleep(POLL_INTERVAL_MS * 6); continue; }
     try {
       const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
-      await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the V1 character take pass', 120_000);
+      await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 120_000);
       if (prepared || handled) reason = 'handled work';
     } catch (err) {
       reason = `error: ${(err as Error).message}`;
@@ -209,14 +162,7 @@ async function runBrollLoop(): Promise<void> {
 
 const PROMPT_CONCURRENCY = Math.max(1, parseInt(process.env.PROMPT_CONCURRENCY ?? '3', 10) || 3);
 
-let lastPromptRecoveryAt = 0;
 export async function processPromptTasks(): Promise<void> {
-  const now0 = Date.now();
-  if (now0 - lastPromptRecoveryAt >= PROMPT_TASK_LEASE_MS) {
-    lastPromptRecoveryAt = now0;
-    await recoverStalePromptTasks();
-  }
-
   const allPending = await db
     .select()
     .from(promptGenerationTasks)
@@ -273,8 +219,6 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
     await db.update(promptGenerationTasks).set({ claimedAt: Date.now(), updatedAt: Date.now() }).where(eq(promptGenerationTasks.id, task.id));
   }, HEARTBEAT_MS);
   try {
-    // Never spend a model call on a deleted project (a request already on its way can queue a task just after the delete).
-    if (await isVideoProjectDeleted(task.videoProjectId)) throw new Error(PROJECT_DELETED_MESSAGE);
     let result: string | null = null;
     if (task.taskType === 'extract_brief') {
       const screen1Rows = task.videoScreenId
@@ -298,20 +242,7 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
     } else if (task.taskType === 'analyze_script') {
       // The script breakdown, started by Create Project: the scenes appear when this finishes. The scenes and the typos it found are persisted on the project (video_projects.analysis).
       const analysed = await runScriptAnalysis(task.videoProjectId);
-      await startScene1AfterAnalysis(task.videoProjectId);
       console.log(`[worker] analyze_script task ${task.id} completed for project ${task.videoProjectId} (${analysed.screens.length} scenes)`);
-    } else if (task.taskType === 'scene1_candidates') {
-      const r = await runScene1Candidates(task.videoProjectId);
-      console.log(`[worker] scene1_candidates task ${task.id} queued takes ${r.generationIds.join(', ')} for project ${task.videoProjectId}`);
-    } else if (task.taskType === 'plan_remaining') {
-      const r = await planRemaining(task.videoProjectId);
-      // B-roll is optional and recommended by the skill once the scenes are known; with no skill registered this does nothing.
-      const [owner] = await db.select({ userId: videoProjects.userId }).from(videoProjects).where(eq(videoProjects.id, task.videoProjectId)).limit(1);
-      await recommendBroll(task.videoProjectId, owner.userId).catch((err) => console.warn(`[worker] B-roll recommendation failed for project ${task.videoProjectId}:`, (err as Error).message));
-      console.log(`[worker] plan_remaining task ${task.id}: ${r.scenes} scenes, ${r.queued} takes queued for project ${task.videoProjectId}`);
-    } else if (task.taskType === 'script_change') {
-      const r = await applyScriptChange(task.videoProjectId);
-      console.log(`[worker] script_change task ${task.id} for project ${task.videoProjectId}: ${r.unchanged} unchanged, ${r.rewritten} rewritten, ${r.added} added, ${r.setAside} set aside`);
     } else if (task.taskType === 'reanalyse_script') {
       // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
       const r = await runScriptReanalysis(task.videoProjectId);
@@ -344,13 +275,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
-  if (shuttingDown) return;                                  // a second signal must not cut the wait short
-  shuttingDown = true;
-  console.log(`[worker] ${signal} received. Finishing the running passes, then exiting.`);
-  const left = await drainPasses();
-  if (left > 0) console.warn(`[worker] ${left} pass(es) still running at shutdown. Any submission without an answer will be marked unconfirmed and not re-sent.`);
+  console.log(`[worker] ${signal} received. Releasing lock and exiting.`);
   // Hand back claimed Studio images before the process ends, but never let that hold up the shutdown (at most 5 s).
   await Promise.race([stopStudioWorker().catch(() => {}), sleep(5_000)]);
   await releaseLock();
