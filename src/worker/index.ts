@@ -33,6 +33,8 @@ import { processCharacterClips } from './character-clips';
 import { runCharacterTakePass, defaultBrollDeps } from '../services/broll-v1';
 import { setIdentityReplacer } from '../lib/broll-v1/identity';
 import { UseapiNanoBananaProReplacer } from '../lib/broll-v1/useapi-replacer';
+import { setBrollRecommender } from '../lib/broll-v1/skill';
+import { createClaudeBrollRecommender } from '../lib/broll-v1/recommender';
 import { useapiProvider } from '../providers/useapi/provider';
 
 const POLL_INTERVAL_MS = 5_000;
@@ -81,6 +83,7 @@ export async function main(): Promise<void> {
   // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
   if (roles.includes('studio')) startStudioWorker();
   if (roles.includes('broll')) {
+    setBrollRecommender(createClaudeBrollRecommender());
     if (process.env.USEAPI_TOKEN) setIdentityReplacer(new UseapiNanoBananaProReplacer());
     void runBrollLoop();
   }
