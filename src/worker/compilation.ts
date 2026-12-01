@@ -35,7 +35,8 @@ import { compileWithFfmpeg } from './compilation-ffmpeg';
 import { applyOverlays, type CompiledScene } from './compilation-overlay-run';
 import { safely, startMemoryProbe, WORKER_LIFETIME } from './container-memory';
 import { ffmpegClipLimitMessage, MAX_COMPILATION_CLIPS, MAX_FFMPEG_COMPILATION_CLIPS, MIN_COMPILATION_CLIPS } from '../lib/compilation-versions';
-import { autoEditEnabled, renderEdited } from '../services/auto-edit';
+import { autoEditEnabled } from '../services/auto-edit-gate';
+import { renderEdited } from '../services/auto-edit';
 
 export type CompilationMethod = 'useapi' | 'ffmpeg';
 
