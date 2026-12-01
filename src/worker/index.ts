@@ -23,7 +23,7 @@ import {
   queueSceneVideoOnce,
 } from '../services/video-workflow';
 import { runScriptAnalysis, runScriptReanalysis } from '../services/script-analysis';
-import { startScene1AfterAnalysis } from '../services/scene-production';
+import { startScene1AfterAnalysis, runScene1Candidates, planRemaining } from '../services/scene-production';
 import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
 import { onUpscaleCompleted, productionSweep } from '../services/production-pipeline';
@@ -246,6 +246,12 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
       console.log(`[worker] analyze_script task ${task.id} completed for project ${task.videoProjectId} (${analysed.screens.length} scenes)`);
       const queued = await startScene1AfterAnalysis(task.videoProjectId);
       console.log(`[worker] scene1_candidates for project ${task.videoProjectId}: ${queued ? 'queued' : 'skipped (non-v1 or already queued)'}`);
+    } else if (task.taskType === 'scene1_candidates') {
+      const r = await runScene1Candidates(task.videoProjectId);
+      console.log(`[worker] scene1_candidates task ${task.id} completed for project ${task.videoProjectId} (${r.generationIds.length} takes queued)`);
+    } else if (task.taskType === 'plan_remaining') {
+      const r = await planRemaining(task.videoProjectId);
+      console.log(`[worker] plan_remaining task ${task.id} completed for project ${task.videoProjectId} (${r.scenes} scenes, ${r.queued} queued)`);
     } else if (task.taskType === 'reanalyse_script') {
       // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
       const r = await runScriptReanalysis(task.videoProjectId);
