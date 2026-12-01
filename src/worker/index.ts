@@ -5,7 +5,7 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 process.env.STORAGE_DIR ??= '/tmp';
 
 import { acquireLock, releaseLock, closeLockConnection } from './lock';
-import { processPendingCompilation, recoverStaleCompilations } from './compilation';
+import { processPendingCompilation, recoverStaleCompilations, lastCompileUsedWhisper } from './compilation';
 import { logStartupMemory, safely } from './container-memory';
 import { validateEnv } from '../lib/startup-checks';
 import { db } from '../db';
@@ -177,6 +177,8 @@ const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, asyn
   await applySweep();
   await settleExports();
   await processPendingCompilation();
+  // Whisper (~150-200 MB) is not unloadable in Node. Exit so Render restarts us with clean memory.
+  if (lastCompileUsedWhisper()) { console.log('[worker] Whisper was used; exiting for clean memory on restart.'); process.exit(0); }
 });
 
 /**

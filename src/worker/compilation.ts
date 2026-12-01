@@ -80,7 +80,12 @@ export async function recoverStaleCompilations(): Promise<number> {
   return rows.length;
 }
 
+let _lastUsedWhisper = false;
+/** True if the most recent processPendingCompilation call used the Whisper model (memory cannot be freed; caller should exit). */
+export const lastCompileUsedWhisper = (): boolean => _lastUsedWhisper;
+
 export async function processPendingCompilation(options: CompilationOptions = {}): Promise<boolean> {
+  _lastUsedWhisper = false;
   const rows = await db
     .select()
     .from(videoCompilations)
@@ -117,6 +122,7 @@ export async function processPendingCompilation(options: CompilationOptions = {}
     if (await isVideoProjectDeleted(compilation.videoProjectId)) throw new CompilationError(PROJECT_DELETED_MESSAGE);
     const result = await runCompilation(compilation.videoProjectId, compilation.id, options);
     const { outputStoragePath, method } = result;
+    _lastUsedWhisper = result.usedWhisper ?? false;
     safely(() => memoryProbe?.finish(compilation.id, 'completed')); // immediately after the work, before any database write
     const version = await markCompleted(compilation.videoProjectId, compilation.id, outputStoragePath, method, { sourceResolution: result.sourceResolution, fallbackReason: result.fallbackReason, metrics: result.metrics });
     console.log(`[compilation] Job ${compilation.id} completed as version ${version} (${method}) → ${outputStoragePath}`);
@@ -205,7 +211,7 @@ export async function markCompleted(projectId: number, compilationId: number, ou
 
 // ── Internal implementation ───────────────────────────────────────────────────
 
-export interface CompilationResult { outputStoragePath: string; method: CompilationMethod; sourceResolution: '1080p' | '720p'; fallbackReason: string | null; metrics: Record<string, unknown> }
+export interface CompilationResult { outputStoragePath: string; method: CompilationMethod; sourceResolution: '1080p' | '720p'; fallbackReason: string | null; metrics: Record<string, unknown>; usedWhisper?: boolean }
 export interface CompileDeps { provider: VideoGenerationProvider; download: (path: string) => Promise<Buffer>; now: () => number }
 const defaultCompileDeps = (): CompileDeps => ({ provider: useapiProvider, download: (p) => getStorage().download('videos', p), now: () => Date.now() });
 
@@ -269,7 +275,7 @@ async function runCompilation(projectId: number, compilationId: number, options:
     const { renderEdited, EditError } = await import('../services/auto-edit');
     const edited = await renderEdited(projectId, compilationId, crf).catch((err) => { throw err instanceof EditError ? new CompilationError(err.message) : err; });
     await uploadResult(outputStoragePath, edited.video, options.uploadTimeoutMs);
-    return { outputStoragePath, method: 'ffmpeg', sourceResolution: '720p', fallbackReason: null, metrics: { clips: clips.length, method: 'auto_edit', totalMs: deps.now() - t0, report: edited.report } };
+    return { outputStoragePath, method: 'ffmpeg', sourceResolution: '720p', fallbackReason: null, metrics: { clips: clips.length, method: 'auto_edit', totalMs: deps.now() - t0, report: edited.report }, usedWhisper: true };
   }
   const metrics: Record<string, unknown> = { clips: clips.length, upscaledClips: clips.filter((c) => c.upscaled).length };
 
