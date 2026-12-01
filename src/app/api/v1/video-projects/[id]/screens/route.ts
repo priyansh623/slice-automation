@@ -87,6 +87,13 @@ export async function POST(
   }
 
   const screen = creation.screen;
+
+  // When called from the breakdown editor (before Scene 1 approval), skip prompt generation —
+  // planRemaining writes all prompts after Scene 1 is approved.
+  if (req.nextUrl.searchParams.get('skipPrompt') === '1') {
+    return NextResponse.json({ screen: { id: screen.id, screenNumber: screen.screenNumber } }, { status: 201 });
+  }
+
   const outcome = await writeScenePrompt(projectId, screen.id, creation.eventId);
   if (outcome.ok) {
     const { ok: _ok, ...prompt } = outcome;

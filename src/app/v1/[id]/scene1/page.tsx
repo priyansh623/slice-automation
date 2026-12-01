@@ -266,7 +266,7 @@ function SceneRow({ id, s, approved, onReload, onError }: { id: string; s: Scene
               <div style={{ display: 'flex', gap: 6 }}>
                 <button disabled={addBusy || !addText.trim()} onClick={submitAdd}
                   style={{ height: 30, padding: '0 14px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#5B3DF5', color: '#fff', opacity: addBusy || !addText.trim() ? 0.5 : 1 }}>
-                  {addBusy ? 'Adding… (this takes ~20s)' : 'Add scene'}
+                  {addBusy ? 'Adding…' : 'Add scene'}
                 </button>
                 <button onClick={() => { setAdding(false); setAddText(''); }} style={{ height: 30, padding: '0 12px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#F4F4F1', color: '#5E5E65' }}>Cancel</button>
               </div>
@@ -312,7 +312,7 @@ function BreakdownEditor({ id, state, approved, v1 }: { id: string; state: V1Sta
               <div style={{ display: 'flex', gap: 6 }}>
                 <button disabled={addBusy || !addText.trim()} onClick={submitAddAtEnd}
                   style={{ height: 30, padding: '0 14px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#5B3DF5', color: '#fff', opacity: addBusy || !addText.trim() ? 0.5 : 1 }}>
-                  {addBusy ? 'Adding… (this takes ~20s)' : 'Add scene'}
+                  {addBusy ? 'Adding…' : 'Add scene'}
                 </button>
                 <button onClick={() => { setAddingAtEnd(false); setAddText(''); }} style={{ height: 30, padding: '0 12px', borderRadius: 8, border: 'none', font: '500 12px/1 Satoshi', cursor: 'pointer', background: '#F4F4F1', color: '#5E5E65' }}>Cancel</button>
               </div>
