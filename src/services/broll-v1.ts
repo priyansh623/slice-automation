@@ -87,13 +87,12 @@ export async function recommendBroll(projectId: number, userId: string): Promise
   const prompts = scenes.length ? await db.select().from(screenPromptVersions).where(inArray(screenPromptVersions.videoScreenId, scenes.map((s) => s.id))).orderBy(asc(screenPromptVersions.version)) : [];
   const context = new Map(prompts.map((v) => [v.videoScreenId, v.promptText]));
   const list = await skill.recommend({ script: project.approvedScript ?? project.originalScript, character: project.creatorDescription ?? undefined, characterImagePath: project.baseImagePath, scenes: scenes.map((s) => ({ sceneNumber: s.screenNumber, dialogue: s.dialogue, durationMs: (s.durationSeconds ?? 0) * 1000, context: context.get(s.id) })) });
-  // With a character generator connected, each character moment is made now, one video each, so it is in the first cut.
-  let automatic = getIdentityReplacer() ? autoCharacterLimit() : 0;
+  // Auto-apply every recommendation — generic and character alike — so the first cut needs no manual step.
+  const hasIdentity = !!getIdentityReplacer();
   let applied = 0;
   for (const r of list) {
-    const auto = r.kind === 'character' && automatic > 0;
-    const { status } = await applyRecommendation(projectId, userId, auto ? { ...r, details: { ...r.details, auto: true } } : r, 1, { suggestOnly: !auto });
-    if (auto && status === 'generating') automatic--;
+    const auto = r.kind === 'character' && hasIdentity;
+    const { status } = await applyRecommendation(projectId, userId, auto ? { ...r, details: { ...r.details, auto: true } } : r, CHARACTER_TAKES, { suggestOnly: false });
     if (!['duplicate', 'unknown_scene', 'not_found'].includes(status)) applied++;
   }
   return { applied, skill: true };
