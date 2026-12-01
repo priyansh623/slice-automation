@@ -45,6 +45,9 @@ export const api = {
   retryTake: (id: string, generationId: number, confirmDuplicate: boolean) => call(`${p(id)}/generations/${generationId}/retry`, 'POST', { confirmDuplicate }),
   approveTake: (id: string, n: number, generationId: number) => call(`${scene(id, n)}/approve`, 'POST', { generationId }),
   selectTake: (id: string, n: number, generationId: number) => call(`${scene(id, n)}/select`, 'POST', { generationId }),
+  updateScene: (id: string, n: number, screenId: number, patch: { dialogue?: string; durationSeconds?: number }) => call(`${scene(id, n)}`, 'PATCH', { screenId, ...patch }),
+  deleteScene: (id: string, n: number, screenId: number) => call(`${scene(id, n)}?screenId=${screenId}`, 'DELETE'),
+  addScene: (id: string, dialogue: string, afterScreenId: number | null, requestId: string) => call(`${p(id)}/screens`, 'POST', { dialogue, afterScreenId, requestId }),
 
   applyChanges: (id: string) => call<{ compilationId: number | null; created: boolean; waiting?: boolean; waitingForScenes?: number[] }>(`${p(id)}/apply-changes`, 'POST'),
   videoUrl: (id: string, cid: number) => call<{ signedUrl: string }>(`${p(id)}/compilations/${cid}/video`),
