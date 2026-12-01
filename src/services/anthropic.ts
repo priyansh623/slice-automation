@@ -67,8 +67,27 @@ export async function encodeImageFromStorage(storagePath: string, bucket: string
 
   const ext = storagePath.split('.').pop()?.toLowerCase() ?? '';
   const mimeType = SUPPORTED_IMAGE_TYPES[ext as keyof typeof SUPPORTED_IMAGE_TYPES] ?? 'image/jpeg';
-  const base64 = bytes.toString('base64');
-  const result: EncodedImage = { base64, mimeType, ref: makeImageRef(bucket, storagePath, mimeType) };
+
+  // Claude's API limit is 10 MB of base64-encoded image data. base64 is ~4/3 the raw size,
+  // so compress/resize when the raw bytes exceed ~7.5 MB to stay safely under the limit.
+  const CLAUDE_MAX_RAW_BYTES = 7.5 * 1024 * 1024;
+  let finalBytes = bytes;
+  if (bytes.length > CLAUDE_MAX_RAW_BYTES) {
+    try {
+      const sharp = (await import('sharp')).default;
+      finalBytes = await sharp(bytes)
+        .resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 85 })
+        .toBuffer();
+      console.log(`[anthropic] compressed image ${storagePath}: ${bytes.length} -> ${finalBytes.length} bytes`);
+    } catch (err) {
+      console.warn(`[anthropic] could not compress image ${storagePath}, using original:`, (err as Error).message);
+      finalBytes = bytes;
+    }
+  }
+
+  const base64 = finalBytes.toString('base64');
+  const result: EncodedImage = { base64, mimeType: 'image/jpeg', ref: makeImageRef(bucket, storagePath, mimeType) };
   if (_imageCache.size >= IMAGE_CACHE_MAX) {
     // Evict oldest entry (Map preserves insertion order, so the first key is oldest).
     const firstKey = _imageCache.keys().next().value;
