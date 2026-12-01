@@ -27,6 +27,8 @@ import { startScene1AfterAnalysis, runScene1Candidates, planRemaining } from '..
 import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
 import { onUpscaleCompleted, productionSweep } from '../services/production-pipeline';
+import { v1Sweep } from '../services/first-cut';
+import { editSweep } from '../services/auto-edit';
 import { startStudioWorker, stopStudioWorker, withTimeout } from './studio';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
@@ -135,6 +137,8 @@ const runUpscaleLoop = () => guardedLoop('upscale', () => (upscaleBusy ? 1_500 :
 const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, async () => {
   if (process.env.MOCK_USEAPI === 'true') return;
   await productionSweep();
+  await editSweep();
+  await v1Sweep();
   await processPendingCompilation();
 });
 
