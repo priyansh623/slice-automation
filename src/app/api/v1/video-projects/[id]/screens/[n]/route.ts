@@ -24,7 +24,7 @@ export async function PATCH(
   const screenId = typeof body.screenId === 'number' ? body.screenId : NaN;
   if (isNaN(screenId)) return NextResponse.json({ error: 'screenId is required' }, { status: 400 });
 
-  const patch: { dialogue?: string; durationSeconds?: number; updatedAt: Date } = { updatedAt: new Date() };
+  const patch: { dialogue?: string; durationSeconds?: number; updatedAt: number } = { updatedAt: Date.now() };
 
   if (typeof body.dialogue === 'string') {
     const dialogue = body.dialogue.trim();
