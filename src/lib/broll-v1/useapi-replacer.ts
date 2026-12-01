@@ -29,6 +29,16 @@ async function uploadImage(imageBytes: Buffer, contentType: string, email: strin
   return id;
 }
 
+async function fetchAssetUrl(mediaGenerationId: string): Promise<string> {
+  const email = process.env.GOOGLE_FLOW_EMAIL!;
+  const res = await fetch(`${BASE_URL}/assets/${encodeURIComponent(email)}/${encodeURIComponent(mediaGenerationId)}`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`UseAPI asset fetch failed: ${res.status} ${await res.text().catch(() => '')}`);
+  const json = (await res.json()) as Record<string, unknown>;
+  const url = (json.url ?? json.imageUrl ?? json.signedUrl) as string | undefined;
+  if (!url) throw new Error(`UseAPI asset: no URL for ${mediaGenerationId}: ${JSON.stringify(json).slice(0, 300)}`);
+  return url;
+}
+
 // The /images endpoint is synchronous — it blocks until done and returns the image directly.
 async function submitImageJobSync(templateMediaId: string, identityMediaId: string, correlationId: string): Promise<string> {
   const body = {
@@ -47,12 +57,22 @@ async function submitImageJobSync(templateMediaId: string, identityMediaId: stri
   });
   if (!res.ok) throw new Error(`UseAPI images submit failed: ${res.status} ${await res.text().catch(() => '')}`);
   const json = (await res.json()) as Record<string, unknown>;
-  type MediaItem = { url?: string; imageUrl?: string; thumbnailUrl?: string };
+  type GeneratedImage = { url?: string; imageUrl?: string; gcsUri?: string; mediaGenerationId?: string };
+  type MediaItem = { url?: string; imageUrl?: string; thumbnailUrl?: string; image?: { generatedImage?: GeneratedImage } };
   const inner = json.response && typeof json.response === 'object' ? (json.response as Record<string, unknown>) : null;
   const media = (inner?.media ?? json.media ?? json.images) as MediaItem[] | undefined;
   const first = media?.[0];
-  const url = first?.url ?? first?.imageUrl ?? first?.thumbnailUrl ?? (json.url as string | undefined);
-  if (!url) throw new Error(`UseAPI images: no image URL in response: ${JSON.stringify(json).slice(0, 300)}`);
+  // The images endpoint returns the image under media[0].image.generatedImage, not media[0].url
+  const generated = first?.image?.generatedImage;
+  const url = generated?.url ?? generated?.imageUrl ?? generated?.gcsUri
+    ?? first?.url ?? first?.imageUrl ?? first?.thumbnailUrl
+    ?? (json.url as string | undefined);
+  if (!url) {
+    // If we have a mediaGenerationId, fetch the asset URL from the assets endpoint
+    const mediaId = generated?.mediaGenerationId;
+    if (mediaId) return await fetchAssetUrl(mediaId);
+    throw new Error(`UseAPI images: no image URL in response: ${JSON.stringify(json).slice(0, 400)}`);
+  }
   return url;
 }
 
