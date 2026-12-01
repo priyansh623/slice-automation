@@ -72,6 +72,7 @@ export async function encodeImageFromStorage(storagePath: string, bucket: string
   // so compress/resize when the raw bytes exceed ~7.5 MB to stay safely under the limit.
   const CLAUDE_MAX_RAW_BYTES = 7.5 * 1024 * 1024;
   let finalBytes = bytes;
+  let finalMimeType: SupportedMimeType = mimeType;
   if (bytes.length > CLAUDE_MAX_RAW_BYTES) {
     try {
       const sharp = (await import('sharp')).default;
@@ -79,6 +80,7 @@ export async function encodeImageFromStorage(storagePath: string, bucket: string
         .resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true })
         .jpeg({ quality: 85 })
         .toBuffer();
+      finalMimeType = 'image/jpeg';
       console.log(`[anthropic] compressed image ${storagePath}: ${bytes.length} -> ${finalBytes.length} bytes`);
     } catch (err) {
       console.warn(`[anthropic] could not compress image ${storagePath}, using original:`, (err as Error).message);
@@ -87,7 +89,7 @@ export async function encodeImageFromStorage(storagePath: string, bucket: string
   }
 
   const base64 = finalBytes.toString('base64');
-  const result: EncodedImage = { base64, mimeType: 'image/jpeg', ref: makeImageRef(bucket, storagePath, mimeType) };
+  const result: EncodedImage = { base64, mimeType: finalMimeType, ref: makeImageRef(bucket, storagePath, mimeType) };
   if (_imageCache.size >= IMAGE_CACHE_MAX) {
     // Evict oldest entry (Map preserves insertion order, so the first key is oldest).
     const firstKey = _imageCache.keys().next().value;
