@@ -81,8 +81,9 @@ export async function recommendBroll(projectId: number, userId: string): Promise
   if (!project || isDeletedProject(project)) return { applied: 0, skill: true };
   const scenes = await db.select().from(videoScreens).where(and(eq(videoScreens.videoProjectId, projectId), gt(videoScreens.screenNumber, 0))).orderBy(asc(videoScreens.position));
   // Asked once for a project: a retried task does not pay for a second opinion or stack more clips.
-  const earlier = await db.select({ details: brollRecommendations.details }).from(brollRecommendations).where(eq(brollRecommendations.videoProjectId, projectId));
-  if (earlier.some((e) => (e.details as { source?: string } | null)?.source === 'skill')) return { applied: 0, skill: true };
+  // Only block if the skill actually placed or is generating something — a run that placed nothing (all missing/unplaced) is retryable.
+  const earlier = await db.select({ status: brollRecommendations.status, details: brollRecommendations.details }).from(brollRecommendations).where(eq(brollRecommendations.videoProjectId, projectId));
+  if (earlier.some((e) => ['placed', 'generating', 'suggested', 'ready'].includes(e.status) && (e.details as { source?: string } | null)?.source === 'skill')) return { applied: 0, skill: true };
   // Each scene's newest prompt: setting, expression and action as they were written for the video.
   const prompts = scenes.length ? await db.select().from(screenPromptVersions).where(inArray(screenPromptVersions.videoScreenId, scenes.map((s) => s.id))).orderBy(asc(screenPromptVersions.version)) : [];
   const context = new Map(prompts.map((v) => [v.videoScreenId, v.promptText]));
