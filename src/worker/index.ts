@@ -28,6 +28,7 @@ import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, 
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
 import { onUpscaleCompleted, productionSweep } from '../services/production-pipeline';
 import { v1Sweep } from '../services/first-cut';
+import { editSweep } from '../services/auto-edit';
 import { startStudioWorker, stopStudioWorker, withTimeout } from './studio';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
@@ -43,11 +44,13 @@ const PROMPT_TASK_LEASE_MS = 10 * 60 * 1000;   // 10 min — enough for a Claude
 const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
 
 /**
- * WORKER_ROLES (comma list of: prompts, video, upscale, compile, broll, studio; default: all) lets processes split the work. Compilation runs FFmpeg
+ * WORKER_ROLES (comma list of: prompts, video, upscale, compile, broll, studio, edit; default: all) lets processes split the work. Compilation runs FFmpeg
  * synchronously, which blocks its whole process while it runs, so a deployment that makes many videos should run a second process with
- * WORKER_ROLES=compile and give the first one WORKER_ROLES=prompts,video,broll,studio. Without the variable this is one process doing everything.
+ * WORKER_ROLES=compile and give the first one WORKER_ROLES=prompts,video,broll,studio. The 'edit' role runs the Whisper-based dialogue checker
+ * (editSweep) in its own process so it does not compete with FFmpeg and the video worker for memory.
+ * Without the variable this is one process doing everything — but that will OOM if Whisper is loaded alongside FFmpeg.
  */
-const ALL_ROLES = ['prompts', 'video', 'upscale', 'compile', 'broll', 'studio'] as const;
+const ALL_ROLES = ['prompts', 'video', 'upscale', 'compile', 'broll', 'studio', 'edit'] as const;
 type Role = (typeof ALL_ROLES)[number];
 const requestedRoles = (env: NodeJS.ProcessEnv = process.env): Role[] | 'all' => {
   const raw = (env.WORKER_ROLES ?? '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -83,6 +86,7 @@ export async function main(): Promise<void> {
   // Each kind of work has its own loop: a slow model call, a provider status check or an encode never holds up the others
   // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
   if (roles.includes('studio')) startStudioWorker();
+  if (roles.includes('edit')) void runEditLoop();
   if (roles.includes('broll')) {
     setBrollRecommender(createClaudeBrollRecommender());
     if (process.env.USEAPI_TOKEN) setIdentityReplacer(new UseapiNanoBananaProReplacer());
@@ -138,6 +142,12 @@ const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, asyn
   await productionSweep();
   await v1Sweep();
   await processPendingCompilation();
+});
+
+/** Whisper-based dialogue checker. Runs alone so its ~400 MB model does not compete with FFmpeg or the video worker. */
+const runEditLoop = () => guardedLoop('edit', () => POLL_INTERVAL_MS * 6, async () => {
+  if (process.env.MOCK_USEAPI === 'true') return;
+  await editSweep();
 });
 
 /**
