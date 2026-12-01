@@ -50,7 +50,11 @@ export function renderScene(input: string, output: string, segments: Segment[]):
 export function joinScenes(files: string[], output: string): void {
   const list = `${output}.txt`;
   fs.writeFileSync(list, files.map((f) => `file '${path.resolve(f).replace(/'/g, "'\\''")}'`).join('\n'));
-  ffmpeg(['-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', output], 'joining the scenes');
+  // apad ensures audio is at least as long as video before -shortest trims both to the same length.
+  // Without it, pcm→aac re-encoding across the concat boundary can leave audio shorter by seconds.
+  ffmpeg(['-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list,
+    '-filter_complex', '[0:a]apad[a]', '-map', '0:v', '-map', '[a]',
+    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', output], 'joining the scenes');
   fs.rmSync(list, { force: true });
 }
 
