@@ -1,6 +1,5 @@
 'use client';
 
-import { visibleInterval } from '@/lib/client/visible-interval';
 import { workflowSteps } from '@/lib/steps';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
@@ -28,6 +27,8 @@ export default function CompositionPage() {
   const [picker, setPicker] = useState<null | { mode: 'add' } | { mode: 'replace'; id: number }>(null);
   const [message, setMessage] = useState('');
   const [playing, setPlaying] = useState(false);
+  const [compiledTime, setCompiledTime] = useState(0);
+  const compiledRef = useRef<HTMLVideoElement>(null);
   const preview = useRef<PreviewHandle>(null);
   const base = `/api/v1/video-projects/${id}`;
 
@@ -58,16 +59,18 @@ export default function CompositionPage() {
 
   // Keep fresh while something is being prepared or generated.
   const busy = !!data && (data.overlays.some((o) => o.status === 'preparing') || data.items.some((i) => i.imageStatus === 'generating' || ['queued', 'submitting', 'submit_unknown', 'processing'].includes(i.clipStatus)));
-  // The refresh only READS. Placing a clip on the timeline (populate, which writes) runs on open and once whenever something has just become ready.
-  useEffect(() => { if (!busy) return; return visibleInterval(() => load(false), 4000); }, [busy, load]);
-  const readyKey = data ? [...data.items.filter((i) => i.clipStatus === 'ready').map((i) => `c${i.id}`), ...data.overlays.filter((o) => o.status === 'ready').map((o) => `o${o.id}`)].sort().join(',') : null;
-  const seenReady = useRef<string | null>(null);
+  // The refresh only READS the composition (no write, no project lock). Filling the timeline happens once on entering, and once more when a Character
+  // clip that finished while this page was open has no overlay yet (each finished item is tried at most once).
+  useEffect(() => { if (!busy) return; const t = setInterval(() => void load(false), 4000); return () => clearInterval(t); }, [busy, load]);
+  const filledFor = useRef(new Set<number>());
   useEffect(() => {
-    if (readyKey === null) return;
-    const before = seenReady.current;
-    seenReady.current = readyKey;
-    if (before !== null && readyKey.split(',').some((k) => k && !before.split(',').includes(k))) void load(true);
-  }, [readyKey, load]);
+    if (!data) return;
+    const placed = new Set(data.overlays.map((o) => o.characterItemId).filter((x): x is number => x != null));
+    const fresh = data.items.filter((i) => i.clipStatus === 'ready' && !placed.has(i.id) && !filledFor.current.has(i.id));
+    if (fresh.length === 0) return;
+    for (const i of fresh) filledFor.current.add(i.id);
+    void load(true);
+  }, [data, load]);
 
   const run = async (fn: () => Promise<{ ok: boolean; data: { error?: string } }>): Promise<string | null> => {
     setMessage('');
@@ -115,14 +118,26 @@ export default function CompositionPage() {
           {fill && fill.sceneMissing > 0 && <div role="status" style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12, padding: '8px 12px', borderRadius: 9, background: '#FDECEA', color: C.danger, font: '500 12px/1.4 Satoshi' }}>{fill.sceneMissing} selected clip{fill.sceneMissing === 1 ? ' belongs' : 's belong'} to a scene that was deleted. {fill.sceneMissing === 1 ? 'It was' : 'They were'} not placed. <Link href={`/video-projects/${id}/broll`} style={{ color: 'inherit', textDecoration: 'underline' }}>Choose B-roll again</Link></div>}
           {attention.length > 0 && <div role="status" style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12, padding: '8px 12px', borderRadius: 9, background: '#FDECEA', color: C.danger, font: '500 12px/1.4 Satoshi' }}><AlertTriangle size={14} /> {attention.length} B-roll clip{attention.length === 1 ? ' needs' : 's need'} attention before you can compile.</div>}
           <div style={{ flex: 1, minHeight: 0, display: 'flex', justifyContent: 'center', padding: '4px 0 12px' }}>
-            <Preview ref={preview} scenes={data.scenes} overlays={data.overlays} totalMs={data.totalMs} time={time} onTime={setTime} onPlaying={setPlaying} />
+            {data.compiledVideoUrl
+              ? <video ref={compiledRef} src={data.compiledVideoUrl} controls style={{ height: '100%', maxHeight: '100%', borderRadius: 12, background: '#000', display: 'block' }} onTimeUpdate={() => setCompiledTime(Math.round((compiledRef.current?.currentTime ?? 0) * 1000))} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />
+              : <Preview ref={preview} scenes={data.scenes} overlays={data.overlays} totalMs={data.totalMs} time={time} onTime={setTime} onPlaying={setPlaying} />}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 16px', marginBottom: 10, flexShrink: 0, background: '#fff', border: `1px solid ${C.border}`, borderRadius: 14 }}>
-            <button aria-label="Back to start" onClick={() => preview.current?.restart()} style={tbtn}><SkipBack size={16} /></button>
-            <button aria-label={playing ? 'Pause' : 'Play'} onClick={() => preview.current?.toggle()} style={{ ...tbtn, background: '#111113', color: '#fff', border: 'none', width: 50 }}>{playing ? <Pause size={18} /> : <Play size={18} />}</button>
-            <span style={{ font: '500 20px/1 Satoshi', fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.01em' }}>{clock(time)} <span style={{ color: C.muted }}>/ {clock(data.totalMs)}</span></span>
-            <span style={{ flex: 1 }} />
-            {data.overlays.length > 0 && <span data-testid="arrangement-badge" style={{ height: 32, padding: '0 14px', borderRadius: 999, background: anyManual ? '#F0F0EC' : '#EFEBFF', color: anyManual ? '#5E5E65' : C.primary, font: '500 13px/32px Satoshi' }}>{anyManual ? 'Auto-arranged, edited by you' : 'Auto-arranged from script'}</span>}
+            {data.compiledVideoUrl
+              ? <>
+                  <button aria-label="Back to start" onClick={() => { if (compiledRef.current) compiledRef.current.currentTime = 0; }} style={tbtn}><SkipBack size={16} /></button>
+                  <button aria-label={playing ? 'Pause' : 'Play'} onClick={() => { const v = compiledRef.current; if (v) { playing ? v.pause() : void v.play(); } }} style={{ ...tbtn, background: '#111113', color: '#fff', border: 'none', width: 50 }}>{playing ? <Pause size={18} /> : <Play size={18} />}</button>
+                  <span style={{ font: '500 20px/1 Satoshi', fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.01em' }}>{clock(compiledTime)}</span>
+                  <span style={{ flex: 1 }} />
+                  <span style={{ font: '500 12px/1 Satoshi', color: C.muted, padding: '4px 10px', borderRadius: 8, background: '#F0F0EC' }}>First cut preview</span>
+                </>
+              : <>
+                  <button aria-label="Back to start" onClick={() => preview.current?.restart()} style={tbtn}><SkipBack size={16} /></button>
+                  <button aria-label={playing ? 'Pause' : 'Play'} onClick={() => preview.current?.toggle()} style={{ ...tbtn, background: '#111113', color: '#fff', border: 'none', width: 50 }}>{playing ? <Pause size={18} /> : <Play size={18} />}</button>
+                  <span style={{ font: '500 20px/1 Satoshi', fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.01em' }}>{clock(time)} <span style={{ color: C.muted }}>/ {clock(data.totalMs)}</span></span>
+                  <span style={{ flex: 1 }} />
+                  {data.overlays.length > 0 && <span data-testid="arrangement-badge" style={{ height: 32, padding: '0 14px', borderRadius: 999, background: anyManual ? '#F0F0EC' : '#EFEBFF', color: anyManual ? '#5E5E65' : C.primary, font: '500 13px/32px Satoshi' }}>{anyManual ? 'Auto-arranged, edited by you' : 'Auto-arranged from script'}</span>}
+                </>}
           </div>
           <Timelines scenes={data.scenes} overlays={data.overlays} totalMs={data.totalMs} time={time} selectedId={selectedId} atLimit={atLimit}
             onSeek={(ms) => preview.current?.seek(ms)} onSelect={setSelectedId}

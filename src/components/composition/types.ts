@@ -21,6 +21,7 @@ export interface Composition {
   enabled: true; project: { id: number; name: string | null }; scenes: CompScene[]; totalMs: number; limit: number;
   overlays: CompOverlay[]; items: CompItem[]; imageGeneration: { ready: boolean; provider: string | null; message: string | null };
   videoGeneration: { ready: boolean; provider: string | null; message: string | null };
+  compiledVideoUrl: string | null;
 }
 
 export const C = { primary: '#6C47FF', border: '#ECECE8', borderStrong: '#E4E4E0', text: '#111113', muted: '#75757C', soft: '#F6F6F3', danger: '#C0392B', ok: '#1F7A4D', warn: '#9A6B00', generic: '#3B82F6', character: '#C2410C' } as const;
