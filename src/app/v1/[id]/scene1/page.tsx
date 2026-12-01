@@ -22,27 +22,27 @@ export default function Scene1() {
   return <Review id={id} v1={v1} state={v1.state} />;
 }
 
-const SCRIPT_STEP_LABELS: Record<string, string> = {
-  analyze_script: 'Analysing script',
-  extract_briefs: 'Extracting scene briefs',
-  generate_prompts: 'Writing prompts',
-};
+const SCRIPT_STEPS = [
+  { type: 'analyze_script', label: 'Analysing script' },
+  { type: 'extract_briefs', label: 'Extracting scene briefs' },
+  { type: 'generate_prompts', label: 'Writing prompts' },
+];
 
 function ScriptProgress({ v1 }: { v1: V1 }) {
   const tasks = v1.progress?.tasks.filter((t) => t.row === 'script') ?? [];
-  if (!tasks.length) return <div style={{ font: '400 13px/1 Satoshi', color: '#A1A1AA' }}>Starting up…</div>;
-  const done = tasks.filter((t) => t.state === 'ready').length;
-  const total = tasks.length;
-  const active = tasks.find((t) => t.state === 'generating' || t.state === 'saving' || t.state === 'queued');
-  const label = active ? (SCRIPT_STEP_LABELS[active.key.replace('task:', '').split(':')[0]] ?? active.label) : done === total ? 'Wrapping up…' : 'Starting up…';
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const stateOf = (type: string) => tasks.find((t) => t.key.includes(type))?.state ?? null;
+  const done = SCRIPT_STEPS.filter((s) => stateOf(s.type) === 'ready').length;
+  const active = SCRIPT_STEPS.find((s) => { const st = stateOf(s.type); return st && st !== 'ready'; });
+  // If no task visible yet, show first step as in-progress
+  const label = active ? active.label : done === SCRIPT_STEPS.length ? 'Wrapping up…' : SCRIPT_STEPS[done]?.label ?? 'Starting up…';
+  const pct = Math.round((done / SCRIPT_STEPS.length) * 100);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, width: '100%' }}>
       <div style={{ font: '400 13px/1 Satoshi', color: '#71717A' }}>{label}</div>
       <div style={{ width: '100%', height: 4, borderRadius: 2, background: '#E4E4E0', overflow: 'hidden' }}>
         <div style={{ height: '100%', borderRadius: 2, background: '#5B3DF5', width: `${Math.max(8, pct)}%`, transition: 'width 0.5s ease' }} />
       </div>
-      <div style={{ font: '400 12px/1 Satoshi', color: '#A1A1AA' }}>{done} of {total} steps done</div>
+      <div style={{ font: '400 12px/1 Satoshi', color: '#A1A1AA' }}>{done} of {SCRIPT_STEPS.length} steps done</div>
     </div>
   );
 }
