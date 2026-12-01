@@ -50,7 +50,7 @@ export function renderScene(input: string, output: string, segments: Segment[]):
 export function joinScenes(files: string[], output: string): void {
   const list = `${output}.txt`;
   fs.writeFileSync(list, files.map((f) => `file '${path.resolve(f).replace(/'/g, "'\\''")}'`).join('\n'));
-  ffmpeg(['-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', output], 'joining the scenes');
+  ffmpeg(['-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', output], 'joining the scenes');
   fs.rmSync(list, { force: true });
 }
 
