@@ -15,6 +15,8 @@ import {
   videoScreens,
   screenPromptVersions,
   adminSettings,
+  videoProjects,
+  brollRecommendations,
 } from '../db/schema.pg';
 import { eq, inArray, isNull, lt, and } from 'drizzle-orm';
 import {
@@ -37,6 +39,7 @@ import { setIdentityReplacer } from '../lib/broll-v1/identity';
 import { UseapiNanoBananaProReplacer } from '../lib/broll-v1/useapi-replacer';
 import { setBrollRecommender } from '../lib/broll-v1/skill';
 import { createClaudeBrollRecommender } from '../lib/broll-v1/recommender';
+import { recommendBroll } from '../services/broll-v1';
 import { useapiProvider } from '../providers/useapi/provider';
 
 const POLL_INTERVAL_MS = 5_000;
@@ -161,6 +164,29 @@ async function runBrollLoop(): Promise<void> {
     let reason = 'idle (nothing to do)';
     if (process.env.MOCK_USEAPI === 'true') { await sleep(POLL_INTERVAL_MS * 6); continue; }
     try {
+      // Catch-up: v1 projects whose plan_remaining completed but never got B-roll recommendations (e.g. worker restarted mid-task).
+      const planned = await db.select({ projectId: promptGenerationTasks.videoProjectId })
+        .from(promptGenerationTasks)
+        .where(and(eq(promptGenerationTasks.taskType, 'plan_remaining'), eq(promptGenerationTasks.status, 'completed')));
+      if (planned.length) {
+        const plannedIds = planned.map((r) => r.projectId).filter(Boolean) as number[];
+        const hasRecs = await db.select({ projectId: brollRecommendations.videoProjectId })
+          .from(brollRecommendations).where(inArray(brollRecommendations.videoProjectId, plannedIds));
+        const withRecs = new Set(hasRecs.map((r) => r.projectId));
+        const needBroll = plannedIds.filter((id) => !withRecs.has(id));
+        if (needBroll.length) {
+          const projects = await db.select({ id: videoProjects.id, userId: videoProjects.userId })
+            .from(videoProjects).where(and(inArray(videoProjects.id, needBroll), eq(videoProjects.workflow, 'v1'), isNull(videoProjects.deletedAt)));
+          for (const p of projects) {
+            console.log(`[worker] B-roll catch-up: project ${p.id} has no recommendations, triggering now`);
+            recommendBroll(p.id, p.userId).then(({ applied, skill }) => {
+              console.log(`[worker] B-roll catch-up for project ${p.id}: ${applied} applied (skill=${skill})`);
+            }).catch((err) => {
+              console.warn(`[worker] B-roll catch-up for project ${p.id} failed:`, (err as Error).message);
+            });
+          }
+        }
+      }
       const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
       await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 600_000);
@@ -267,6 +293,15 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
     } else if (task.taskType === 'plan_remaining') {
       const r = await planRemaining(task.videoProjectId);
       console.log(`[worker] plan_remaining task ${task.id} completed for project ${task.videoProjectId} (${r.scenes} scenes, ${r.queued} queued)`);
+      // B-roll runs after plan_remaining, not at Scene 1 approval, so all scenes have dialogue populated.
+      const [proj] = await db.select({ userId: videoProjects.userId }).from(videoProjects).where(eq(videoProjects.id, task.videoProjectId)).limit(1);
+      if (proj?.userId) {
+        recommendBroll(task.videoProjectId, proj.userId).then(({ applied, skill }) => {
+          console.log(`[worker] B-roll recommendations for project ${task.videoProjectId}: ${applied} applied (skill=${skill})`);
+        }).catch((err) => {
+          console.warn(`[worker] B-roll recommendation for project ${task.videoProjectId} failed (non-fatal):`, (err as Error).message);
+        });
+      }
     } else if (task.taskType === 'reanalyse_script') {
       // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
       const r = await runScriptReanalysis(task.videoProjectId);

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "concurrently \"next dev --hostname 127.0.0.1\" \"tsx --watch src/worker/index.ts\"",
+    "dev": "concurrently \"next dev --hostname 127.0.0.1\" \"tsx --env-file=.env.local --watch src/worker/index.ts\"",
     "build": "rm -rf .next && next build",
     "start": "next start --hostname 127.0.0.1",
     "worker": "tsx src/worker/index.ts",

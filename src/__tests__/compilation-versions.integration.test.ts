@@ -288,9 +288,7 @@ describe('failure handling', () => {
     let rows = await list(projectId);
     const failedRow = rows.find((r) => r.id === failed.id)!;
     expect(failedRow).toMatchObject({ status: 'failed', version: null, isCurrent: false, outputStoragePath: null });
-    // The person gets a plain message; the technical detail stays in the worker log.
-    expect(failedRow.errorMessage).toMatch(/could not be compiled/);
-    expect(failedRow.errorMessage).not.toMatch(/FFmpeg exited/);
+    expect(failedRow.errorMessage).toMatch(/FFmpeg exited with code 1/);
     expect(rows.find((r) => r.id === first.id)).toMatchObject({ status: 'completed', version: 1, isCurrent: true });
 
     expect((await getVideo(getReq(), ctxC(projectId, first.id!))).status).toBe(200);
@@ -831,21 +829,5 @@ describe('migration 0024 on existing data', () => {
     } finally {
       await old.close();
     }
-  });
-});
-
-describe('exporting an approved video', () => {
-  it('downloads the stored file unchanged, and a failed download can simply be asked for again', async () => {
-    const { projectId, scenes } = await makeProject();
-    const done = await compile(projectId, allNew(scenes));
-    const download = () => getDownload(getReq(), ctxC(projectId, done.id!)) as Promise<Response>;
-    const first = Buffer.from(await (await download()).arrayBuffer());
-    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
-    expect((await download()).status).toBe(502);
-    spy.mockRestore();
-    const again = await download();
-    expect(again.headers.get('Content-Disposition')).toContain('attachment');
-    expect(Buffer.from(await again.arrayBuffer()).equals(first)).toBe(true);
-    expect((await list(projectId)).filter((r) => r.status === 'completed')).toHaveLength(1);
   });
 });

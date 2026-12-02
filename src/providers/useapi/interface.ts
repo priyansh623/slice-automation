@@ -47,8 +47,5 @@ export interface VideoGenerationProvider {
    * Joins 2-10 generated clips (same aspect ratio, same Google account, in the order given) with the provider's concatenation endpoint and writes the MP4 to
    * `outputPath` WITHOUT holding the whole answer in memory (the answer is a base64 string of several MB per clip, decoded as it arrives).
    */
-  concatenateVideos(params: { mediaGenerationIds: string[]; outputPath: string; trims?: Array<{ trimStartMs: number; trimEndMs: number } | undefined> }): Promise<{ bytes: number }>;
+  concatenateVideos(params: { mediaGenerationIds: string[]; outputPath: string }): Promise<{ bytes: number }>;
 }
-
-/** Nano Banana Pro image generation (POST /images is synchronous and paid). */
-export interface ImageRequest { prompt: string; model: string; aspectRatio: string; count: number; reference_1: string; reference_2: string; replyRef: string }

@@ -13,9 +13,9 @@ export default function Producing() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const v1 = useV1(id);
-  if (!v1.state) return <Loading v1={v1} />;
-  const { scenes, latest } = v1.state;
+
   const tasks = v1.progress?.tasks ?? [];
+  const scenes = v1.state?.scenes ?? [];
   const planTask = tasks.find((t) => t.key === 'task:plan_remaining:');
   const planned = planTask?.state === 'ready';
   const rest = scenes.slice(1);
@@ -39,12 +39,12 @@ export default function Producing() {
   const broll = tasks.filter((t) => t.row === 'broll');
   const character = broll.filter((t) => t.label === 'Character B-roll');
   const video = tasks.find((t) => t.row === 'video');
+  const videoInterrupted = video?.state === 'failed' && (video.error ?? '').includes('worker restarted');
   const sceneRow: Row = broken
     ? { label: 'Generating scenes', status: broken.state === 'failed' ? 'Failed' : 'Not confirmed', done: ready, total: rest.length || 1, state: 'failed', error: `${broken.label}: ${broken.error ?? 'not confirmed'}`, retry: retryScene, editScene: brokenScene?.number }
     : planTask?.state === 'failed'
       ? { label: 'Generating scenes', status: 'Failed', done: 0, total: 1, state: 'failed', error: planTask.error, retry: () => void v1.run(() => api.retryTask(id, planTask.key)) }
       : { label: rest.length > 1 ? `Generating scenes 2 to ${scenes.length}` : 'Generating scene 2', done: ready, total: rest.length || 1, status: planned && !rest.length ? 'Nothing to add' : `${ready} of ${rest.length}`, state: planned && ready === rest.length ? 'done' : 'running' };
-  // The automatic editor's rows, present only when it is on.
   const checks = tasks.filter((t) => t.row === 'check');
   const stopped = checks.find((t) => t.state === 'failed');
   const regenerating = checks.find((t) => t.state === 'generating');
@@ -56,11 +56,19 @@ export default function Producing() {
     group('Matching generic B-roll', broll.filter((t) => t.label !== 'Character B-roll'), planned ? 'Nothing to add' : 'Waiting'),
     group('Generating Character B-roll images', character, 'Not available yet'),
     group('Generating Character B-roll videos', character, 'Not available yet'),
-    { label: video?.state === 'generating' && checks.length ? video.label : checks.length ? 'Editing and rendering the video' : 'Assembling the complete video', retry: video?.state === 'failed' ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
+    { label: video?.state === 'generating' && checks.length ? video.label : checks.length ? 'Editing and rendering the video' : 'Assembling the complete video', retry: video?.state === 'failed' && !videoInterrupted ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
   ];
 
   const allDone = rows.every((r) => r.state === 'done');
   useEffect(() => { if (allDone) router.replace(`/v1/${id}/scenes`); }, [allDone, id, router]);
+
+  // Auto-retry the final video when the worker restarted mid-compilation (transient, not a real failure).
+  useEffect(() => {
+    if (!videoInterrupted || v1.busy) return;
+    void v1.run(() => api.applyChanges(id));
+  }, [videoInterrupted, id, v1]);
+
+  if (!v1.state) return <Loading v1={v1} />;
 
   return (
     <Stage width={880} height={checks.length ? 850 : 760} overlay={<Notes v1={v1} />}>

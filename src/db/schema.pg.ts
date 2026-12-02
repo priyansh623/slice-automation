@@ -71,14 +71,14 @@ export const videoProjects = pgTable('video_projects', {
   baseImageSignedUrlExpiresAt: bigint('base_image_signed_url_expires_at', { mode: 'number' }), // Unix ms
   archivedAt: bigint('archived_at', { mode: 'number' }),   // set when admin archives the project
   productionStartedAt: bigint('production_started_at', { mode: 'number' }),   // migration 0031: set once by the first approval of Scene 1
-  applyRequestedAt: bigint('apply_requested_at', { mode: 'number' }),   // migration 0037
-  workflow: text('workflow'),                              // migration 0034: 'v1' = first cut, then approve; null = the earlier flow
   autoCompileQueuedAt: bigint('auto_compile_queued_at', { mode: 'number' }),
   approvedAllAt: bigint('approved_all_at', { mode: 'number' }),        // migration 0032: every active scene explicitly approved (the gate before upscaling)
   analysis: jsonb('analysis'),                             // migration 0030: the one persisted script analysis (scenes, typos)
   analysisScriptHash: text('analysis_script_hash'),
   analysisAt: bigint('analysis_at', { mode: 'number' }),
   brollSelection: jsonb('broll_selection'),                // migration 0029: B-roll picked before generation, IDs only (see lib/overlays/selection.ts)
+  workflow: text('workflow'),                              // migration 0034: 'v1' for the new first-cut flow; NULL = legacy
+  applyRequestedAt: bigint('apply_requested_at', { mode: 'number' }), // migration 0037
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
@@ -93,7 +93,7 @@ export const videoScreens = pgTable('video_screens', {
   durationSeconds: integer('duration_seconds'),
   durationNote: text('duration_note'),
   approvedAt: bigint('approved_at', { mode: 'number' }),     // migration 0030
-  selectedGenerationId: integer('selected_generation_id'),   // migration 0034: the take that is in the cut
+  selectedGenerationId: integer('selected_generation_id'),   // migration 0034: the take selected for the first cut
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 }, (table) => ({
@@ -240,10 +240,11 @@ export const videoCompilations = pgTable('video_compilations', {
   snapshot: jsonb('snapshot'),
   staleAt: bigint('stale_at', { mode: 'number' }),
   staleReason: text('stale_reason'),
-  kind: text('kind'),                                     // migration 0034: null | first_cut | revision | export
-  parentCompilationId: integer('parent_compilation_id'),
-  approvedAt: bigint('approved_at', { mode: 'number' }),
-  approvedBy: uuid('approved_by'),
+  // migration 0034: v1 compilation types and approval
+  kind: text('kind'),                                       // NULL (legacy) | 'first_cut' | 'revision' | 'export'
+  parentCompilationId: integer('parent_compilation_id'),    // for 'export', the first_cut/revision it was made from
+  approvedAt: bigint('approved_at', { mode: 'number' }),    // when a person approved this cut
+  approvedBy: uuid('approved_by'),                          // who approved it
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
@@ -696,10 +697,11 @@ export const videoCompilationOverlayCounts = pgTable('video_compilations', {
   overlayCount: integer('overlay_count'),           // how many B-roll overlays this compilation was asked to include (0 = plain Flow)
 });
 
-// migration 0034: one row per event (a repeated event is ignored by the unique index).
+// ── v1 tables (migrations 0034–0036) ─────────────────────────────────────────
+
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
-  videoProjectId: integer('video_project_id').notNull(),
+  videoProjectId: integer('video_project_id').notNull().references(() => videoProjects.id),
   type: text('type').notNull(),
   subjectId: integer('subject_id').notNull(),
   message: text('message').notNull(),
@@ -707,20 +709,19 @@ export const notifications = pgTable('notifications', {
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 });
 
-// migration 0035: V1 B-roll recommendations and character takes.
 export const brollRecommendations = pgTable('broll_recommendations', {
   id: serial('id').primaryKey(),
-  videoProjectId: integer('video_project_id').notNull(),
-  videoScreenId: integer('video_screen_id').notNull(),
+  videoProjectId: integer('video_project_id').notNull().references(() => videoProjects.id),
+  videoScreenId: integer('video_screen_id').notNull().references(() => videoScreens.id),
   kind: text('kind').notNull(),
-  assetRef: text('asset_ref').notNull(),
-  startOffsetMs: integer('start_offset_ms').notNull(),
-  durationMs: integer('duration_ms').notNull(),
+  assetRef: text('asset_ref'),
+  startOffsetMs: integer('start_offset_ms').notNull().default(0),
+  durationMs: integer('duration_ms').notNull().default(0),
   details: jsonb('details'),
-  status: text('status').notNull(),
+  status: text('status').notNull().default('pending'),
   note: text('note'),
-  overlayId: integer('overlay_id'),
-  characterItemId: integer('character_item_id'),
+  overlayId: integer('overlay_id').references(() => videoOverlays.id),
+  characterItemId: integer('character_item_id').references(() => characterBrollItems.id),
   identityStatus: text('identity_status'),
   identityAttempts: integer('identity_attempts').notNull().default(0),
   identityImagePath: text('identity_image_path'),
@@ -728,14 +729,15 @@ export const brollRecommendations = pgTable('broll_recommendations', {
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
+
 export const characterBrollTakes = pgTable('character_broll_takes', {
   id: serial('id').primaryKey(),
-  recommendationId: integer('recommendation_id').notNull(),
-  takeNumber: integer('take_number').notNull(),
-  status: text('status').notNull().default('queued'),
+  recommendationId: integer('recommendation_id').notNull().references(() => brollRecommendations.id),
+  takeNumber: integer('take_number').notNull().default(1),
+  status: text('status').notNull().default('pending'),
   attempts: integer('attempts').notNull().default(0),
   model: text('model'),
-  durationSeconds: integer('duration_seconds').notNull(),
+  durationSeconds: integer('duration_seconds'),
   jobId: text('job_id'),
   storagePath: text('storage_path'),
   errorMessage: text('error_message'),
@@ -745,21 +747,19 @@ export const characterBrollTakes = pgTable('character_broll_takes', {
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
 
-// migration 0036: trim decisions, separate from the media they apply to.
-export const mediaEditPlans = pgTable('media_edit_plans', {
+export const v1PendingChanges = pgTable('v1_pending_changes', {
   id: serial('id').primaryKey(),
-  videoGenerationId: integer('video_generation_id').notNull(),
-  trimStartMs: integer('trim_start_ms').notNull().default(0),
-  trimEndMs: integer('trim_end_ms').notNull().default(0),
-  source: text('source').notNull(),
+  videoProjectId: integer('video_project_id').notNull().references(() => videoProjects.id),
+  videoScreenId: integer('video_screen_id').notNull().references(() => videoScreens.id),
+  durationSeconds: integer('duration_seconds').notNull(),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 });
 
-/** V1 Make Changes: a paid scene regeneration the person has chosen but not yet approved (services/pending-changes.ts). */
-export const v1PendingChanges = pgTable('v1_pending_changes', {
+export const mediaEditPlans = pgTable('media_edit_plans', {
   id: serial('id').primaryKey(),
-  videoProjectId: integer('video_project_id').notNull().references(() => videoProjects.id, { onDelete: 'cascade' }),
-  videoScreenId: integer('video_screen_id').notNull().unique().references(() => videoScreens.id, { onDelete: 'cascade' }),
-  durationSeconds: integer('duration_seconds').notNull(),
+  videoGenerationId: integer('video_generation_id').notNull().references(() => videoGenerations.id),
+  trimStartMs: integer('trim_start_ms').notNull().default(0),
+  trimEndMs: integer('trim_end_ms').notNull().default(0),
+  source: text('source').notNull(),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 });

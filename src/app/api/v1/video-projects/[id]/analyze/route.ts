@@ -6,7 +6,6 @@ import { eq } from 'drizzle-orm';
 
 export const maxDuration = 60;
 import { AnalysisBlocked, runScriptAnalysis } from '@/services/script-analysis';
-import { isVideoProjectDeleted } from '@/lib/project-deletion';
 
 export async function POST(
   _req: NextRequest,
@@ -19,8 +18,6 @@ export async function POST(
   const { id } = await params;
   const projectId = parseInt(id, 10);
   if (isNaN(projectId)) return NextResponse.json({ error: 'Invalid id' }, { status: 400 });
-  // A deleted project answers like one that never existed: nothing can be read from it or queued for it.
-  if (await isVideoProjectDeleted(projectId)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
   const [exists] = await db.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   if (!exists) return NextResponse.json({ error: 'Not found' }, { status: 404 });
