@@ -74,7 +74,7 @@ export async function checkTake(projectId: number, g: Gen, line: string, deps: E
         const cut = renderScene(file, path.join(dir, `cut-${g.id}.mov`), segs);
         const cutBytes = await fs.readFile(cut.file);
         const cutPath = `cuts/${g.id}.mov`;
-        await getStorage().put('videos', cutPath, cutBytes, { contentType: 'video/quicktime' });
+        await getStorage().put('videos', cutPath, cutBytes, { contentType: 'video/quicktime', upsert: true });
         check.cutPath = cutPath;
       } catch (cutErr) {
         console.warn(`[edit] cut preview for gen ${g.id} failed:`, (cutErr as Error).message.slice(0, 160));
