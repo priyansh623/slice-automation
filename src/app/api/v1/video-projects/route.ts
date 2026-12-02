@@ -27,7 +27,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const filterParam = url.searchParams.get('filter') ?? 'all';
   const filter: ProjectFilter = (['all', 'needs-attention', 'in-production', 'compiled'] as const).includes(filterParam as ProjectFilter) ? (filterParam as ProjectFilter) : 'all';
 
-  const totalScenes = sql<number>`(select count(*)::int from ${videoScreens} where ${videoScreens.videoProjectId} = ${videoProjects.id} and ${videoScreens.screenNumber} > 0)`;
+  const totalScenes = sql<number>`(select count(*)::int from video_screens vs where vs.video_project_id = "video_projects"."id" and vs.screen_number > 0)`;
   const inList = (list: V1ListStatus[]) => sql`${v1Status} in (${sql.join(list.map((x) => sql`${x}`), sql`, `)})`;
   const needsAttention = inList(V1_NEEDS_ATTENTION);
   const inProduction = inList(V1_IN_PRODUCTION);
