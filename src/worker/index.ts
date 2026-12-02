@@ -51,7 +51,9 @@ export async function main(): Promise<void> {
   validateEnv();
   // During a deploy the old worker still holds the lock for a moment: wait for it rather than exit (an exit would leave no worker running).
   const giveUpAt = Date.now() + 10 * 60_000;
+  let waited = false;
   while (!(await acquireLock())) {
+    if (!waited) { console.log('[worker] Another worker (another deploy, or a local `npm run dev` on the same database) holds the lock. Waiting for it.'); waited = true; }
     if (Date.now() >= giveUpAt) { console.log('[worker] Another worker still holds the advisory lock after 10 minutes. Exiting.'); process.exit(1); }
     await sleep(5_000);
   }
