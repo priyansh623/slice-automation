@@ -29,6 +29,8 @@ export async function v1State(projectId: number) {
       const selected = s.selectedGenerationId ?? s.approvedGenerationId;
       return {
         id: s.id, number: s.screenNumber, dialogue: s.dialogue, duration: s.durationSeconds,
+        // How long the scene plays once its silences are cut (the editor's copy), else its generated length. `duration` stays the length to generate.
+        playSeconds: (() => { const e = (mine.find((g) => g.id === selected)?.params as { edit?: { cutPath?: string; cutMs?: number; editedMs?: number } } | null)?.edit; return e?.cutPath ? Math.round((e.cutMs ?? e.editedMs ?? 0) / 100) / 10 || s.durationSeconds : s.durationSeconds; })(),
         prompt: prompt ? { id: prompt.id, version: prompt.version, text: prompt.promptText } : null,
         selectedGenerationId: selected, approvedGenerationId: s.approvedGenerationId,
         takes: mine.length, latestError: mine[0]?.status === 'failed' || mine[0]?.status === 'submit_unknown' ? publicError(mine[0].errorMessage) : null,

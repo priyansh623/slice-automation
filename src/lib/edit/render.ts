@@ -47,6 +47,11 @@ export function renderScene(input: string, output: string, segments: Segment[]):
   return { file: output, durationMs: Math.round(probeClip(output).durationSec * 1000), inputLufs: usable ? Number(m.input_i) : null };
 }
 
+/** A cut scene as a web video (H.264 + AAC MP4): the edit keeps uncompressed sound, which browsers play unreliably. The picture is copied as is. */
+export function toWebPreview(input: string, output: string): void {
+  ffmpeg(['-loglevel', 'error', '-i', input, '-map', '0:v', '-map', '0:a', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', output], 'making the scene preview', 60_000);
+}
+
 export function joinScenes(files: string[], output: string): void {
   const list = `${output}.txt`;
   fs.writeFileSync(list, files.map((f) => `file '${path.resolve(f).replace(/'/g, "'\\''")}'`).join('\n'));

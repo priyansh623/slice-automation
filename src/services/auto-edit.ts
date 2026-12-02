@@ -14,7 +14,7 @@ import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, videoCompilationOverlays, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { decodePcm, frameLevels, whisperTranscriber, type Transcriber, type Word } from '@/lib/edit/audio';
 import { HOOK_MS, keepSegments, keptMs, mapTime, MIN_INSERT_MS, placeInserts, snapEnd, type Segment } from '@/lib/edit/pauses';
-import { addBroll, checkFinal, joinScenes, renderScene } from '@/lib/edit/render';
+import { addBroll, checkFinal, joinScenes, renderScene, toWebPreview } from '@/lib/edit/render';
 import { clauseEnds, phraseStartMs, verifyDialogue, type Verification } from '@/lib/edit/verify';
 import { getStorage } from '@/lib/object-store';
 import { queueSceneGeneration } from '@/services/video-jobs';
@@ -23,7 +23,7 @@ import { makeWorkDir } from '@/worker/compilation-overlay';
 
 export const MAX_EDIT_RETRIES = 3;
 
-export interface TakeCheck extends Verification { line: string; words: Word[]; segments: Segment[]; durationMs: number; editedMs: number; terminal?: string; error?: string; cutPath?: string }
+export interface TakeCheck extends Verification { line: string; words: Word[]; segments: Segment[]; durationMs: number; editedMs: number; terminal?: string; error?: string; cutPath?: string; cutMs?: number }
 type Params = { durationSeconds?: number; origin?: string; edit?: TakeCheck; editLine?: string } & Record<string, unknown>;
 type Gen = typeof videoGenerations.$inferSelect;
 
@@ -72,10 +72,12 @@ export async function checkTake(projectId: number, g: Gen, line: string, deps: E
     if (check.verdict === 'passed' && !error) {
       try {
         const cut = renderScene(file, path.join(dir, `cut-${g.id}.mov`), segs);
-        const cutBytes = await fs.readFile(cut.file);
-        const cutPath = `cuts/${g.id}.mov`;
-        await getStorage().put('videos', cutPath, cutBytes, { contentType: 'video/quicktime', upsert: true });
+        const preview = path.join(dir, `cut-${g.id}.mp4`);
+        toWebPreview(cut.file, preview);
+        const cutPath = `cuts/${g.id}.mp4`;
+        await getStorage().put('videos', cutPath, await fs.readFile(preview), { contentType: 'video/mp4', upsert: true });
         check.cutPath = cutPath;
+        check.cutMs = cut.durationMs;
       } catch (cutErr) {
         console.warn(`[edit] cut preview for gen ${g.id} failed:`, (cutErr as Error).message.slice(0, 160));
       }

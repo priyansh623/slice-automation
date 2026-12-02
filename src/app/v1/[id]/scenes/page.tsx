@@ -51,13 +51,13 @@ function MakeChanges({ id, v1, state }: { id: string; v1: V1; state: V1State }) 
     setPlaying(i);
     all[i].currentTime = 0;
     all[i].scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
-    const before = state.scenes.slice(0, i).reduce((n, s) => n + (s.duration ?? 0), 0);
+    const before = state.scenes.slice(0, i).reduce((n, s) => n + (s.playSeconds ?? 0), 0);
     setElapsed(before);
     all[i].ontimeupdate = () => setElapsed(before + all[i].currentTime);
     all[i].onended = () => playFrom(i + 1 < all.length ? i + 1 : -1);
     void all[i].play();
   };
-  const total = state.scenes.reduce((n, s) => n + (s.duration ?? 0), 0);
+  const total = state.scenes.reduce((n, s) => n + (s.playSeconds ?? 0), 0);
   const apply = () => { if (changes.length) setDialog('apply'); else router.push(`/v1/${id}/broll`); };
   const approve = () => void v1.run(async () => { if (held.length) await api.approvePending(id, held); }).then((ok) => { if (ok) router.push(`/v1/${id}/broll`); else void loadHeld(); });
 
@@ -82,7 +82,7 @@ function MakeChanges({ id, v1, state }: { id: string; v1: V1; state: V1State }) 
                   {dirty && <span aria-label="Pending change" style={{ position: 'absolute', right: 6, bottom: 6, width: 10, height: 10, borderRadius: '50%', background: '#5B3DF5', border: '2px solid #fff' }} />}
                 </div>
                 <div style={{ marginTop: 12, font: '500 16px/1.25 Satoshi' }}>Scene {s.number}</div>
-                <div style={{ font: '400 13px/1.4 Satoshi', color: s.latestError ? '#B42318' : '#71717A', marginTop: 3 }}>{s.latestError ?? (busy ? 'Generating a new take' : `${s.pendingInVideo ? 'Changed' : 'Original'} · ${s.duration ?? '?'}s`)}</div>
+                <div style={{ font: '400 13px/1.4 Satoshi', color: s.latestError ? '#B42318' : '#71717A', marginTop: 3 }}>{s.latestError ?? (busy ? 'Generating a new take' : `${s.pendingInVideo ? 'Changed' : 'Original'} · ${s.playSeconds ?? '?'}s`)}</div>
               </div>
             );
           })}
@@ -109,7 +109,7 @@ function MakeChanges({ id, v1, state }: { id: string; v1: V1; state: V1State }) 
           <span style={{ position: 'absolute', top: -5, bottom: -5, width: 2, background: '#111113', pointerEvents: 'none', zIndex: 1, left: `${total ? Math.min(100, (elapsed / total) * 100) : 0}%` }} />
           {state.scenes.map((sc, i) => (
             <button key={sc.id} aria-label={`Scene ${sc.number}`} onClick={() => { select(sc.id); playFrom(i); }}
-              style={{ flex: `${sc.duration ?? 1} 1 0`, minWidth: 0, border: 'none', padding: 0, overflow: 'hidden', background: i === playing ? '#5B3DF5' : '#D9D9D3', color: i === playing ? '#fff' : '#52525B', outline: sc.id === scene.id ? '2px solid #111113' : 'none', outlineOffset: -2, font: '500 11px/1 Satoshi' }}>
+              style={{ flex: `${sc.playSeconds ?? 1} 1 0`, minWidth: 0, border: 'none', padding: 0, overflow: 'hidden', background: i === playing ? '#5B3DF5' : '#D9D9D3', color: i === playing ? '#fff' : '#52525B', outline: sc.id === scene.id ? '2px solid #111113' : 'none', outlineOffset: -2, font: '500 11px/1 Satoshi' }}>
               S{sc.number}
             </button>
           ))}

@@ -74,7 +74,9 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     db.select().from(generationBatches).where(eq(generationBatches.videoScreenId, screen.id)).orderBy(desc(generationBatches.id)),
   ]);
   const ups = gens.length ? await db.select({ id: generationUpscales.id, generationId: generationUpscales.videoGenerationId, status: generationUpscales.status }).from(generationUpscales).where(inArray(generationUpscales.videoGenerationId, gens.map((g) => g.id))) : [];
-  const keys = gens.filter((g) => g.status === 'completed' && g.videoStoragePath).map((g) => g.videoStoragePath as string);
+  // A take is shown as it goes into the video: its silence-cut copy when the editor made one.
+  const shown = (g: typeof gens[number]) => (g.params as { edit?: { cutPath?: string } } | null)?.edit?.cutPath ?? g.videoStoragePath;
+  const keys = gens.filter((g) => g.status === 'completed' && shown(g)).map((g) => shown(g) as string);
   const signed = keys.length ? await getStorage().signedReadUrls('videos', keys, CANDIDATE_URL_TTL_S).catch(() => new Map<string, string>()) : new Map<string, string>();
   const textOf = new Map(versions.map((v) => [v.id, v]));
   const candidates = gens.map((g) => {
@@ -85,7 +87,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       durationSeconds: params?.durationSeconds ?? g.durationSeconds ?? null,
       promptVersionId: g.promptVersionId, promptVersion: pv?.version ?? null, prompt: pv?.promptText ?? null,
       status: productStatus(g.status), active: isActiveStatus(g.status), comparable: g.status === 'completed',
-      mediaUrl: g.videoStoragePath ? signed.get(g.videoStoragePath) ?? null : null,
+      mediaUrl: shown(g) ? signed.get(shown(g) as string) ?? null : null,
       resolution: '720p' as const, upscale: upscaleStatusOf(ups.filter((u) => u.generationId === g.id)),
       // The automatic editor's dialogue check of this take, when it has run (words only, not pronunciation).
       dialogueCheck: (g.params as { edit?: { verdict: string; issues: string[] } } | null)?.edit ? { verdict: (g.params as { edit: { verdict: string } }).edit.verdict, issues: (g.params as { edit: { issues: string[] } }).edit.issues } : null,
