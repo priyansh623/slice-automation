@@ -27,7 +27,7 @@ export function useV1(id: string) {
       signature.current = JSON.stringify(p.tasks);
       setState(s); setProgress(p); setFailed(null);
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'wrong_workflow') window.location.replace(`/video-projects/${id}`);
+      if (e instanceof ApiError && e.code === 'wrong_workflow') window.location.replace('/video-projects');
       else setFailed(e instanceof Error ? e.message : 'Could not load.');
     }
   }, [id]);

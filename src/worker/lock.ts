@@ -20,11 +20,7 @@ function getSql(): ReturnType<typeof postgres> {
   return _sql;
 }
 
-/**
- * With no argument this is the one global lock the worker has always used (a second process exits). `acquireLock(key)` takes a separate key, which is
- * how WORKER_ROLES lets several processes split the work (for example one for compilations, whose FFmpeg step blocks its process) without two of them
- * ever running the same role. A process that does NOT set WORKER_ROLES behaves exactly as before.
- */
+/** The one advisory lock that keeps a second worker process from running the same loops. */
 export async function acquireLock(key: bigint = ADVISORY_LOCK_KEY): Promise<boolean> {
   if (_held.has(String(key))) return true;
   const sql = getSql();

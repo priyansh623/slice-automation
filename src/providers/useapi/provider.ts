@@ -1,10 +1,7 @@
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
-import { localFlowBaseUrl } from '../../lib/local-safety';
-import type { ImageRequest, VideoGenerationProvider } from './interface';
+import type { VideoGenerationProvider } from './interface';
 import {
   AuthenticationError,
   ConfigurationError,
@@ -16,9 +13,7 @@ import {
   UnexpectedProviderError,
 } from './errors';
 
-const REFERENCE_UPLOAD_TIMEOUT_MS = 60_000;
-const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
-const BASE_URL = localFlowBaseUrl() ?? 'https://api.useapi.net/v1/google-flow';
+const BASE_URL = 'https://api.useapi.net/v1/google-flow';
 
 /** A call that never answers must not hold a worker slot for ever. */
 const SUBMIT_TIMEOUT_MS = Number(process.env.FLOW_SUBMIT_TIMEOUT_MS) > 0 ? Number(process.env.FLOW_SUBMIT_TIMEOUT_MS) : 60_000;
@@ -57,8 +52,6 @@ export async function decodeEncodedVideoStream(body: ReadableStream<Uint8Array>,
       const usable = carry.length - (carry.length % 4);
       if (usable > 0) { const b = Buffer.from(carry.slice(0, usable), 'base64'); bytes += b.length; await write(b); carry = carry.slice(usable); }
     }
-    // The closing quote never arrived: the answer was cut off. A shortened video must never be taken for the finished one.
-    if (found && !done) throw new Error('The joined video arrived incomplete.');
     if (found && carry.length > 0) { const b = Buffer.from(carry, 'base64'); bytes += b.length; await write(b); }
   } finally {
     await new Promise<void>((resolve) => out.end(() => resolve()));
@@ -91,15 +84,12 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
     return { jobId };
   }
 
-  async concatenateVideos(params: { mediaGenerationIds: string[]; outputPath: string; trims?: Array<{ trimStartMs: number; trimEndMs: number } | undefined> }): Promise<{ bytes: number }> {
+  async concatenateVideos(params: { mediaGenerationIds: string[]; outputPath: string }): Promise<{ bytes: number }> {
     if (params.mediaGenerationIds.length < 2 || params.mediaGenerationIds.length > 10) throw new UnexpectedProviderError(`Concatenation takes 2-10 clips (got ${params.mediaGenerationIds.length})`, 400);
     const t = withTimeout(4 * 60_000);            // documented: answers within about a minute, 408 after 3 minutes
     let res: Response;
     try {
-      res = await fetch(`${BASE_URL}/videos/concatenate`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ media: params.mediaGenerationIds.map((id, i) => {
-        const trim = params.trims?.[i];   // documented: trimStart / trimEnd in seconds
-        return { mediaGenerationId: id, ...(trim?.trimStartMs ? { trimStart: trim.trimStartMs / 1000 } : {}), ...(trim?.trimEndMs ? { trimEnd: trim.trimEndMs / 1000 } : {}) };
-      }) }), signal: t.signal });
+      res = await fetch(`${BASE_URL}/videos/concatenate`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ media: params.mediaGenerationIds.map((id) => ({ mediaGenerationId: id })) }), signal: t.signal });
     } catch (e) { throw new UnexpectedProviderError(`Concatenation did not answer: ${(e as Error).message}`, 0); } finally { t.done(); }
     if (res.status === 401) throw new AuthenticationError('USEAPI_TOKEN invalid or expired');
     if (!res.ok || !res.body) throw new UnexpectedProviderError(`Concatenation failed: ${res.status} ${(await res.text().catch(() => '')).slice(0, 300)}`, res.status);
@@ -121,7 +111,6 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
       method: 'POST',
       headers: { ...authHeaders(), 'Content-Type': params.contentType },
       body: fileBuffer,
-      signal: AbortSignal.timeout(REFERENCE_UPLOAD_TIMEOUT_MS),
     });
 
     if (res.status === 401) throw new AuthenticationError('USEAPI_TOKEN invalid or expired');
@@ -137,33 +126,6 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
     const mediaGenerationId = typeof mid === 'object' && mid !== null ? mid.mediaGenerationId : (mid ?? json.id as string | undefined);
     if (!mediaGenerationId) throw new UnexpectedProviderError(`uploadReferenceImage: no media id in response: ${JSON.stringify(json)}`, res.status);
     return { mediaGenerationId };
-  }
-
-  /** One image from two reference images. Returns where to fetch it (the link is valid for a few hours). */
-  async generateImage(request: ImageRequest): Promise<{ url: string; mediaGenerationId: string }> {
-    const t = withTimeout(4 * 60_000);
-    let res: Response;
-    try {
-      res = await fetch(`${BASE_URL}/images`, { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal: t.signal });
-    } catch (e) {
-      throw new SubmissionOutcomeUnknownError(`No answer from the image provider (${(e as Error).message}). The request may have been accepted.`);
-    } finally { t.done(); }
-    if (res.status === 401) throw new AuthenticationError('USEAPI_TOKEN invalid or expired');
-    if (res.status === 429 || res.status === 503 || res.status === 596) {
-      const header = parseInt(res.headers.get('retry-after') ?? '', 10);
-      throw new RateLimitError(`The image provider is not taking requests (${res.status})`, (Number.isFinite(header) && header > 0 ? header : 30) * 1000);
-    }
-    if (!res.ok) throw new UnexpectedProviderError(`Image request rejected: ${res.status} ${(await res.text().catch(() => '')).slice(0, 300)}`, res.status);
-    const json = (await res.json()) as { media?: Array<{ image?: { generatedImage?: { fifeUrl?: string; mediaGenerationId?: string } } }> };
-    const image = json.media?.[0]?.image?.generatedImage;
-    if (!image?.mediaGenerationId) throw new UnexpectedProviderError('The image answer has no image.', res.status);
-    let url = image.fifeUrl;
-    if (!url) {                                        // documented: the link can be empty; it is then read from /assets/{id}
-      const a = await fetch(`${BASE_URL}/assets/${encodeURIComponent(image.mediaGenerationId)}`, { headers: authHeaders() });
-      url = a.ok ? ((await a.json()) as { url?: string }).url : undefined;
-    }
-    if (!url) throw new UnexpectedProviderError('The image was made but has no link.', res.status);
-    return { url, mediaGenerationId: image.mediaGenerationId };
   }
 
   async submitGeneration(params: {
@@ -300,7 +262,7 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
     const url = params.signedUrl;
     if (!url) throw new OutputExpiredError('No video URL available for download');
 
-    const res = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+    const res = await fetch(url);
 
     if (res.status === 401) throw new AuthenticationError('Download URL auth failed');
     if (res.status === 403 || res.status === 404) {
@@ -322,14 +284,8 @@ export class UseapiGoogleFlowProvider implements VideoGenerationProvider {
     const tempName = `${params.jobId}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
     const tempPath = path.join(storageDir, tempName);
 
-    // Streamed to disk, so several downloads at once do not each hold a whole video in the worker's memory.
-    if (!res.body) throw new UnexpectedProviderError('Download failed: empty answer', res.status);
-    try {
-      await pipeline(Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]), fs.createWriteStream(tempPath));
-    } catch (err) {
-      fs.rmSync(tempPath, { force: true });
-      throw err;
-    }
+    const buffer = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(tempPath, buffer);
 
     return { tempPath, contentType };
   }

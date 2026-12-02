@@ -2,6 +2,7 @@ services:
   - type: worker
     name: soma-slice-worker
     runtime: node
+    plan: pro plus   # 8 GB: Whisper, FFmpeg and every loop share one process
     branch: deploy
     buildCommand: npm install
     startCommand: npx tsx src/worker/index.ts

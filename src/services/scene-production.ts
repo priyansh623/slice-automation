@@ -150,7 +150,9 @@ export async function planRemaining(projectId: number): Promise<{ scenes: number
 
 export const MAX_TAKE_ATTEMPTS = 3;
 /** The provider refused what was asked. Repeating it would fail the same way: the person must change the prompt or image. */
-export const isInputProblem = (message: string): boolean => /polic|safety|prohibit|blocked|filtered|violat|prominent|minor|sexual|invalid|too long|unsupported/i.test(message);
+// AUDIO_GENERATION_FILTERED / PUBLIC_ERROR_AUDIO_FILTERED are Veo's transient content-filter codes — they pass on retry
+// and must NOT be treated as input problems, otherwise the auto-retry is suppressed and the scene stays stuck.
+export const isInputProblem = (message: string): boolean => /polic|safety|prohibit|blocked|violat|prominent|minor|sexual|invalid|too long|unsupported/i.test(message) && !/AUDIO_GENERATION_FILTERED|PUBLIC_ERROR_AUDIO/i.test(message);
 
 /**
  * The provider definitively failed a take. In the V1 flow it is queued again (same prompt, same length) until three attempts have been made. Never used

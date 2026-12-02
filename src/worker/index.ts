@@ -15,8 +15,11 @@ import {
   videoScreens,
   screenPromptVersions,
   adminSettings,
+  videoProjects,
+  brollRecommendations,
 } from '../db/schema.pg';
-import { eq, inArray, isNull, lt, and } from 'drizzle-orm';
+import { eq, inArray, lt, and } from 'drizzle-orm';
+import { notDeleted } from '../lib/project-deletion';
 import {
   extractAndStoreCreativeBrief,
   generateInitialScreenPrompt,
@@ -26,10 +29,9 @@ import { runScriptAnalysis, runScriptReanalysis } from '../services/script-analy
 import { startScene1AfterAnalysis, runScene1Candidates, planRemaining } from '../services/scene-production';
 import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
-import { onUpscaleCompleted, productionSweep } from '../services/production-pipeline';
+import { onUpscaleCompleted } from '../services/production-pipeline';
 import { v1Sweep } from '../services/first-cut';
 import { editSweep } from '../services/auto-edit';
-import { startStudioWorker, stopStudioWorker, withTimeout } from './studio';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
 import { runCharacterTakePass, defaultBrollDeps } from '../services/broll-v1';
@@ -37,65 +39,41 @@ import { setIdentityReplacer } from '../lib/broll-v1/identity';
 import { UseapiNanoBananaProReplacer } from '../lib/broll-v1/useapi-replacer';
 import { setBrollRecommender } from '../lib/broll-v1/skill';
 import { createClaudeBrollRecommender } from '../lib/broll-v1/recommender';
+import { recommendBroll } from '../services/broll-v1';
 import { useapiProvider } from '../providers/useapi/provider';
 
 const POLL_INTERVAL_MS = 5_000;
 const PROMPT_TASK_LEASE_MS = 10 * 60 * 1000;   // 10 min — enough for a Claude call
 const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
 
-/**
- * WORKER_ROLES (comma list of: prompts, video, upscale, compile, broll, studio, edit; default: all) lets processes split the work. Compilation runs FFmpeg
- * synchronously, which blocks its whole process while it runs, so a deployment that makes many videos should run a second process with
- * WORKER_ROLES=compile and give the first one WORKER_ROLES=prompts,video,broll,studio. The 'edit' role runs the Whisper-based dialogue checker
- * (editSweep) in its own process so it does not compete with FFmpeg and the video worker for memory.
- * Without the variable this is one process doing everything — but that will OOM if Whisper is loaded alongside FFmpeg.
- */
-const ALL_ROLES = ['prompts', 'video', 'upscale', 'compile', 'broll', 'studio', 'edit'] as const;
-type Role = (typeof ALL_ROLES)[number];
-const requestedRoles = (env: NodeJS.ProcessEnv = process.env): Role[] | 'all' => {
-  const raw = (env.WORKER_ROLES ?? '').split(',').map((x) => x.trim()).filter(Boolean);
-  if (raw.length === 0 || raw.includes('all')) return 'all';
-  return raw.filter((r): r is Role => (ALL_ROLES as readonly string[]).includes(r));
-};
-
+/** One worker process runs every loop. Size its machine for Whisper + FFmpeg together (8 GB). */
 export async function main(): Promise<void> {
   validateEnv();
-
-  const wanted = requestedRoles();
-  let roles: Role[];
-  if (wanted === 'all') {
-    // The global lock, exactly as before: a second process that wants everything exits.
-    if (!(await acquireLock())) { console.log('[worker] Another worker holds the advisory lock. Exiting.'); process.exit(0); }
-    roles = [...ALL_ROLES];
-  } else {
-    roles = [];
-    for (const r of wanted) if (await acquireLock(BigInt(100 + ALL_ROLES.indexOf(r)))) roles.push(r); else console.log(`[worker] Role "${r}" is already running elsewhere; skipping it.`);
-    if (roles.length === 0) { console.log('[worker] Every requested role is already running. Exiting.'); process.exit(0); }
+  // During a deploy the old worker still holds the lock for a moment: wait for it rather than exit (an exit would leave no worker running).
+  const giveUpAt = Date.now() + 10 * 60_000;
+  while (!(await acquireLock())) {
+    if (Date.now() >= giveUpAt) { console.log('[worker] Another worker still holds the advisory lock after 10 minutes. Exiting.'); process.exit(1); }
+    await sleep(5_000);
   }
-
-  console.log(`[worker] Lock acquired. Roles: ${roles.join(', ')}.`);
+  console.log('[worker] Lock acquired.');
   safely(() => logStartupMemory()); // measurement only
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT',  () => shutdown('SIGINT'));
 
-  if (roles.includes('prompts')) await recoverStalePromptTasks();
-  if (roles.includes('video')) { const r = await recoverVideoJobs(Date.now(), { staleSubmittingMs: 0 }); console.log(`[worker] Video job recovery: ${r.unknown} unconfirmed, ${r.redownload} to download again, ${r.expired} expired (none resubmitted).`); }
-  if (roles.includes('upscale')) { const r = await recoverUpscaleJobs(Date.now(), { staleSubmittingMs: 0 }); console.log(`[worker] Upscale job recovery: ${r.unknown} unconfirmed, ${r.redownload} to download again, ${r.expired} expired (none resubmitted).`); }
-  if (roles.includes('compile')) await recoverStaleCompilations();
-  // Each kind of work has its own loop: a slow model call, a provider status check or an encode never holds up the others
-  // (the compile loop's FFmpeg does block this process while it runs: see WORKER_ROLES above).
-  if (roles.includes('studio')) startStudioWorker();
-  if (roles.includes('edit')) void runEditLoop();
-  if (roles.includes('broll')) {
-    setBrollRecommender(createClaudeBrollRecommender());
-    if (process.env.USEAPI_TOKEN) setIdentityReplacer(new UseapiNanoBananaProReplacer());
-    void runBrollLoop();
-  }
-  if (roles.includes('video')) void runVideoLoop();
-  if (roles.includes('upscale')) void runUpscaleLoop();
-  if (roles.includes('prompts')) void runPromptLoop();
-  if (roles.includes('compile')) void runCompileLoop();
+  await recoverStalePromptTasks();
+  const v = await recoverVideoJobs(Date.now(), { staleSubmittingMs: 0 }); console.log(`[worker] Video job recovery: ${v.unknown} unconfirmed, ${v.redownload} to download again, ${v.expired} expired (none resubmitted).`);
+  const u = await recoverUpscaleJobs(Date.now(), { staleSubmittingMs: 0 }); console.log(`[worker] Upscale job recovery: ${u.unknown} unconfirmed, ${u.redownload} to download again, ${u.expired} expired (none resubmitted).`);
+  await recoverStaleCompilations();
+
+  setBrollRecommender(createClaudeBrollRecommender());
+  if (process.env.USEAPI_TOKEN) setIdentityReplacer(new UseapiNanoBananaProReplacer());
+  void runPromptLoop();
+  void runVideoLoop();
+  void runUpscaleLoop();
+  void runCompileLoop();
+  void runEditLoop();
+  void runBrollLoop();
   await new Promise<void>(() => {});   // the loops run for the life of the process
 }
 
@@ -139,7 +117,6 @@ const runUpscaleLoop = () => guardedLoop('upscale', () => (upscaleBusy ? 1_500 :
 /** Final compilations. First the sweep (a started project whose clips are all ready and upscaled gets its ONE automatic compilation), then the oldest waiting one. */
 const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, async () => {
   if (process.env.MOCK_USEAPI === 'true') return;
-  await productionSweep();
   await v1Sweep();
   await processPendingCompilation();
 });
@@ -161,6 +138,29 @@ async function runBrollLoop(): Promise<void> {
     let reason = 'idle (nothing to do)';
     if (process.env.MOCK_USEAPI === 'true') { await sleep(POLL_INTERVAL_MS * 6); continue; }
     try {
+      // Catch-up: v1 projects whose plan_remaining completed but never got B-roll recommendations (e.g. worker restarted mid-task).
+      const planned = await db.select({ projectId: promptGenerationTasks.videoProjectId })
+        .from(promptGenerationTasks)
+        .where(and(eq(promptGenerationTasks.taskType, 'plan_remaining'), eq(promptGenerationTasks.status, 'completed')));
+      if (planned.length) {
+        const plannedIds = planned.map((r) => r.projectId).filter(Boolean) as number[];
+        const hasRecs = await db.select({ projectId: brollRecommendations.videoProjectId })
+          .from(brollRecommendations).where(inArray(brollRecommendations.videoProjectId, plannedIds));
+        const withRecs = new Set(hasRecs.map((r) => r.projectId));
+        const needBroll = plannedIds.filter((id) => !withRecs.has(id));
+        if (needBroll.length) {
+          const projects = await db.select({ id: videoProjects.id, userId: videoProjects.userId })
+            .from(videoProjects).where(and(inArray(videoProjects.id, needBroll), eq(videoProjects.workflow, 'v1'), notDeleted()));
+          for (const p of projects) {
+            console.log(`[worker] B-roll catch-up: project ${p.id} has no recommendations, triggering now`);
+            recommendBroll(p.id, p.userId).then(({ applied, skill }) => {
+              console.log(`[worker] B-roll catch-up for project ${p.id}: ${applied} applied (skill=${skill})`);
+            }).catch((err) => {
+              console.warn(`[worker] B-roll catch-up for project ${p.id} failed:`, (err as Error).message);
+            });
+          }
+        }
+      }
       const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
       await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 600_000);
@@ -267,6 +267,15 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
     } else if (task.taskType === 'plan_remaining') {
       const r = await planRemaining(task.videoProjectId);
       console.log(`[worker] plan_remaining task ${task.id} completed for project ${task.videoProjectId} (${r.scenes} scenes, ${r.queued} queued)`);
+      // B-roll runs after plan_remaining, not at Scene 1 approval, so all scenes have dialogue populated.
+      const [proj] = await db.select({ userId: videoProjects.userId }).from(videoProjects).where(eq(videoProjects.id, task.videoProjectId)).limit(1);
+      if (proj?.userId) {
+        recommendBroll(task.videoProjectId, proj.userId).then(({ applied, skill }) => {
+          console.log(`[worker] B-roll recommendations for project ${task.videoProjectId}: ${applied} applied (skill=${skill})`);
+        }).catch((err) => {
+          console.warn(`[worker] B-roll recommendation for project ${task.videoProjectId} failed (non-fatal):`, (err as Error).message);
+        });
+      }
     } else if (task.taskType === 'reanalyse_script') {
       // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
       const r = await runScriptReanalysis(task.videoProjectId);
@@ -295,14 +304,18 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
 /** One pass of the video jobs (tests drive the worker through this). */
 export const processVideoJobs = (deps?: JobDeps) => runVideoPass(deps ?? defaultJobDeps(), flowLimits());
 
+function withTimeout<T>(p: Promise<T>, what: string, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not answer within ${ms / 1000} s`)), ms); });
+  return Promise.race([p, limit]).finally(() => clearTimeout(timer));
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`[worker] ${signal} received. Releasing lock and exiting.`);
-  // Hand back claimed Studio images before the process ends, but never let that hold up the shutdown (at most 5 s).
-  await Promise.race([stopStudioWorker().catch(() => {}), sleep(5_000)]);
   await releaseLock();
   await closeLockConnection();
   process.exit(0);

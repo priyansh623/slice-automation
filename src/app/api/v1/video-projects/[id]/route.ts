@@ -1,17 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/db';
-import { isDeletedProject, softDeleteProject } from '@/lib/project-deletion';
 import { videoProjects, videoScreens, screenPromptVersions, videoGenerations, promptGenerationTasks } from '@/db/schema.pg';
 import { getStorage } from '@/lib/object-store';
 import { locate } from '@/lib/object-store/registry';
 import { createClient } from '@/lib/supabase/server';
 import { requireUser } from '@/lib/api-auth';
+import { softDeleteProject } from '@/lib/project-deletion';
 import { and, desc, eq, gt, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 import { incompleteScenes } from '@/services/scene-management';
 import { analysisOutdated } from '@/services/script-analysis';
-
-// A read that has not answered in a minute will not answer: fail (the page offers Retry) instead of hanging to the platform's 300 s limit.
-export const maxDuration = 60;
 
 export async function GET(
   req: NextRequest,
@@ -29,7 +26,7 @@ export async function GET(
   const nav = new URL(req.url).searchParams.get('view') === 'nav';
   const [projectRows, allScreens, [deletedRow]] = await Promise.all([
     nav
-      ? db.select({ id: videoProjects.id, name: videoProjects.name, archivedAt: videoProjects.archivedAt }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1)
+      ? db.select({ id: videoProjects.id, name: videoProjects.name }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1)
       : db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1),
     nav
       ? db.select({ id: videoScreens.id, screenNumber: videoScreens.screenNumber, dialogue: videoScreens.dialogue, position: videoScreens.position, approvedGenerationId: videoScreens.approvedGenerationId, durationSeconds: videoScreens.durationSeconds })
@@ -40,7 +37,7 @@ export async function GET(
   ]);
 
   const project = projectRows[0];
-  if (!project || isDeletedProject(project)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  if (!project) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
   const screens = allScreens.sort((a, b) => a.position - b.position);
   const screenIds = screens.map((s) => s.id);
@@ -160,12 +157,7 @@ export async function DELETE(
   const authResult = await requireUser();
   if (authResult instanceof NextResponse) return authResult;
 
-  // One transaction, nothing destroyed (see lib/project-deletion.ts). If any step fails the project is exactly as it was.
-  try {
-    if (!(await softDeleteProject(projectId))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-  } catch (err) {
-    console.error(`[video-projects/${projectId}] delete failed, nothing was changed:`, err);
-    return NextResponse.json({ error: 'The project could not be deleted. Nothing was changed; please try again.' }, { status: 500 });
-  }
+  // One transaction: the project is hidden everywhere and its unsent work is cancelled, so nothing is charged for it afterwards.
+  if (!(await softDeleteProject(projectId))) return NextResponse.json({ error: 'Not found' }, { status: 404 });
   return NextResponse.json({ ok: true });
 }
