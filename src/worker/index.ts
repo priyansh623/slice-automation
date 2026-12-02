@@ -49,7 +49,12 @@ const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
 /** One worker process runs every loop. Size its machine for Whisper + FFmpeg together (8 GB). */
 export async function main(): Promise<void> {
   validateEnv();
-  if (!(await acquireLock())) { console.log('[worker] Another worker holds the advisory lock. Exiting.'); process.exit(0); }
+  // During a deploy the old worker still holds the lock for a moment: wait for it rather than exit (an exit would leave no worker running).
+  const giveUpAt = Date.now() + 10 * 60_000;
+  while (!(await acquireLock())) {
+    if (Date.now() >= giveUpAt) { console.log('[worker] Another worker still holds the advisory lock after 10 minutes. Exiting.'); process.exit(1); }
+    await sleep(5_000);
+  }
   console.log('[worker] Lock acquired.');
   safely(() => logStartupMemory()); // measurement only
 

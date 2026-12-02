@@ -15,7 +15,7 @@ import { GET } from '@/app/api/v1/video-projects/route';
 
 const USER = '00000000-0000-4000-8000-00000000000a';
 let pg: PGlite; let db: ReturnType<typeof drizzle<typeof schema>>;
-type Page = { projects: Array<{ id: number; name: string; approvedSceneCount: number; totalSceneCount: number } & Record<string, unknown>>; page: number; pageSize: number; total: number; hasMore: boolean; counts: Record<string, number> };
+type Page = { projects: Array<{ id: number; name: string; readySceneCount: number; totalSceneCount: number } & Record<string, unknown>>; page: number; pageSize: number; total: number; hasMore: boolean; counts: Record<string, number> };
 const list = async (qs = '') => (await (await GET(new NextRequest(`http://localhost/api/v1/video-projects${qs}`))).json()) as Page;
 
 beforeAll(async () => {
@@ -35,7 +35,7 @@ beforeAll(async () => {
         if (i === 5 || n === 1) await db.update(schema.videoScreens).set({ approvedGenerationId: g.id }).where((await import('drizzle-orm')).eq(schema.videoScreens.id, s.id));
       }
     }
-    if (i === 10) await db.insert(schema.videoCompilations).values({ videoProjectId: p.id, status: 'completed', version: 1, method: 'ffmpeg', overlayCount: 0, outputStoragePath: 'o.mp4', createdAt: at, updatedAt: at } as never);
+    if (i === 10) await db.insert(schema.videoCompilations).values({ videoProjectId: p.id, status: 'completed', version: 1, method: 'ffmpeg', overlayCount: 0, outputStoragePath: 'o.mp4', approvedAt: at, createdAt: at, updatedAt: at } as never);
   }
 }, 120_000);
 afterAll(async () => { await pg.close(); });
@@ -53,7 +53,7 @@ describe('Projects list: server-side pagination, search and filters', () => {
   });
   it('sends only what a card shows (no script)', async () => {
     const p = (await list()).projects[0];
-    expect(Object.keys(p).sort()).toEqual(['approvedSceneCount', 'baseImageIsThumbnail', 'baseImagePreviewUrl', 'breakdownApprovedAt', 'createdAt', 'id', 'name', 'ownerEmail', 'totalSceneCount']);
+    expect(Object.keys(p).sort()).toEqual(['baseImageIsThumbnail', 'baseImagePreviewUrl', 'createdAt', 'id', 'name', 'ownerEmail', 'readySceneCount', 'status', 'totalSceneCount']);
   });
   it('searches by name in the database, and treats % and _ literally', async () => {
     expect((await list('?q=project 2')).total).toBe(7);                       // Project 2, 20-25 (case-insensitive)
@@ -63,10 +63,11 @@ describe('Projects list: server-side pagination, search and filters', () => {
   });
   it('filters in the database and reports each filter\'s count (for the current search)', async () => {
     const all = await list();
-    expect(all.counts).toEqual({ all: 25, 'needs-attention': 21, 'in-production': 4, compiled: 1 });   // 20 not approved + #5 ready; #10,15,20,25 in production; #10 compiled
-    expect((await list('?filter=in-production')).projects.map((p) => p.name).sort()).toEqual(['Project 10', 'Project 15', 'Project 20', 'Project 25']);
-    expect((await list('?filter=compiled')).projects.map((p) => p.name)).toEqual(['Project 10']);
-    const needs = await list('?filter=needs-attention&page=3'); expect(needs.total).toBe(21); expect(needs.projects).toHaveLength(1);
+    // #5,15,20,25 have a finished take and wait for Scene 1 review; #10's video is approved (exported); the 20 others have nothing yet (generating Scene 1)
+    expect(all.counts).toEqual({ all: 25, 'needs-attention': 4, 'in-production': 20, compiled: 1 });
+    expect((await list('?filter=needs-attention')).projects.map((p) => p.name).sort()).toEqual(['Project 15', 'Project 20', 'Project 25', 'Project 5']);
+    expect((await list('?filter=compiled')).projects.map((p) => [p.name, p.status])).toEqual([['Project 10', 'exported']]);
+    const prod = await list('?filter=in-production&page=2'); expect(prod.total).toBe(20); expect(prod.projects).toHaveLength(10);
   });
   it('clamps a bad page size and page number', async () => {
     expect((await list('?pageSize=9999')).pageSize).toBe(50); expect((await list('?page=-4')).page).toBe(1); expect((await list('?page=99')).projects).toEqual([]);

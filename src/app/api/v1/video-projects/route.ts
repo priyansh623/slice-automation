@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { db } from '@/db';
-import { adminSettings, videoProjects, videoScreens, videoCompilations } from '@/db/schema.pg';
+import { adminSettings, videoProjects, videoScreens } from '@/db/schema.pg';
+import { notDeleted } from '@/lib/project-deletion';
+import { V1_IN_PRODUCTION, V1_NEEDS_ATTENTION, v1ReadyScenes, v1Status, type V1ListStatus } from '@/lib/v1/project-list';
 import { createClient } from '@/lib/supabase/server';
 import { getStorage } from '@/lib/object-store';
 import { locate } from '@/lib/object-store/registry';
@@ -25,17 +27,14 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const filterParam = url.searchParams.get('filter') ?? 'all';
   const filter: ProjectFilter = (['all', 'needs-attention', 'in-production', 'compiled'] as const).includes(filterParam as ProjectFilter) ? (filterParam as ProjectFilter) : 'all';
 
-  // Counts of scenes come from the same database read (the unique (project, screen number) index serves them); nothing is loaded per project in code.
   const totalScenes = sql<number>`(select count(*)::int from ${videoScreens} where ${videoScreens.videoProjectId} = ${videoProjects.id} and ${videoScreens.screenNumber} > 0)`;
-  const approvedScenes = sql<number>`(select count(*)::int from ${videoScreens} where ${videoScreens.videoProjectId} = ${videoProjects.id} and ${videoScreens.screenNumber} > 0 and ${videoScreens.approvedGenerationId} is not null)`;
-  const approved = sql`${videoProjects.breakdownApprovedAt} is not null`;
-  const readyToCompile = sql`(${approved} and ${totalScenes} > 0 and ${approvedScenes} = ${totalScenes})`;
-  const needsAttention = sql`(not ${approved} or ${readyToCompile})`;
-  const inProduction = sql`(${approved} and not ${readyToCompile})`;
-  const compiled = sql`exists (select 1 from ${videoCompilations} where ${videoCompilations.videoProjectId} = ${videoProjects.id} and ${videoCompilations.status} = 'completed' and ${videoCompilations.staleAt} is null)`;
+  const inList = (list: V1ListStatus[]) => sql`${v1Status} in (${sql.join(list.map((x) => sql`${x}`), sql`, `)})`;
+  const needsAttention = inList(V1_NEEDS_ATTENTION);
+  const inProduction = inList(V1_IN_PRODUCTION);
+  const compiled = sql`${v1Status} = 'exported'`;
 
-  // Name search only (case-insensitive, `%` and `_` in what was typed are matched literally).
-  const nameMatch: SQL | undefined = q ? ilike(videoProjects.name, `%${q.replace(/[\\%_]/g, '\\$&')}%`) : undefined;
+  // Name search only (case-insensitive, `%` and `_` in what was typed are matched literally). Projects a person deleted are never listed.
+  const nameMatch: SQL | undefined = and(notDeleted(), q ? ilike(videoProjects.name, `%${q.replace(/[\\%_]/g, '\\$&')}%`) : undefined);
   const byFilter: SQL | undefined = filter === 'needs-attention' ? needsAttention : filter === 'in-production' ? inProduction : filter === 'compiled' ? compiled : undefined;
   const where = and(nameMatch, byFilter);
 
@@ -49,9 +48,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const total = counts[filter];
 
   const rows = await db.select({
-    id: videoProjects.id, name: videoProjects.name, createdAt: videoProjects.createdAt, breakdownApprovedAt: videoProjects.breakdownApprovedAt,
+    id: videoProjects.id, name: videoProjects.name, createdAt: videoProjects.createdAt, status: v1Status, readyScenes: v1ReadyScenes,
     baseImagePath: videoProjects.baseImagePath, baseImageSignedUrl: videoProjects.baseImageSignedUrl, baseImageSignedUrlExpiresAt: videoProjects.baseImageSignedUrlExpiresAt,
-    totalScenes, approvedScenes,
+    totalScenes,
   }).from(videoProjects).where(where).orderBy(desc(videoProjects.createdAt), desc(videoProjects.id)).limit(pageSize).offset((page - 1) * pageSize);
 
   // DB-backed signed URL cache: only call Storage for projects whose cached URL has expired.
@@ -122,8 +121,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   return NextResponse.json({
     projects: rows.map((p) => ({
-      id: p.id, name: p.name, createdAt: p.createdAt, breakdownApprovedAt: p.breakdownApprovedAt,
-      approvedSceneCount: p.approvedScenes, totalSceneCount: p.totalScenes,
+      id: p.id, name: p.name, createdAt: p.createdAt, status: p.status,
+      readySceneCount: p.readyScenes, totalSceneCount: p.totalScenes,
       ownerEmail: user.email ?? null,
       baseImagePreviewUrl: thumbUrlById.get(p.id) ?? signedUrlById.get(p.id) ?? null,
       baseImageIsThumbnail: thumbUrlById.has(p.id),

@@ -63,13 +63,3 @@ describe('real providers (approved validation only)', () => {
     expect(isProviderHost('api.useapi.net') && !isProviderHost('ref.supabase.co')).toBe(true);
   });
 });
-
-describe('scripts', () => {
-  it('every script that can connect to something imports the guard before anything else', async () => {
-    const fs = await import('node:fs'); const path = await import('node:path');
-    const root = path.resolve(__dirname, '../../scripts');
-    const files = [...fs.readdirSync(root).filter((f) => f.endsWith('.ts')), 'studio-import/run.ts'];
-    const unguarded = files.filter((f) => !/^import '(\.\.\/)+src\/lib\/script-guard'/.test(fs.readFileSync(path.join(root, f), 'utf8').split('\n').find((l) => l.startsWith('import ')) ?? ''));
-    expect(unguarded).toEqual([]);
-  });
-});

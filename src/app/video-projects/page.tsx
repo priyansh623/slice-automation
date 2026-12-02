@@ -5,43 +5,37 @@ import { useRouter } from 'next/navigation';
 import AppShell from '@/components/AppShell';
 import { Plus, Clapperboard, Search, ChevronRight, Trash2 } from 'lucide-react';
 
+type Status = 'generating_scene1' | 'scene1_review' | 'in_production' | 'attention' | 'video_review' | 'exported' | 'export_outdated';
+
 interface VideoProject {
   id: number;
   name: string;
-  breakdownApprovedAt: number | null;
+  status: Status;
   createdAt: number;
-  approvedSceneCount: number;
+  readySceneCount: number;
   totalSceneCount: number;
   ownerEmail: string | null;
   baseImagePreviewUrl?: string | null;
 }
 
-type StatusKey = 'breakdown-review' | 'in-production' | 'ready-to-compile';
 type FilterKey = 'all' | 'needs-attention' | 'in-production' | 'compiled';
 
 const FILTER_LABELS: { key: FilterKey; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'needs-attention', label: 'Needs attention' },
   { key: 'in-production', label: 'In production' },
-  { key: 'compiled', label: 'Compiled' },
+  { key: 'compiled', label: 'Exported' },
 ];
 
-function getStatus(p: VideoProject): StatusKey {
-  if (!p.breakdownApprovedAt) return 'breakdown-review';
-  if (p.totalSceneCount > 0 && p.approvedSceneCount === p.totalSceneCount) return 'ready-to-compile';
-  return 'in-production';
-}
-
-function getFilterKey(status: StatusKey): FilterKey {
-  if (status === 'breakdown-review' || status === 'ready-to-compile') return 'needs-attention';
-  return 'in-production';
-}
-
-function getStatusPill(key: StatusKey) {
-  if (key === 'breakdown-review') return { label: 'Breakdown review', bg: '#F0F0EC', fg: '#111113' };
-  if (key === 'ready-to-compile') return { label: 'Ready to compile', bg: '#6C47FF', fg: '#FFFFFF' };
-  return { label: 'In production', bg: '#EFEFEC', fg: '#5E5E65' };
-}
+const PILLS: Record<Status, { label: string; bg: string; fg: string }> = {
+  generating_scene1: { label: 'Generating Scene 1', bg: '#EFEFEC', fg: '#5E5E65' },
+  scene1_review: { label: 'Review Scene 1', bg: '#6C47FF', fg: '#FFFFFF' },
+  in_production: { label: 'In production', bg: '#EFEFEC', fg: '#5E5E65' },
+  attention: { label: 'Needs attention', bg: '#FEF2F2', fg: '#B42318' },
+  video_review: { label: 'Review video', bg: '#6C47FF', fg: '#FFFFFF' },
+  exported: { label: 'Exported', bg: '#111113', fg: '#FFFFFF' },
+  export_outdated: { label: 'Export outdated', bg: '#F0F0EC', fg: '#111113' },
+};
 
 function initials(email: string | null): string {
   if (!email) return '?';
@@ -127,7 +121,7 @@ export default function VideoProjectsPage() {
               </p>
             </div>
             <button
-              onClick={() => router.push('/video-projects/new')}
+              onClick={() => router.push('/v1/new')}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 38, padding: '0 16px', borderRadius: 9, background: '#6C47FF', color: '#fff', border: 'none', font: '500 14px/1 Satoshi', cursor: 'pointer', flexShrink: 0 }}
               onMouseEnter={(e) => (e.currentTarget.style.background = '#5A36E8')}
               onMouseLeave={(e) => (e.currentTarget.style.background = '#6C47FF')}
@@ -160,10 +154,10 @@ export default function VideoProjectsPage() {
               </div>
               <h2 style={{ margin: 0, font: '700 20px/1.3 Satoshi' }}>Create your first project</h2>
               <p style={{ margin: '8px 0 28px', maxWidth: 440, color: '#75757C', font: '400 14px/1.55 Satoshi' }}>
-                Upload a creator reference and paste a UGC script. Soma breaks it into scenes, writes the prompts and generates clips, you review and approve every one.
+                Upload a creator reference and paste a UGC script. Soma makes Scene 1 for you to approve, then produces the rest of the video.
               </p>
               <button
-                onClick={() => router.push('/video-projects/new')}
+                onClick={() => router.push('/v1/new')}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 8, height: 38, padding: '0 16px', borderRadius: 9, background: '#6C47FF', color: '#fff', border: 'none', font: '500 14px/1 Satoshi', cursor: 'pointer' }}
               >
                 <Plus size={16} />
@@ -228,15 +222,14 @@ export default function VideoProjectsPage() {
                   </div>
                 ) : (
                   filtered.map((p, i) => {
-                    const statusKey = getStatus(p);
-                    const pill = getStatusPill(statusKey);
-                    const pct = p.totalSceneCount > 0 ? Math.round((p.approvedSceneCount / p.totalSceneCount) * 100) : 0;
-                    const barColor = statusKey === 'ready-to-compile' ? '#6C47FF' : '#111113';
+                    const pill = PILLS[p.status] ?? PILLS.in_production;
+                    const pct = p.totalSceneCount > 0 ? Math.round((p.readySceneCount / p.totalSceneCount) * 100) : 0;
+                    const barColor = '#111113';
 
                     return (
                       <div
                         key={p.id}
-                        onClick={() => router.push(`/video-projects/${p.id}`)}
+                        onClick={() => router.push(`/v1/${p.id}`)}
                         style={{
                           display: 'grid',
                           gridTemplateColumns: 'minmax(0,2.4fr) minmax(0,1.2fr) minmax(0,1.5fr) minmax(0,1.3fr) 20px 32px',
@@ -290,7 +283,7 @@ export default function VideoProjectsPage() {
                         {/* Progress col: text + bar */}
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                           <div style={{ font: '500 13px/1 Satoshi' }}>
-                            {p.totalSceneCount > 0 ? `${p.approvedSceneCount} / ${p.totalSceneCount} approved` : '-'}
+                            {p.totalSceneCount > 0 ? `${p.readySceneCount} / ${p.totalSceneCount} scenes ready` : '-'}
                           </div>
                           {p.totalSceneCount > 0 && (
                             <div style={{ height: 4, borderRadius: 2, background: '#EFEFEC', overflow: 'hidden' }}>

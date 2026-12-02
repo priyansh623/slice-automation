@@ -92,7 +92,7 @@ export default function Producing() {
         {allDone && <div style={{ font: '400 13.5px/1.5 Satoshi', color: '#71717A', marginTop: 16 }}>Redirecting to your scenes…</div>}
         <div style={{ marginTop: 28, background: '#F4F0FE', border: '1px solid #D9CCFA', borderRadius: 16, padding: '16px 18px 16px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, font: '500 15.5px/1.3 Satoshi' }}>
           Have another script ready?
-          <button className="primary" onClick={() => router.push('/video-projects/new')} style={{ height: 46, padding: '0 22px', borderRadius: 11, font: '500 15.5px/1 Satoshi', display: 'flex', alignItems: 'center', gap: 8 }}><Icon name="plus" size={16} width={2.4} />Start a new project</button>
+          <button className="primary" onClick={() => router.push('/v1/new')} style={{ height: 46, padding: '0 22px', borderRadius: 11, font: '500 15.5px/1 Satoshi', display: 'flex', alignItems: 'center', gap: 8 }}><Icon name="plus" size={16} width={2.4} />Start a new project</button>
         </div>
       </div>
     </Stage>

@@ -40,7 +40,7 @@ Placed B-roll moves with the cuts. B-roll the skill placed starts on its phrase 
 
 ## 10. Deploy (not done)
 - Worker needs more memory than a 512 MB instance: about 1.8 GB peak when I loaded the small model. Plan on 2 GB or more and measure.
-- Run the compile role as its own worker (`WORKER_ROLES`): FFmpeg calls block that process while they run.
+- One worker process runs every loop (8 GB machine): FFmpeg calls block that process while they run.
 - Put `SPEECH_MODEL_DIR` on a persistent disk or accept a 259 MB download after each deploy.
 - Apply the V1 migrations. `render.yaml` is unchanged.
 
