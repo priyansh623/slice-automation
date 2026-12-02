@@ -52,6 +52,10 @@ export async function findLookalikes(
     }
     if (likeness(base, index[key]) >= LOOKALIKE_AT) out.add(i.id);
   }
-  if (changed) { fs.mkdirSync(path.dirname(indexPath), { recursive: true }); fs.writeFileSync(indexPath, JSON.stringify(index)); }
+  // The index only saves re-measuring next time: a read-only disk (a hosted worker) must not stop the recommendation.
+  if (changed) {
+    try { fs.mkdirSync(path.dirname(indexPath), { recursive: true }); fs.writeFileSync(indexPath, JSON.stringify(index)); }
+    catch (err) { console.warn(`[broll-skill] could not save the image index at ${indexPath}:`, (err as Error).message); }
+  }
   return out;
 }
