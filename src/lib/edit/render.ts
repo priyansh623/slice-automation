@@ -42,9 +42,15 @@ export function renderScene(input: string, output: string, segments: Segment[]):
   const m = json ? (JSON.parse(json[0]) as Record<string, string>) : null;
   const usable = m && Number.isFinite(Number(m.input_i)) && Number.isFinite(Number(m.input_tp));
   const level = usable ? `${target}:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true` : target;
+  // Both streams are cut to the same segments, so the output is stopped at their length. -shortest stopped it when the picture finished while
+  // loudnorm still held back ~3 s of sound, which on the worker's slower CPU cut takes' sound short (a scene went silent midway).
+  const keptSeconds = s(segments.reduce((n, g) => n + (g.endMs - g.startMs), 0));
   ffmpeg(['-loglevel', 'error', '-i', input, '-filter_complex', cutGraph(segments, `${CLEAN},${level},aresample=48000`), '-map', '[vout]', '-map', '[aout]',
-    '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast', '-threads', '2', '-c:a', 'pcm_s16le', '-ac', '2', '-shortest', output], 'cutting a scene');
-  return { file: output, durationMs: Math.round(probeClip(output).durationSec * 1000), inputLufs: usable ? Number(m.input_i) : null };
+    '-c:v', 'libx264', '-crf', '19', '-preset', 'veryfast', '-threads', '2', '-c:a', 'pcm_s16le', '-ac', '2', '-t', keptSeconds, output], 'cutting a scene');
+  const info = probeClip(output);
+  // A scene whose sound ends before its picture would play silent: refuse it rather than pass it on.
+  if (!info.hasAudio || (info.audioDurationSec ?? 0) < info.durationSec - 0.25) throw new Error(`FFmpeg failed while cutting a scene: the sound is ${(info.audioDurationSec ?? 0).toFixed(2)} s but the picture ${info.durationSec.toFixed(2)} s`);
+  return { file: output, durationMs: Math.round(info.durationSec * 1000), inputLufs: usable ? Number(m.input_i) : null };
 }
 
 /** A cut scene as a web video (H.264 + AAC MP4): the edit keeps uncompressed sound, which browsers play unreliably. The picture is copied as is. */
