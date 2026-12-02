@@ -123,7 +123,7 @@ export async function selectCharacterTake(projectId: number, userId: string, tak
     await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
     const [take] = await tx.select().from(characterBrollTakes).where(eq(characterBrollTakes.id, takeId)).limit(1);
     const [rec] = take ? await tx.select().from(brollRecommendations).where(and(eq(brollRecommendations.id, take.recommendationId), eq(brollRecommendations.videoProjectId, projectId))).limit(1) : [];
-    if (!take || !rec || take.status !== 'completed' || !take.storagePath) throw Object.assign(new Error('That take is not a finished video of this project.'), { status: 404 });
+    if (!take || !rec || take.status !== 'completed' || !take.storagePath || take.durationSeconds == null) throw Object.assign(new Error('That take is not a finished video of this project.'), { status: 404 });
     if (rec.selectedTakeId === take.id && rec.overlayId) return { overlayId: rec.overlayId, changed: false };
     const now = Date.now();
     await tx.update(characterBrollItems).set({ clipStatus: 'ready', clipStoragePath: take.storagePath, clipDurationMs: take.durationSeconds * 1000, clipWidth: 720, clipHeight: 1280, updatedAt: now }).where(eq(characterBrollItems.id, rec.characterItemId!));
