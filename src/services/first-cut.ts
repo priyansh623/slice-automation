@@ -25,7 +25,7 @@ export class CutError extends Error { constructor(message: string, public readon
 /** Whether B-roll for the first cut is still on its way: the scenes are being planned (the skill runs then), or a character video is still generating. */
 async function brollStillComing(tx: Tx, projectId: number): Promise<boolean> {
   const planning = await tx.select({ id: promptGenerationTasks.id }).from(promptGenerationTasks)
-    .where(and(eq(promptGenerationTasks.videoProjectId, projectId), eq(promptGenerationTasks.taskType, 'plan_remaining'), inArray(promptGenerationTasks.status, ['pending', 'processing']))).limit(1);
+    .where(and(eq(promptGenerationTasks.videoProjectId, projectId), inArray(promptGenerationTasks.taskType, ['plan_remaining', 'recommend_broll']), inArray(promptGenerationTasks.status, ['pending', 'processing']))).limit(1);
   if (planning.length) return true;
   // Block until every auto character B-roll has settled (completed or failed) — no time-based escape hatch.
   const making = await tx.select({ id: brollRecommendations.id }).from(brollRecommendations)

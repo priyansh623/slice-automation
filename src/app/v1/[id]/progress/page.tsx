@@ -30,10 +30,13 @@ export default function Producing() {
     void v1.run(() => api.retryTake(id, brokenScene.latestGeneration!.id, unconfirmed));
   } : undefined;
 
+  // B-roll is chosen by its own task once the scenes are planned; until it has finished, an empty list means "not decided yet", not "nothing".
+  const brollTask = tasks.find((t) => t.key === 'task:recommend_broll:');
+  const brollChosen = brollTask ? brollTask.state === 'ready' : planned;
   const group = (label: string, items: ProgressTask[], empty: string): Row => {
     const done = items.filter((t) => t.state === 'ready').length;
     const bad = items.find((t) => t.state === 'failed');
-    if (!items.length) return { label, status: empty, done: 0, total: 1, state: 'waiting' };
+    if (!items.length) return brollChosen ? { label, status: empty, done: 1, total: 1, state: 'done' } : { label, status: 'Waiting', done: 0, total: 1, state: 'waiting' };
     return { label, done, total: items.length, status: bad ? 'Failed' : `${done} of ${items.length}`, error: bad?.error, state: bad ? 'failed' : done === items.length ? 'done' : 'running' };
   };
   const broll = tasks.filter((t) => t.row === 'broll');
@@ -53,10 +56,12 @@ export default function Producing() {
   const rows: Row[] = [
     sceneRow,
     ...checkRow,
-    group('Matching generic B-roll', broll.filter((t) => t.label !== 'Character B-roll'), planned ? 'Nothing to add' : 'Waiting'),
-    group('Generating Character B-roll images', character, 'Not available yet'),
-    group('Generating Character B-roll videos', character, 'Not available yet'),
-    { label: video?.state === 'generating' && checks.length ? video.label : checks.length ? 'Editing and rendering the video' : 'Assembling the complete video', retry: video?.state === 'failed' && !videoInterrupted ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
+    brollTask && brollTask.state !== 'ready'
+      ? { label: 'Choosing B-roll', done: 0, total: 1, error: brollTask.error, retry: brollTask.state === 'failed' ? () => void v1.run(() => api.retryTask(id, brollTask.key)) : undefined, status: brollTask.state === 'failed' ? 'Failed' : brollTask.state === 'generating' ? 'In progress' : 'Waiting', state: brollTask.state === 'failed' ? 'failed' : brollTask.state === 'generating' ? 'running' : 'waiting' }
+      : group('Matching generic B-roll', broll.filter((t) => t.label !== 'Character B-roll'), 'Nothing to add'),
+    group('Generating Character B-roll images', character, 'None for this video'),
+    group('Generating Character B-roll videos', character, 'None for this video'),
+    { label: video?.state === 'generating' ? video.label : checks.length ? 'Editing and rendering the video' : 'Assembling the complete video', retry: video?.state === 'failed' && !videoInterrupted ? () => void v1.run(() => api.applyChanges(id)) : undefined, done: video?.state === 'ready' ? 1 : 0, total: 1, error: video?.error, status: !video ? 'Waiting' : video.state === 'ready' ? 'Done' : video.state === 'failed' ? 'Failed' : 'In progress', state: !video ? 'waiting' : video.state === 'ready' ? 'done' : video.state === 'failed' ? 'failed' : 'running' },
   ];
 
   const allDone = rows.every((r) => r.state === 'done');

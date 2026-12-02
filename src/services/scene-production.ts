@@ -60,6 +60,8 @@ export async function startScene1AfterAnalysis(projectId: number): Promise<boole
   return queueScene1(projectId);
 }
 export const queueRemainingPlan = (projectId: number): Promise<boolean> => queueTask(projectId, null, 'plan_remaining');
+/** Choosing B-roll (a model call) is a recorded task like the others: it survives a restart, can be retried, and the video waits for it. */
+export const queueBrollChoice = (projectId: number): Promise<boolean> => queueTask(projectId, null, 'recommend_broll');
 
 export async function runScene1Candidates(projectId: number): Promise<{ generationIds: number[] }> {
   const [first] = await scenesOf(projectId);

@@ -13,8 +13,8 @@ export const LOUDNESS_LUFS = -16;
 const TIMEOUT_MS = 5 * 60_000;
 const s = (ms: number) => (ms / 1000).toFixed(6);
 
-function ffmpeg(args: string[], what: string): string {
-  const r = runWithKillTimeout(ffmpegPath!, ['-y', '-nostdin', '-nostats', ...args], TIMEOUT_MS);
+function ffmpeg(args: string[], what: string, timeoutMs = TIMEOUT_MS): string {
+  const r = runWithKillTimeout(ffmpegPath!, ['-y', '-nostdin', '-nostats', ...args], timeoutMs);
   if (r.timedOut || r.spawnError || r.status !== 0) throw new Error(`FFmpeg failed while ${what}: ${(r.spawnError ?? (r.timedOut ? 'timed out' : r.stderr)).toString().slice(-500)}`);
   return r.stderr.toString();
 }
@@ -50,11 +50,12 @@ export function renderScene(input: string, output: string, segments: Segment[]):
 export function joinScenes(files: string[], output: string): void {
   const list = `${output}.txt`;
   fs.writeFileSync(list, files.map((f) => `file '${path.resolve(f).replace(/'/g, "'\\''")}'`).join('\n'));
-  // apad ensures audio is at least as long as video before -shortest trims both to the same length.
-  // Without it, pcm→aac re-encoding across the concat boundary can leave audio shorter by seconds.
+  // The sound is padded to exactly the pictures' length and the output stopped there. An open-ended apad with -shortest never ended on the Linux
+  // FFmpeg build (the join ran into its timeout, freezing the worker); a fixed length cannot run on.
+  const total = s(files.reduce((ms, f) => ms + Math.round(probeClip(f).durationSec * 1000), 0));
   ffmpeg(['-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list,
-    '-filter_complex', '[0:a]apad[a]', '-map', '0:v', '-map', '[a]',
-    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', output], 'joining the scenes');
+    '-filter_complex', `[0:a]apad=whole_dur=${total}[a]`, '-map', '0:v', '-map', '[a]',
+    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-t', total, '-movflags', '+faststart', output], 'joining the scenes', 60_000 + files.length * 15_000);
   fs.rmSync(list, { force: true });
 }
 

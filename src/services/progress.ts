@@ -13,7 +13,7 @@ export interface ProgressTask { key: string; row: 'script' | 'scenes' | 'check' 
 
 const STATE: Record<string, TaskState> = { queued: 'queued', pending: 'queued', submitting: 'generating', processing: 'generating', working: 'generating', downloading: 'saving', completed: 'ready', ready: 'ready', placed: 'ready', generating: 'generating', failed: 'failed', missing: 'failed', unplaced: 'failed', cancelled: 'failed', submit_unknown: 'needs_confirmation' };
 const stateOf = (s: string): TaskState => STATE[s] ?? 'queued';
-const TASK_LABEL: Record<string, string> = { analyze_script: 'Script breakdown', reanalyse_script: 'Script re-reading', scene1_candidates: 'Scene 1 prompt', plan_remaining: 'Planning the remaining scenes', script_change: 'Updating scenes for the new script', extract_brief: 'Creative direction', generate_prompt: 'Scene prompt', generate_prompt_video: 'Scene prompt' };
+const TASK_LABEL: Record<string, string> = { analyze_script: 'Script breakdown', reanalyse_script: 'Script re-reading', scene1_candidates: 'Scene 1 prompt', plan_remaining: 'Planning the remaining scenes', recommend_broll: 'Choosing B-roll', script_change: 'Updating scenes for the new script', extract_brief: 'Creative direction', generate_prompt: 'Scene prompt', generate_prompt_video: 'Scene prompt' };
 
 export interface Notice { id: number; type: string; message: string }
 export async function projectProgress(projectId: number): Promise<{ active: boolean; tasks: ProgressTask[]; notices?: Notice[] }> {
@@ -45,7 +45,9 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
 
   // The automatic editor's dialogue check, one line per scene.
   // A video made before the editor was switched on was never checked: no rows for it.
-  if (autoEditEnabled() && project.productionStartedAt && (!project.autoCompileQueuedAt || gens.some((g) => (g.params as { edit?: unknown } | null)?.edit))) {
+  // Shown when takes have been checked, so the web app does not need the worker's V1_AUTO_EDIT setting to show what the worker did.
+  const checked = gens.some((g) => (g.params as { edit?: unknown } | null)?.edit);
+  if (project.productionStartedAt && (checked || (autoEditEnabled() && !project.autoCompileQueuedAt))) {
     for (const s of scenes.filter((x) => x.screenNumber > 0)) {
       const chosen = gens.find((g) => g.id === (s.selectedGenerationId ?? s.approvedGenerationId));
       const e = (chosen?.params as { edit?: { verdict: string; line: string; terminal?: string; issues: string[] } } | null)?.edit;
@@ -57,7 +59,7 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
 
   const recs = await db.select().from(brollRecommendations).where(eq(brollRecommendations.videoProjectId, projectId)).orderBy(brollRecommendations.id);
   const takes = recs.length ? await db.select().from(characterBrollTakes).where(inArray(characterBrollTakes.recommendationId, recs.map((r) => r.id))) : [];
-  for (const r of recs.filter((x) => x.status !== 'suggested')) tasks.push({ key: `broll:${r.id}`, row: 'broll', label: r.kind === 'generic' ? 'Library B-roll' : 'Character B-roll', state: stateOf(r.status), attempt: Math.max(1, r.identityAttempts, ...takes.filter((t) => t.recommendationId === r.id).map((t) => t.attempts)), error: r.note });
+  for (const r of recs.filter((x) => x.status !== 'suggested' && x.status !== 'unplaced')) tasks.push({ key: `broll:${r.id}`, row: 'broll', label: r.kind === 'generic' ? 'Library B-roll' : 'Character B-roll', state: stateOf(r.status), attempt: Math.max(1, r.identityAttempts, ...takes.filter((t) => t.recommendationId === r.id).map((t) => t.attempts)), error: r.note });
 
   // A clip being prepared for the timeline: screens keep asking until it is ready.
   const preparing = await db.select({ id: videoOverlays.id }).from(videoOverlays).where(and(eq(videoOverlays.videoProjectId, projectId), eq(videoOverlays.status, 'preparing')));

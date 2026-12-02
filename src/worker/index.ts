@@ -16,17 +16,15 @@ import {
   screenPromptVersions,
   adminSettings,
   videoProjects,
-  brollRecommendations,
 } from '../db/schema.pg';
-import { eq, gt, inArray, lt, and } from 'drizzle-orm';
-import { notDeleted } from '../lib/project-deletion';
+import { eq, lt, and } from 'drizzle-orm';
 import {
   extractAndStoreCreativeBrief,
   generateInitialScreenPrompt,
   queueSceneVideoOnce,
 } from '../services/video-workflow';
 import { runScriptAnalysis, runScriptReanalysis } from '../services/script-analysis';
-import { startScene1AfterAnalysis, runScene1Candidates, planRemaining } from '../services/scene-production';
+import { startScene1AfterAnalysis, runScene1Candidates, planRemaining, queueBrollChoice } from '../services/scene-production';
 import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
 import { onUpscaleCompleted } from '../services/production-pipeline';
@@ -140,22 +138,6 @@ async function runBrollLoop(): Promise<void> {
     let reason = 'idle (nothing to do)';
     if (process.env.MOCK_USEAPI === 'true') { await sleep(POLL_INTERVAL_MS * 6); continue; }
     try {
-      // Catch-up: v1 projects whose plan_remaining completed but never got B-roll recommendations (e.g. worker restarted mid-task).
-      const planned = await db.select({ projectId: promptGenerationTasks.videoProjectId })
-        .from(promptGenerationTasks)
-        .where(and(eq(promptGenerationTasks.taskType, 'plan_remaining'), eq(promptGenerationTasks.status, 'completed'), gt(promptGenerationTasks.updatedAt, Date.now() - 24 * 3600_000)));
-      if (planned.length) {
-        const plannedIds = planned.map((r) => r.projectId).filter(Boolean) as number[];
-        const hasRecs = await db.select({ projectId: brollRecommendations.videoProjectId })
-          .from(brollRecommendations).where(inArray(brollRecommendations.videoProjectId, plannedIds));
-        const withRecs = new Set(hasRecs.map((r) => r.projectId));
-        const needBroll = plannedIds.filter((id) => !withRecs.has(id));
-        if (needBroll.length) {
-          const projects = await db.select({ id: videoProjects.id, userId: videoProjects.userId })
-            .from(videoProjects).where(and(inArray(videoProjects.id, needBroll), eq(videoProjects.workflow, 'v1'), notDeleted()));
-          for (const p of projects) startBroll(p.id, p.userId, 'catch-up');
-        }
-      }
       const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
       await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 600_000);
@@ -169,22 +151,6 @@ async function runBrollLoop(): Promise<void> {
     // When a pass did something the next one starts almost at once (a queue of Character clips is drained one per pass, not one per 5 s); idle passes wait.
     await sleep(reason === 'handled work' ? 500 : POLL_INTERVAL_MS);
   }
-}
-
-/** One B-roll recommendation per project at a time (each is a paid model call): never while one runs, once per worker run, again 15 min after a failure. */
-const brollAttempts = new Map<number, { running: boolean; failedAt: number | null }>();
-function startBroll(projectId: number, userId: string, why: string): void {
-  const a = brollAttempts.get(projectId);
-  if (a && (a.running || a.failedAt === null || Date.now() - a.failedAt < 15 * 60_000)) return;
-  brollAttempts.set(projectId, { running: true, failedAt: null });
-  console.log(`[worker] B-roll recommendations for project ${projectId} (${why})`);
-  recommendBroll(projectId, userId).then(({ applied, skill }) => {
-    brollAttempts.set(projectId, { running: false, failedAt: null });
-    console.log(`[worker] B-roll for project ${projectId}: ${applied} applied (skill=${skill})`);
-  }).catch((err) => {
-    brollAttempts.set(projectId, { running: false, failedAt: Date.now() });
-    console.warn(`[worker] B-roll for project ${projectId} failed (retried in 15 min):`, (err as Error).message);
-  });
 }
 
 const PROMPT_CONCURRENCY = Math.max(1, parseInt(process.env.PROMPT_CONCURRENCY ?? '3', 10) || 3);
@@ -278,9 +244,13 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
     } else if (task.taskType === 'plan_remaining') {
       const r = await planRemaining(task.videoProjectId);
       console.log(`[worker] plan_remaining task ${task.id} completed for project ${task.videoProjectId} (${r.scenes} scenes, ${r.queued} queued)`);
-      // B-roll runs after plan_remaining, not at Scene 1 approval, so all scenes have dialogue populated.
+      // B-roll is chosen after planning, when every scene has its dialogue. Queued while this task still runs, so the video never sees a gap.
+      await queueBrollChoice(task.videoProjectId);
+    } else if (task.taskType === 'recommend_broll') {
       const [proj] = await db.select({ userId: videoProjects.userId }).from(videoProjects).where(eq(videoProjects.id, task.videoProjectId)).limit(1);
-      if (proj?.userId) startBroll(task.videoProjectId, proj.userId, 'after planning');
+      if (!proj) throw new Error('Project not found');
+      const r = await recommendBroll(task.videoProjectId, proj.userId);
+      console.log(`[worker] recommend_broll task ${task.id} completed for project ${task.videoProjectId} (${r.applied} placed, skill=${r.skill})`);
     } else if (task.taskType === 'reanalyse_script') {
       // After a project-wide script change: a new analysis is stored; the existing scenes and everything built on them are left as they are.
       const r = await runScriptReanalysis(task.videoProjectId);
