@@ -40,15 +40,16 @@ export function useV1(id: string) {
     return visibleInterval(async () => {
       const p = await api.progress(id).catch(() => null);
       if (!p) return;
+      // Both change together: "updating" ends when the new video is on screen, not before.
+      if (JSON.stringify(p.tasks) !== signature.current) { const s = await api.state(id).catch(() => null); if (!s) return; signature.current = JSON.stringify(p.tasks); setState(s); }
       setProgress(p);
-      if (JSON.stringify(p.tasks) !== signature.current) { signature.current = JSON.stringify(p.tasks); const s = await api.state(id).catch(() => null); if (s) setState(s); }
     }, 4000);
   }, [active, id]);
 
-  /** Runs one action, shows its error, then reads again. Buttons are disabled meanwhile, so a double click sends one request. */
-  const run = useCallback(async (action: () => Promise<unknown>): Promise<boolean> => {
+  /** Runs one action, shows its error, then reads again (not when the person is leaving for another screen). Buttons are disabled meanwhile, so a double click sends one request. */
+  const run = useCallback(async (action: () => Promise<unknown>, leaving = false): Promise<boolean> => {
     setBusy(true); setError('');
-    try { await action(); await reload(); return true; }
+    try { await action(); if (!leaving) await reload(); return true; }
     catch (e) { setError(e instanceof Error ? e.message : 'That did not work.'); await reload(); return false; }
     finally { setBusy(false); }
   }, [reload]);

@@ -7,9 +7,10 @@
  * Scene 1 is the person's own approved choice and is never replaced by itself. The result of a check is kept with the take (video_generations.params.edit).
  */
 import { autoEditEnabled } from '@/services/auto-edit-gate';
+import { selectTake } from '@/services/first-cut';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { and, asc, eq, gt, inArray, isNull, or } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, videoCompilationOverlays, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { decodePcm, frameLevels, whisperTranscriber, type Transcriber, type Word } from '@/lib/edit/audio';
@@ -141,8 +142,37 @@ export async function checkProject(projectId: number, deps: EditDeps = defaultEd
   }
 }
 
+/**
+ * Takes the person asked for on Make Changes: each finished one is checked and put in the video, which is then made again. One that fails its check, or
+ * could not be made, leaves the scene's current take in place; nothing more is generated. A take chosen by hand in the meantime is kept.
+ */
+export async function adoptNewTakes(deps: EditDeps = defaultEditDeps()): Promise<void> {
+  const rows = await db.select({ g: videoGenerations, scene: videoScreens, projectId: videoProjects.id }).from(videoGenerations)
+    .innerJoin(videoScreens, eq(videoScreens.id, videoGenerations.videoScreenId)).innerJoin(videoProjects, eq(videoProjects.id, videoScreens.videoProjectId))
+    .where(and(sql`${videoGenerations.params}->>'adopt' = 'pending'`, or(isNull(videoProjects.archivedAt), gt(videoProjects.archivedAt, 0)))).orderBy(asc(videoGenerations.id));
+  for (const { g, scene, projectId } of rows) {
+    const settle = () => db.update(videoGenerations).set({ params: sql`${videoGenerations.params} || '{"adopt":"done"}'::jsonb` }).where(eq(videoGenerations.id, g.id));
+    if (rows.some((r) => r.scene.id === scene.id && r.g.id > g.id)) { await settle(); continue; }          // a newer request for the same scene replaces it
+    if (ACTIVE.includes(g.status)) continue;
+    if (g.status !== 'completed' || !g.videoStoragePath) {
+      if (Date.now() - g.updatedAt > 60_000) await settle();                                             // an automatic retry takes the request over first
+      continue;
+    }
+    try {
+      const check = autoEditEnabled() ? await checkTake(projectId, g, scene.dialogue, deps) : null;
+      const [now] = await db.select({ selected: videoScreens.selectedGenerationId, approved: videoScreens.approvedGenerationId }).from(videoScreens).where(eq(videoScreens.id, scene.id));
+      const mine = (now.selected ?? now.approved ?? null) === ((g.params as { adoptOver?: number | null }).adoptOver ?? null);
+      if (check && check.verdict !== 'passed') await tell(projectId, 'take_failed', g.id, `The new take of scene ${scene.screenNumber} did not pass the dialogue check, so your earlier take stays in the video. ${check.issues.join(' ')}`);
+      else if (mine) await selectTake(projectId, scene.id, g.id);
+      await db.update(videoProjects).set({ applyRequestedAt: sql`coalesce(${videoProjects.applyRequestedAt}, ${Date.now()})` }).where(eq(videoProjects.id, projectId));
+      await settle();
+    } catch (err) { console.warn(`[edit] new take ${g.id}:`, (err as Error).message); }
+  }
+}
+
 /** Projects still waiting for a first cut, or for requested changes. */
 export async function editSweep(deps: EditDeps = defaultEditDeps()): Promise<void> {
+  await adoptNewTakes(deps);
   if (!autoEditEnabled()) return;
   const open = await db.select({ id: videoProjects.id }).from(videoProjects).where(and(eq(videoProjects.workflow, 'v1'), gt(videoProjects.productionStartedAt, 0),
     or(isNull(videoProjects.autoCompileQueuedAt), gt(videoProjects.applyRequestedAt, 0)), or(isNull(videoProjects.archivedAt), gt(videoProjects.archivedAt, 0))));

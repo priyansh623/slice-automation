@@ -35,6 +35,7 @@ export default function Review() {
 }
 
 function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; previous: Cut; failed?: Cut; making: boolean }) {
+  const router = useRouter();
   const tasks = v1.progress?.tasks ?? [];
   const scenes = tasks.filter((t) => t.row === 'scenes');
   const scenesBusy = scenes.filter((t) => ['queued', 'generating', 'saving'].includes(t.state)).length;
@@ -43,13 +44,13 @@ function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; p
   const steps = [
     { title: 'Scenes', note: scenesBusy ? `${scenesBusy} still generating` : 'Your chosen takes are ready', done: scenes.length - scenesBusy, total: scenes.length || 1, state: scenesBusy ? 'run' : 'done' },
     { title: 'B-roll', note: broll.length ? `${brollReady} of ${broll.length} ready` : 'Your timeline is saved', done: broll.length ? brollReady : 1, total: broll.length || 1, state: !broll.length || brollReady === broll.length ? 'done' : 'run' },
-    { title: 'Assembling the video', note: failed ? failed.error ?? 'It could not be assembled.' : making ? 'Joining the scenes' : 'Starts when the rest is ready', done: 0, total: 1, state: failed ? 'failed' : making ? 'run' : 'pending' },
+    { title: 'Assembling the video', note: failed ? failed.error ?? 'It could not be assembled.' : making ? tasks.find((t) => t.row === 'video' && t.state === 'generating')?.label ?? 'Starting' : 'Starts when the rest is ready', done: 0, total: 1, state: failed ? 'failed' : making ? 'run' : 'pending' },
   ];
   return (
     <Stage width={880} height={620} overlay={<Notes v1={v1} />}>
       <div style={{ ...card, borderRadius: 20, width: 640, margin: '0 auto', padding: '34px 36px 36px' }}>
         <h1 style={title(28)}>Preparing your updated video</h1>
-        <div style={{ ...muted, marginTop: 8 }}>Soma is working on every change at the same time. This page moves on by itself.</div>
+        <div style={{ ...muted, marginTop: 8 }}>Soma is working on every change at the same time. This page moves on by itself, and the work carries on if you leave it.</div>
         <div style={{ marginTop: 28, display: 'flex', flexDirection: 'column', gap: 22 }}>
           {steps.map((s) => (
             <div key={s.title}>
@@ -68,6 +69,10 @@ function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; p
         </div>
         {failed && <button className="primary" disabled={v1.busy} onClick={() => void v1.run(() => api.applyChanges(id))} style={{ marginTop: 24, height: 46, padding: '0 22px', borderRadius: 11, font: '500 15px/1 Satoshi' }}>Try again</button>}
         <div style={{ font: '400 13px/1.5 Satoshi', color: '#71717A', marginTop: 26 }}>Your previous video stays available until the new one is ready. <a href={api.downloadHref(id, previous.id)} style={{ color: '#5B3DF5' }} hidden={!previous.approvedAt}>Download it</a></div>
+        <div style={{ display: 'flex', gap: 12, marginTop: 20 }}>
+          <button className="secondary" onClick={() => router.push(`/v1/${id}/broll`)} style={{ flex: 1, height: 46, borderRadius: 11, font: '500 15px/1 Satoshi' }}>Back to B-rolls</button>
+          <button className="primary" onClick={() => router.push('/v1/new')} style={{ flex: 1, height: 46, borderRadius: 11, font: '500 15px/1 Satoshi', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}><Icon name="plus" size={16} width={2.4} />Start another project</button>
+        </div>
       </div>
     </Stage>
   );

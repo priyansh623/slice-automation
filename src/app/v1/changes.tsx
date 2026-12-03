@@ -49,7 +49,7 @@ export function ConfirmApply({ changes, busy, error, onApprove, onClose }: { cha
     <Dialog title="Apply these changes?" width={520} onClose={onClose}>
       <List changes={changes} />
       <div style={{ font: '400 13.5px/1.55 Satoshi', color: '#52525B', marginTop: 14 }}>
-        {paid ? `${paid} paid video ${paid === 1 ? 'generation' : 'generations'} will start when you approve. A new take does not replace your chosen one: pick it in Alternatives.` : 'No new videos will be generated.'}
+        {paid ? `${paid} paid video ${paid === 1 ? 'generation' : 'generations'} will start when you approve.` : 'No new videos will be generated.'} Your video updates in the background, so you can keep working.
       </div>
       {error && <div role="alert" style={{ font: '400 13px/1.5 Satoshi', color: '#B42318', marginTop: 10 }}>{error}</div>}
       <div style={{ display: 'flex', gap: 12, marginTop: 20 }}>

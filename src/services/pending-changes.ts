@@ -2,9 +2,9 @@
  * V1 Make Changes: paid scene regenerations wait here until the person approves them. Choosing, changing or removing one costs nothing.
  * Approval names exactly what was shown (scene, prompt version, seconds); if anything differs, nothing is queued and the person looks again.
  */
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { screenPromptVersions, v1PendingChanges, videoProjects, videoScreens } from '@/db/schema.pg';
+import { screenPromptVersions, v1PendingChanges, videoGenerations, videoProjects, videoScreens } from '@/db/schema.pg';
 import { isDeletedProject } from '@/lib/project-deletion';
 import { queueSceneGeneration } from '@/services/video-jobs';
 
@@ -12,6 +12,9 @@ export class PendingError extends Error { constructor(message: string, public re
 export interface PendingChange { screenId: number; sceneNumber: number; promptVersionId: number; promptVersion: number; durationSeconds: number }
 export type Approved = Pick<PendingChange, 'screenId' | 'promptVersionId' | 'durationSeconds'>;
 type Handle = Pick<typeof db, 'select' | 'insert' | 'delete'>;
+
+/** A take the person asked for goes into the video by itself once it is finished (see adoptNewTakes), unless they choose another one meanwhile. */
+export const adoptWhenReady = (over: number | null) => sql`coalesce(${videoGenerations.params}, '{}'::jsonb) || ${JSON.stringify({ adopt: 'pending', adoptOver: over })}::jsonb`;
 
 export async function listPending(projectId: number, h: Handle = db): Promise<PendingChange[]> {
   const rows = await h.select({ screenId: v1PendingChanges.videoScreenId, durationSeconds: v1PendingChanges.durationSeconds, sceneNumber: videoScreens.screenNumber })
@@ -57,6 +60,8 @@ export async function approvePending(projectId: number, approved: Approved[]): P
     const queued: number[] = [];
     for (const c of now) {
       const q = await queueSceneGeneration({ screenId: c.screenId, promptVersionId: c.promptVersionId, durationSeconds: c.durationSeconds, origin: 'make_changes' }, tx as unknown as Parameters<typeof queueSceneGeneration>[1]);
+      const [screen] = await tx.select({ selected: videoScreens.selectedGenerationId, approved: videoScreens.approvedGenerationId }).from(videoScreens).where(eq(videoScreens.id, c.screenId));
+      await tx.update(videoGenerations).set({ params: adoptWhenReady(screen.selected ?? screen.approved) }).where(eq(videoGenerations.id, q.generationId));
       if (!q.deduped) queued.push(q.generationId);
       await tx.delete(v1PendingChanges).where(eq(v1PendingChanges.videoScreenId, c.screenId));
     }

@@ -14,8 +14,9 @@ const holder = vi.hoisted(() => ({ db: undefined as unknown, files: new Map<stri
 vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder.db as Record<string | symbol, unknown>; const v = real[prop]; return typeof v === 'function' ? v.bind(real) : v; } }) }));
 vi.mock('@/lib/object-store', () => ({ getStorage: () => ({ put: async (_b: string, k: string, v: Buffer) => { holder.files.set(k, v); }, download: async (_b: string, k: string) => holder.files.get(k) ?? fs.readFileSync(`local/data/storage/videos/${k}`) }) }));
 
-import { checkScene1Takes, checkProject, MAX_EDIT_RETRIES, type EditDeps } from '@/services/auto-edit';
+import { adoptNewTakes, checkScene1Takes, checkProject, MAX_EDIT_RETRIES, type EditDeps } from '@/services/auto-edit';
 import { applyChanges, maybeFirstCut } from '@/services/first-cut';
+import { approvePending, listPending, stageRegeneration } from '@/services/pending-changes';
 import { processPendingCompilation } from '@/worker/compilation';
 
 const USER = '00000000-0000-4000-8000-0000000000e2';
@@ -90,6 +91,42 @@ describe('dialogue gate and regeneration', () => {
     const before = (await gens()).length;
     await checkProject(p.id, fake);
     expect(await gens()).toHaveLength(before);
+  });
+});
+
+describe('changes run in the background', () => {
+  const start = async () => {
+    const p = await project([['good1.mp4', 6], ['good2.mp4', 4]]);
+    await checkProject(p.id, fake);
+    await maybeFirstCut(p.id);
+    await db.update(schema.videoCompilations).set({ status: 'completed' });
+    await stageRegeneration(p.id, p.scenes[1].id, 5);
+    const { queued } = await approvePending(p.id, await listPending(p.id));
+    return { p, take: queued[0] };
+  };
+  const scene2 = async () => (await db.select().from(schema.videoScreens).orderBy(asc(schema.videoScreens.position)))[1].selectedGenerationId;
+  const finish = (id: number, file: string) => db.update(schema.videoGenerations).set({ status: 'completed', videoStoragePath: file }).where(eq(schema.videoGenerations.id, id));
+
+  it('waits for the new take, puts it in and makes the video again', async () => {
+    const { p, take } = await start();
+    expect(await applyChanges(p.id)).toMatchObject({ waiting: true });
+    await adoptNewTakes(fake);
+    expect(await scene2()).toBe(p.scenes[1].take);
+    await finish(take, 'good2-new.mp4');
+    await adoptNewTakes(fake);
+    expect(await scene2()).toBe(take);
+    expect(await applyChanges(p.id)).toMatchObject({ created: true });
+  });
+
+  it('keeps the current take, and generates nothing more, when the new one fails its check', async () => {
+    const { p, take } = await start();
+    await finish(take, 'bad.mp4');
+    const before = (await gens()).length;
+    await adoptNewTakes(fake);
+    expect(await scene2()).toBe(p.scenes[1].take);
+    expect(await gens()).toHaveLength(before);
+    expect((await applyChanges(p.id)).created).toBe(false);
+    expect((await db.select().from(schema.notifications)).some((n) => /earlier take stays/.test(n.message))).toBe(true);
   });
 });
 

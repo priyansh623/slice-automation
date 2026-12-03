@@ -27,9 +27,9 @@ async function brollStillComing(tx: Tx, projectId: number): Promise<boolean> {
   const planning = await tx.select({ id: promptGenerationTasks.id }).from(promptGenerationTasks)
     .where(and(eq(promptGenerationTasks.videoProjectId, projectId), inArray(promptGenerationTasks.taskType, ['plan_remaining', 'recommend_broll']), inArray(promptGenerationTasks.status, ['pending', 'processing']))).limit(1);
   if (planning.length) return true;
-  // Block until every auto character B-roll has settled (completed or failed) — no time-based escape hatch.
+  // Every character B-roll that was asked for, by the skill or by a person, until it has settled (completed or failed).
   const making = await tx.select({ id: brollRecommendations.id }).from(brollRecommendations)
-    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'), sql`${brollRecommendations.details}->>'auto' = 'true'`)).limit(1);
+    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'))).limit(1);
   return making.length > 0;
 }
 
@@ -55,10 +55,11 @@ export async function notify(h: Pick<typeof db, 'insert'>, projectId: number, ty
  * chooses it. Only a replacement take is announced.
  */
 export async function onTakeCompleted(generationId: number): Promise<void> {
-  const [row] = await db.select({ screenId: videoScreens.id, projectId: videoScreens.videoProjectId, number: videoScreens.screenNumber, position: videoScreens.position, workflow: videoProjects.workflow, started: videoProjects.productionStartedAt })
+  const [row] = await db.select({ screenId: videoScreens.id, projectId: videoScreens.videoProjectId, number: videoScreens.screenNumber, position: videoScreens.position, workflow: videoProjects.workflow, started: videoProjects.productionStartedAt, params: videoGenerations.params })
     .from(videoGenerations).innerJoin(videoScreens, eq(videoScreens.id, videoGenerations.videoScreenId)).innerJoin(videoProjects, eq(videoProjects.id, videoScreens.videoProjectId))
     .where(and(eq(videoGenerations.id, generationId), eq(videoGenerations.status, 'completed'))).limit(1);
   if (!row || row.workflow !== 'v1' || !row.started) return;
+  if ((row.params as { adopt?: string } | null)?.adopt === 'pending') return;   // asked for: the worker checks it and puts it in the video
   // Scene 1 is the person's choice: until they have approved a take, none is chosen for them.
   if (row.number === 1) {
     const [one] = await db.select({ approved: videoScreens.approvedGenerationId }).from(videoScreens).where(eq(videoScreens.id, row.screenId)).limit(1);
@@ -190,9 +191,10 @@ export async function applyChanges(projectId: number): Promise<ApplyResult> {
       if (spoken.stopped.length) throw new CutError(spoken.stopped.join(' '), 409, 'dialogue');
       if (!spoken.ready) return remember([]);
     }
-    // Retrying a first video that failed: it still waits for its B-roll. Once there is a video, an edit never waits for suggestions.
-    const [made] = await tx.select({ id: videoCompilations.id }).from(videoCompilations).where(and(eq(videoCompilations.videoProjectId, projectId), eq(videoCompilations.status, 'completed'))).limit(1);
-    if (!made && await brollStillComing(tx, projectId)) return remember([]);
+    // Everything already asked for is in the video: takes being made to replace a scene's, and character B-roll on its way.
+    const [take] = await tx.select({ id: videoGenerations.id }).from(videoGenerations).innerJoin(videoScreens, eq(videoScreens.id, videoGenerations.videoScreenId))
+      .where(and(eq(videoScreens.videoProjectId, projectId), sql`${videoGenerations.params}->>'adopt' = 'pending'`)).limit(1);
+    if (take || await brollStillComing(tx, projectId)) return remember([]);
     try { return await done(await insertCut(tx, projectId, sel, 'revision')); }
     catch (err) {
       // Both of these resolve by themselves. (insertCut refuses before writing anything, except for B-roll, which is checked first below.)

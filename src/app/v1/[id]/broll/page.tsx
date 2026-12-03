@@ -29,14 +29,14 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
   const updating = !!v1.progress?.tasks.some((t) => t.row === 'video' && (t.state === 'queued' || t.state === 'generating'));
   const changes: Change[] = [
     ...held.map((h) => ({ key: `r${h.screenId}`, heading: `Scene ${h.sceneNumber} · Regenerate`, detail: `${h.durationSeconds} seconds, prompt version ${h.promptVersion}`, paid: true })),
-    ...state.scenes.filter((s) => s.pendingInVideo).map((s) => ({ key: `t${s.id}`, heading: `Scene ${s.number} · Take`, detail: 'A different take is chosen than the one in your video.' })),
+    ...(updating ? [] : state.scenes.filter((s) => s.pendingInVideo)).map((s) => ({ key: `t${s.id}`, heading: `Scene ${s.number} · Take`, detail: 'A different take is chosen than the one in your video.' })),
     ...edits.map((e, i) => ({ key: `b${i}`, heading: `Scene ${e.scene} · B-roll`, detail: e.text })),
   ];
   if (!changes.length && !updating && (latest?.stale || state.latest?.brollChanged)) changes.push({ key: 'stale', heading: 'Video', detail: 'The B-roll on the timeline is not in your video yet.' });
   const approve = () => void v1.run(async () => {
     if (held.length) { await api.approvePending(id, held); setHeld([]); }
     await api.applyChanges(id);
-  }).then((ok) => { if (ok) { remember([]); router.push(`/v1/${id}/review`); } });
+  }, true).then((ok) => { if (ok) { remember([]); router.push(`/v1/${id}/review`); } });
 
   const total = comp?.totalMs || segs.reduce((n, s) => n + s.durationMs, 0) || 1;
   const o = seg?.overlay;
@@ -55,7 +55,7 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
         {updating && <span style={{ display: 'flex', alignItems: 'center', gap: 8, height: 36, padding: '0 14px', border: '1px solid #E2E2DD', borderRadius: 999, background: '#fff', font: '500 13px/1 Satoshi', color: '#52525B' }}><span style={{ width: 8, height: 8, borderRadius: '50%', background: '#5B3DF5' }} />Updating the video in the background</span>}
         <button className="secondary" onClick={() => router.push(`/v1/${id}/scenes`)} style={{ height: 44, padding: '0 18px', borderRadius: 12, font: '500 15px/1 Satoshi' }}>Back to scenes</button>
         <ChangesMenu changes={changes} empty="Nothing queued yet. Select a segment on the timeline to add, replace or remove B-rolls." />
-        <button className="primary" disabled={v1.busy || !changes.length} onClick={() => setConfirm(true)} style={{ height: 44, padding: '0 22px', borderRadius: 12, font: '500 15px/1 Satoshi' }}>Apply changes</button>
+        <button className="primary" disabled={v1.busy} onClick={() => { if (changes.length) setConfirm(true); else router.push(`/v1/${id}/review`); }} style={{ height: 44, padding: '0 22px', borderRadius: 12, font: '500 15px/1 Satoshi' }}>{changes.length ? 'Apply changes' : 'See final video'}</button>
       </div>
       {!comp ? <p role={error ? 'alert' : undefined} style={{ textAlign: 'center', marginTop: 80, color: error ? '#B42318' : '#71717A' }}>{error || 'Loading…'}</p> : (
         <div style={{ width: 1160, margin: '18px auto 20px', display: 'flex', gap: 36, alignItems: 'center' }}>

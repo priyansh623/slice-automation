@@ -165,7 +165,7 @@ export async function onTakeFailed(generationId: number): Promise<{ retried: boo
     .from(videoGenerations).innerJoin(videoScreens, eq(videoScreens.id, videoGenerations.videoScreenId)).innerJoin(videoProjects, eq(videoProjects.id, videoScreens.videoProjectId))
     .where(eq(videoGenerations.id, generationId)).limit(1);
   if (!row || row.workflow !== 'v1' || row.g.status !== 'failed') return { retried: false, reason: 'not_applicable' };
-  const params = (row.g.params ?? {}) as { attempt?: number; durationSeconds?: number; retriedAs?: number };
+  const params = (row.g.params ?? {}) as { attempt?: number; durationSeconds?: number; retriedAs?: number; adopt?: string; adoptOver?: number | null };
   if (params.retriedAs) return { retried: false, reason: 'already_retried' };
   const message = row.g.errorMessage ?? '';
   if (isInputProblem(message)) {
@@ -183,7 +183,7 @@ export async function onTakeFailed(generationId: number): Promise<{ retried: boo
     if ((fresh.params as { retriedAs?: number } | null)?.retriedAs) return { retried: false, reason: 'already_retried' };
     const q = await queueSceneGeneration({ screenId: fresh.videoScreenId, promptVersionId: fresh.promptVersionId, durationSeconds: params.durationSeconds ?? fresh.durationSeconds ?? undefined, origin: 'auto_retry', dedupe: false }, tx as never);
     const [next] = await tx.select({ params: videoGenerations.params }).from(videoGenerations).where(eq(videoGenerations.id, q.generationId));
-    await tx.update(videoGenerations).set({ params: { ...(next.params as object), attempt: attempt + 1 }, batchId: fresh.batchId }).where(eq(videoGenerations.id, q.generationId));
+    await tx.update(videoGenerations).set({ params: { ...(next.params as object), attempt: attempt + 1, ...(params.adopt ? { adopt: 'pending', adoptOver: params.adoptOver ?? null } : {}) }, batchId: fresh.batchId }).where(eq(videoGenerations.id, q.generationId));
     await tx.update(videoGenerations).set({ params: { ...(fresh.params as object | null), retriedAs: q.generationId } }).where(eq(videoGenerations.id, generationId));
     return { retried: true, generationId: q.generationId };
   });

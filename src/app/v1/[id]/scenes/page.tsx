@@ -59,7 +59,8 @@ function MakeChanges({ id, v1, state }: { id: string; v1: V1; state: V1State }) 
   };
   const total = state.scenes.reduce((n, s) => n + (s.playSeconds ?? 0), 0);
   const apply = () => { if (changes.length) setDialog('apply'); else router.push(`/v1/${id}/broll`); };
-  const approve = () => void v1.run(async () => { if (held.length) await api.approvePending(id, held); }).then((ok) => { if (ok) router.push(`/v1/${id}/broll`); else void loadHeld(); });
+  // The new takes and the updated video are made in the background; the person carries on with B-roll.
+  const approve = () => void v1.run(async () => { if (held.length) { await api.approvePending(id, held); setHeld([]); } await api.applyChanges(id); }, true).then((ok) => { if (ok) router.push(`/v1/${id}/broll`); else void loadHeld(); });
 
   if (!scene) return <Loading v1={v1} />;
   return (

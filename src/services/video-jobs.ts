@@ -389,6 +389,11 @@ export async function retryUnknownGeneration(generationId: number, confirmDuplic
   // A clean 'failed' status means the provider definitively rejected it, so no confirmation needed.
   if (g.status === 'submit_unknown' && !confirmDuplicate) throw new QueueError('We could not confirm whether the last request was accepted. Generating again could be charged twice: confirm to continue.', 409, 'outcome_unknown');
   const q = await queueSceneGeneration({ screenId: g.videoScreenId, promptVersionId: g.promptVersionId, durationSeconds: (g.params as { durationSeconds?: number } | null)?.durationSeconds ?? g.durationSeconds ?? undefined, priority: 10, origin: 'retry', dedupe: true, ignoreIds: [g.id] });
+  const asked = g.params as { adopt?: string; adoptOver?: number | null } | null;
+  if (asked?.adopt) {
+    const [next] = await db.select({ params: videoGenerations.params }).from(videoGenerations).where(eq(videoGenerations.id, q.generationId));
+    await db.update(videoGenerations).set({ params: { ...(next.params as object), adopt: 'pending', adoptOver: asked.adoptOver ?? null } }).where(eq(videoGenerations.id, q.generationId));
+  }
   return { generationId: q.generationId };
 }
 
