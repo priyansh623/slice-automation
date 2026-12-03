@@ -190,6 +190,9 @@ export async function applyChanges(projectId: number): Promise<ApplyResult> {
       if (spoken.stopped.length) throw new CutError(spoken.stopped.join(' '), 409, 'dialogue');
       if (!spoken.ready) return remember([]);
     }
+    // Retrying a first video that failed: it still waits for its B-roll. Once there is a video, an edit never waits for suggestions.
+    const [made] = await tx.select({ id: videoCompilations.id }).from(videoCompilations).where(and(eq(videoCompilations.videoProjectId, projectId), eq(videoCompilations.status, 'completed'))).limit(1);
+    if (!made && await brollStillComing(tx, projectId)) return remember([]);
     try { return await done(await insertCut(tx, projectId, sel, 'revision')); }
     catch (err) {
       // Both of these resolve by themselves. (insertCut refuses before writing anything, except for B-roll, which is checked first below.)
@@ -288,4 +291,5 @@ export async function v1Sweep(): Promise<void> {
   const projects = await db.select({ id: videoProjects.id }).from(videoProjects)
     .where(and(eq(videoProjects.workflow, 'v1'), gt(videoProjects.productionStartedAt, 0), isNull(videoProjects.autoCompileQueuedAt), or(isNull(videoProjects.archivedAt), gt(videoProjects.archivedAt, 0))));
   for (const p of projects) await maybeFirstCut(p.id);
+  await applySweep();
 }

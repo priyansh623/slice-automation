@@ -6,9 +6,9 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { brollClips, brollRecommendations, characterBrollItems, characterBrollTakes, screenPromptVersions, studioAssets, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
+import { brollClips, brollRecommendations, characterBrollItems, characterBrollTakes, screenPromptVersions, studioAssets, videoCompilations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { activeBrollLibraryCondition } from '@/lib/broll-visibility';
 import { getBrollRecommender, type BrollRecommendation } from '@/lib/broll-v1/skill';
 import { getIdentityReplacer, type IdentityReplacer } from '@/lib/broll-v1/identity';
@@ -235,8 +235,9 @@ async function settleRecommendations(): Promise<void> {
     const takes = await db.select().from(characterBrollTakes).where(eq(characterBrollTakes.recommendationId, rec.id)).orderBy(asc(characterBrollTakes.takeNumber));
     const done = takes.find((t) => t.status === 'completed');
     // Made automatically but finished after the first cut had to go without it: it stays an option, and is not slipped into the timeline.
-    const [project] = await db.select({ cut: videoProjects.autoCompileQueuedAt }).from(videoProjects).where(eq(videoProjects.id, rec.videoProjectId)).limit(1);
-    if (done && project?.cut && (rec.details as { auto?: boolean } | null)?.auto) {
+    // A first cut that failed is not a video: the retry should have this in it.
+    const [cut] = await db.select({ id: videoCompilations.id }).from(videoCompilations).where(and(eq(videoCompilations.videoProjectId, rec.videoProjectId), ne(videoCompilations.status, 'failed'))).limit(1);
+    if (done && cut && (rec.details as { auto?: boolean } | null)?.auto) {
       await db.update(brollRecommendations).set({ status: 'ready', note: 'Finished after the first video was made.', updatedAt: Date.now() }).where(eq(brollRecommendations.id, rec.id));
     } else if (done && !rec.selectedTakeId) {
       const [item] = await db.select({ by: characterBrollItems.createdBy }).from(characterBrollItems).where(eq(characterBrollItems.id, rec.characterItemId!)).limit(1);

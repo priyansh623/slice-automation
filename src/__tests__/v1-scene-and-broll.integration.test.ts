@@ -171,6 +171,24 @@ describe('B-roll', () => {
     } finally { setBrollRecommender(null); setIdentityReplacer(null); }
   });
 
+  it('a character video finished after the first cut FAILED goes on the timeline; after a real cut it stays an option', async () => {
+    for (const [cutStatus, expected] of [['failed', 'placed'], ['completed', 'ready']] as const) {
+      const { p } = await project();
+      const assetId = await reference();
+      setBrollRecommender({ recommend: async () => [{ sceneNumber: 2, kind: 'character', assetId, startMs: 0, durationMs: 3000, details: { source: 'skill' } }] });
+      setIdentityReplacer(deps().replacer);
+      try {
+        await recommendBroll(p.id, USER);
+        await db.update(schema.videoProjects).set({ autoCompileQueuedAt: Date.now() }).where(eq(schema.videoProjects.id, p.id));
+        await db.insert(schema.videoCompilations).values({ videoProjectId: p.id, status: cutStatus, kind: 'first_cut', createdAt: Date.now(), updatedAt: Date.now() } as never);
+        fs.writeFileSync(path.join(tmp, 'v'), 'v');
+        for (let i = 0; i < 3; i++) { await db.update(schema.characterBrollTakes).set({ nextPollAt: 0 }); await runCharacterTakePass(deps()); fs.writeFileSync(path.join(tmp, 'v'), 'v'); }
+        const [rec] = await db.select().from(schema.brollRecommendations).where(eq(schema.brollRecommendations.videoProjectId, p.id));
+        expect([cutStatus, rec.status]).toEqual([cutStatus, expected]);
+      } finally { setBrollRecommender(null); setIdentityReplacer(null); }
+    }
+  });
+
   it('the finished character video is part of the first cut', async () => {
     const { p } = await project();
     const assetId = await reference();
