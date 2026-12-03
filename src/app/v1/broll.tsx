@@ -94,7 +94,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [libraryCategories, setLibraryCategories] = useState<LibraryCategory[]>([]);
   const [pack, setPack] = useState<number | null>(null);
   const [packs, setPacks] = useState<Array<{ id: number; name: string; count: number }>>([]);
-  const [count, setCount] = useState(3);
+  const [count, setCount] = useState(1);
   const [scenesPicked, setScenesPicked] = useState<number[]>([]);
   const [takeUrls, setTakeUrls] = useState<Record<number, string>>({});
   const [chosen, setChosen] = useState<{ clip: LibraryClip } | { takeId: number; url: string } | { reference: Reference } | null>(null);

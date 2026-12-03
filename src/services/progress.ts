@@ -2,7 +2,7 @@
  * One read for the progress screen: every task of a V1 project with its state, attempt and error, grouped into five rows. States are stages, never
  * percentages. `active` says whether anything is still moving, so a screen can stop asking.
  */
-import { and, desc, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm';
 import { db } from '@/db';
 import { notifications, brollRecommendations, characterBrollTakes, promptGenerationTasks, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { autoEditEnabled } from '@/services/auto-edit-gate';
@@ -21,7 +21,7 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
   const [project] = await db.select({ workflow: videoProjects.workflow, applyRequestedAt: videoProjects.applyRequestedAt, productionStartedAt: videoProjects.productionStartedAt, autoCompileQueuedAt: videoProjects.autoCompileQueuedAt }).from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   if (project?.workflow !== 'v1') return { active: false, tasks };
 
-  const jobs = await db.select().from(promptGenerationTasks).where(eq(promptGenerationTasks.videoProjectId, projectId)).orderBy(desc(promptGenerationTasks.id));
+  const jobs = await db.select().from(promptGenerationTasks).where(and(eq(promptGenerationTasks.videoProjectId, projectId), ne(promptGenerationTasks.taskType, 'prepare_remaining'))).orderBy(desc(promptGenerationTasks.id));   // planning ahead is never waited for
   const seen = new Set<string>();
   for (const j of jobs) {                                   // only the newest of each kind: an earlier failed run that was retried is not a failure now
     const key = `${j.taskType}:${j.videoScreenId ?? ''}`;

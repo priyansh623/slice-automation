@@ -12,7 +12,8 @@ describe('database connection options', () => {
 describe('which database connection a process uses', () => {
   const env = { DATABASE_URL: 'postgres://u:p@h:6543/db', DATABASE_DIRECT_URL: 'postgres://u:p@h:5432/db' };
   it('gives the worker the session connection and everything else the pooled one', () => {
-    expect(databaseTarget(env, '/opt/render/project/src/src/worker/index.ts')).toEqual({ url: env.DATABASE_DIRECT_URL, max: 8 });
+    expect(databaseTarget(env, '/opt/render/project/src/src/worker/index.ts')).toEqual({ url: env.DATABASE_DIRECT_URL, max: 6 });
+    expect(databaseTarget({ ...env, WORKER_PART: 'build' }, '/opt/render/project/src/src/worker/index.ts').max).toBe(3);
     expect(databaseTarget(env, '/var/task/server.js')).toEqual({ url: env.DATABASE_URL });
     expect(databaseTarget({ DATABASE_URL: env.DATABASE_URL }, '/x/src/worker/index.ts')).toEqual({ url: env.DATABASE_URL });
   });

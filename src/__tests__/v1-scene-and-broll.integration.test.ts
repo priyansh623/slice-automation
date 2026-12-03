@@ -14,7 +14,7 @@ vi.mock('@/db', () => ({ db: new Proxy({}, { get(_t, prop) { const real = holder
 vi.mock('@/services/anthropic', () => ({ callClaude: async (_p: number, message: string) => { holder.calls.push(message); return holder.answers.shift() ?? 'A prompt.'; }, encodeImageFromStorage: async () => ({}), loadConversation: async () => [], saveConversation: async () => {} }));
 vi.mock('@/lib/object-store', () => ({ getStorage: () => ({ put: async () => undefined, download: async () => Buffer.from('x'), signedReadUrl: async () => 'u' }) }));
 
-import { parsePlan, planRemaining, queueScene1, runScene1Candidates, scene1Durations, onTakeFailed, MAX_TAKE_ATTEMPTS } from '@/services/scene-production';
+import { parsePlan, planRemaining, prepareRemaining, queueScene1, runScene1Candidates, scene1Durations, onTakeFailed, MAX_TAKE_ATTEMPTS } from '@/services/scene-production';
 import { approveScene, startProductionOnce } from '@/services/production-pipeline';
 import { setBrollRecommender } from '@/lib/broll-v1/skill';
 import { setIdentityReplacer } from '@/lib/broll-v1/identity';
@@ -67,6 +67,53 @@ describe('scene production', () => {
     expect(holder.calls).toHaveLength(1);
     const all = (await db.select().from(schema.videoScreens).orderBy(schema.videoScreens.position));
     expect(all.map((s) => s.dialogue)).toEqual(['One two three.', 'Four five six.', 'Seven eight', 'nine.']);
+  });
+  const analysed = (id: number) => db.update(schema.videoProjects).set({ analysis: { version: 1, scenes: ['One two three.', 'Four five six.', 'Seven eight nine.'].map((dialogue, i) => ({ screenNumber: i + 1, dialogue, durationSeconds: 6 })), possibleTypos: [] } }).where(eq(schema.videoProjects.id, id));
+  const sceneRows = async (id: number) => (await db.select().from(schema.videoScreens).where(eq(schema.videoScreens.videoProjectId, id)).orderBy(schema.videoScreens.position)).filter((s) => s.screenNumber > 0).map((s) => [s.dialogue, s.durationSeconds]);
+
+  it('plans and chooses B-roll while Scene 1 is reviewed, changing nothing, and uses both at approval without asking again', async () => {
+    const { p, screens } = await project();
+    await analysed(p.id);
+    let asked = 0;
+    setBrollRecommender({ recommend: async () => { asked++; return []; } });
+    try {
+      await runScene1Candidates(p.id);
+      const before = await sceneRows(p.id);
+      holder.calls = []; holder.answers = [plan([['Four five six. Seven', 4], ['eight nine.', 8]])];
+      expect(await prepareRemaining(p.id)).toEqual({ prepared: true });
+      expect([await sceneRows(p.id), (await gens()).length, asked, holder.calls.length]).toEqual([before, 3, 1, 1]);
+      await approveScene1(p, screens[0].id);
+      expect(await planRemaining(p.id)).toEqual({ scenes: 2, queued: 2 });
+      await recommendBroll(p.id, USER);
+      expect([holder.calls.length, asked]).toEqual([1, 1]);
+      expect(await sceneRows(p.id)).toEqual([['One two three.', 6], ['Four five six. Seven', 4], ['eight nine.', 8]]);
+    } finally { setBrollRecommender(null); }
+  });
+  it('an approval while the plan is still being written waits for it instead of paying twice', async () => {
+    const { p, screens } = await project();
+    await runScene1Candidates(p.id);
+    holder.calls = []; holder.answers = [plan([['Four five six.', 4], ['Seven eight nine.', 4]])];
+    const ahead = prepareRemaining(p.id);
+    while (!holder.calls.length) await new Promise((r) => setTimeout(r, 1));
+    await approveScene1(p, screens[0].id);
+    expect(await planRemaining(p.id)).toEqual({ scenes: 2, queued: 2 });
+    await ahead;
+    expect(holder.calls).toHaveLength(1);
+  });
+  it('an edited breakdown is planned again and kept: words, split and chosen length, Scene 1 included', async () => {
+    const { p, screens } = await project();
+    await analysed(p.id);
+    await runScene1Candidates(p.id);
+    holder.calls = []; holder.answers = [plan([['Four five six.', 4], ['Seven eight nine.', 4]])];
+    await prepareRemaining(p.id);
+    await db.update(schema.videoScreens).set({ dialogue: 'One two.' }).where(eq(schema.videoScreens.id, screens[0].id));
+    await db.update(schema.videoScreens).set({ dialogue: 'Four five ten.' }).where(eq(schema.videoScreens.id, screens[1].id));
+    await db.update(schema.videoScreens).set({ durationSeconds: 9 }).where(eq(schema.videoScreens.id, screens[2].id));
+    await approveScene1(p, screens[0].id);
+    holder.answers = [plan([['Four five ten.', 4], ['Seven eight nine.', 4]])];
+    await planRemaining(p.id);
+    expect(holder.calls).toHaveLength(2);
+    expect(await sceneRows(p.id)).toEqual([['One two.', 6], ['Four five ten.', 4], ['Seven eight nine.', 9]]);
   });
   it('refuses a plan that drops words or uses a length the skill does not have, changing nothing', async () => {
     expect(() => parsePlan(plan([['Four five six.', 6]]), SCRIPT, 'One two three.')).toThrow('word for word');
@@ -245,12 +292,12 @@ describe('B-roll', () => {
     expect((await db.select().from(schema.brollRecommendations)).filter((r) => r.videoProjectId === p.id && r.overlayId)).toHaveLength(1);
     await db.delete(schema.characterBrollTakes);
   });
-  it('makes three character takes once; places the first; another choice replaces it only when selected; more can be asked for', async () => {
+  it('makes the takes asked for once; places the first; another choice replaces it only when selected; more can be asked for', async () => {
     jobs.length = 0;
     const { p } = await project();
     const asset = await reference();
     const rec = { sceneNumber: 2, kind: 'character' as const, assetId: asset, startMs: 0, durationMs: 4000 };
-    const a = await applyRecommendation(p.id, USER, rec);
+    const a = await applyRecommendation(p.id, USER, rec, 3);
     expect((await applyRecommendation(p.id, USER, rec)).status).toBe('duplicate');
     await runCharacterTakePass(deps()); await runCharacterTakePass({ ...deps(), now: () => Date.now() + 120_000 });
     const takes = await db.select().from(schema.characterBrollTakes).orderBy(schema.characterBrollTakes.takeNumber);
@@ -262,9 +309,9 @@ describe('B-roll', () => {
     expect(first).toBe(takes[0].id);
     expect(await selectCharacterTake(p.id, USER, takes[2].id)).toMatchObject({ changed: true });
     expect(await overlays()).toHaveLength(1);
-    expect(await moreTakes(p.id, a.recommendationId!)).toEqual({ added: 3 });
+    expect(await moreTakes(p.id, a.recommendationId!)).toEqual({ added: 1 });
     expect(await moreTakes(p.id, a.recommendationId!)).toEqual({ added: 0 });
-    expect(await db.select().from(schema.characterBrollTakes)).toHaveLength(6);
+    expect(await db.select().from(schema.characterBrollTakes)).toHaveLength(4);
   });
   it('with no identity provider nothing is sent; a failing one gives up after three tries and reports it', async () => {
     jobs.length = 0;

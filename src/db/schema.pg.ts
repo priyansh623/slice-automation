@@ -797,6 +797,15 @@ export const serviceStatus = pgTable('service_status', {
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
 
+/** Model calls made before they are needed (services/prepared-work.ts). */
+export const preparedWork = pgTable('prepared_work', {
+  videoProjectId: integer('video_project_id').notNull().references(() => videoProjects.id, { onDelete: 'cascade' }),
+  kind: text('kind').notNull(),
+  basis: text('basis').notNull(),
+  result: jsonb('result').notNull(),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+}, (t) => [primaryKey({ columns: [t.videoProjectId, t.kind] })]);
+
 export const claudeUsage = pgTable('claude_usage', {
   id: serial('id').primaryKey(),
   videoProjectId: integer('video_project_id'),

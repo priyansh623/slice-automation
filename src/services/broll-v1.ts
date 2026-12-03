@@ -1,6 +1,6 @@
 /**
  * V1 B-roll. Generic B-roll comes only from the existing library: a named clip that is not there leaves the place empty, never a substitute.
- * Character B-roll uses an existing reference image as its template, the project's character image as the identity, and Omni for three video takes.
+ * Character B-roll uses an existing reference image as its template, the project's character image as the identity, and Omni for the video.
  * It is optional: a failure is reported and never holds back the video.
  */
 import * as fs from 'node:fs';
@@ -10,7 +10,7 @@ import { and, asc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollClips, brollRecommendations, characterBrollItems, characterBrollTakes, screenPromptVersions, studioAssets, videoCompilations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { activeBrollLibraryCondition } from '@/lib/broll-visibility';
-import { getBrollRecommender, type BrollRecommendation } from '@/lib/broll-v1/skill';
+import { getBrollRecommender, type BrollRecommendation, type BrollSkillInput } from '@/lib/broll-v1/skill';
 import { getIdentityReplacer, type IdentityReplacer } from '@/lib/broll-v1/identity';
 import { getStorage } from '@/lib/object-store';
 import { isDeletedProject } from '@/lib/project-deletion';
@@ -21,8 +21,10 @@ import { flowModel } from '@/providers/useapi/models';
 import type { VideoGenerationProvider } from '@/providers/useapi/interface';
 import { SubmissionOutcomeUnknownError, RateLimitError } from '@/providers/useapi/errors';
 import { notify } from '@/services/first-cut';
+import { prepare, usePrepared } from '@/services/prepared-work';
 
-export const CHARACTER_TAKES = 3;
+/** Videos made for one place unless a person asks for more. */
+export const CHARACTER_TAKES = 1;
 /** The most videos one request for one scene image may ask for (every one is paid). */
 export const MAX_CHARACTER_TAKES = 10;
 export const MAX_BROLL_ATTEMPTS = 3;
@@ -73,6 +75,19 @@ export async function applyRecommendation(projectId: number, userId: string, r: 
   return set('generating', null, { characterItemId: item.id });
 }
 
+type SkillScenes = BrollSkillInput['scenes'];
+const skillInput = (project: typeof videoProjects.$inferSelect, scenes: SkillScenes): BrollSkillInput => ({
+  script: scenes.map((s) => s.dialogue).join(' '), character: project.creatorDescription ?? undefined, characterImagePath: project.baseImagePath, scenes,
+});
+
+/** Asks the skill before its answer is needed. Nothing is placed or generated. */
+export async function prepareBroll(project: typeof videoProjects.$inferSelect, scenes: SkillScenes): Promise<void> {
+  const skill = getBrollRecommender();
+  if (!skill) return;
+  const input = skillInput(project, scenes);
+  await prepare(project.id, 'broll', input, () => skill.recommend(input));
+}
+
 /** Asks the registered skill and applies its answer. With no skill registered, nothing is recommended. */
 export async function recommendBroll(projectId: number, userId: string): Promise<{ applied: number; skill: boolean }> {
   const skill = getBrollRecommender();
@@ -87,7 +102,8 @@ export async function recommendBroll(projectId: number, userId: string): Promise
   // Each scene's newest prompt: setting, expression and action as they were written for the video.
   const prompts = scenes.length ? await db.select().from(screenPromptVersions).where(inArray(screenPromptVersions.videoScreenId, scenes.map((s) => s.id))).orderBy(asc(screenPromptVersions.version)) : [];
   const context = new Map(prompts.map((v) => [v.videoScreenId, v.promptText]));
-  const list = await skill.recommend({ script: project.approvedScript ?? project.originalScript, character: project.creatorDescription ?? undefined, characterImagePath: project.baseImagePath, scenes: scenes.map((s) => ({ sceneNumber: s.screenNumber, dialogue: s.dialogue, durationMs: (s.durationSeconds ?? 0) * 1000, context: context.get(s.id) })) });
+  const input = skillInput(project, scenes.map((s) => ({ sceneNumber: s.screenNumber, dialogue: s.dialogue, durationMs: (s.durationSeconds ?? 0) * 1000, context: context.get(s.id) })));
+  const list = await usePrepared(projectId, 'broll', input, () => skill.recommend(input));
   // Auto-apply every recommendation — generic and character alike — so the first cut needs no manual step.
   const hasIdentity = !!getIdentityReplacer();
   let applied = 0;
@@ -99,7 +115,7 @@ export async function recommendBroll(projectId: number, userId: string): Promise
   return { applied, skill: true };
 }
 
-/** Three more takes, when none of the earlier ones will do. Earlier takes are kept. */
+/** Another take, when none of the earlier ones will do. Earlier takes are kept. */
 export async function moreTakes(projectId: number, recommendationId: number): Promise<{ added: number }> {
   return db.transaction(async (tx) => {
     const [rec] = await tx.select().from(brollRecommendations).where(and(eq(brollRecommendations.id, recommendationId), eq(brollRecommendations.videoProjectId, projectId))).for('update');

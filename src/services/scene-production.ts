@@ -15,7 +15,9 @@ import { isDeletedProject } from '@/lib/project-deletion';
 import { callClaude, encodeImageFromStorage } from '@/services/anthropic';
 import { queueCandidateBatch, queueSceneGeneration } from '@/services/video-jobs';
 import { generateScreen1Prompt } from '@/services/video-workflow';
+import { prepareBroll } from '@/services/broll-v1';
 import { notify } from '@/services/first-cut';
+import { prepare, usePrepared } from '@/services/prepared-work';
 
 /** The clip lengths the UGC skill works with. */
 export const SKILL_DURATIONS = [4, 6, 8, 10] as const;
@@ -61,6 +63,8 @@ export async function startScene1AfterAnalysis(projectId: number): Promise<boole
   return queueScene1(projectId);
 }
 export const queueRemainingPlan = (projectId: number): Promise<boolean> => queueTask(projectId, null, 'plan_remaining');
+/** Planning ahead while Scene 1 is being reviewed. */
+export const queuePreparation = (projectId: number): Promise<boolean> => queueTask(projectId, null, 'prepare_remaining');
 /** Choosing B-roll (a model call) is a recorded task like the others: it survives a restart, can be retried, and the video waits for it. */
 export const queueBrollChoice = (projectId: number): Promise<boolean> => queueTask(projectId, null, 'recommend_broll');
 
@@ -97,13 +101,76 @@ export function parsePlan(answer: string, script: string, scene1Dialogue: string
   return scenes;
 }
 
+type Project = typeof videoProjects.$inferSelect;
+type Screen = typeof videoScreens.$inferSelect;
+
+/** The remaining scenes as the person left them, when they changed the breakdown; null when it is still the one made from the script. */
+function editedScenes(project: Project, screens: Screen[]): Array<{ dialogue: string; durationSeconds: number | null }> | null {
+  const made = (project.analysis as { scenes?: Array<{ dialogue: string; durationSeconds: number | null }> } | null)?.scenes;
+  if (!made?.length) return null;
+  const same = made.length === screens.length && screens.every((s, i) => s.dialogue.trim() === made[i].dialogue.trim() && (i === 0 || s.durationSeconds === made[i].durationSeconds));
+  if (same) return null;
+  // A length the person picked is kept. One that only came with the original line is measured again for the line as it is now.
+  return screens.slice(1).map((s, i) => {
+    const before = made.find((m) => m.dialogue.trim() === s.dialogue.trim()) ?? made[i + 1];
+    return { dialogue: s.dialogue.trim(), durationSeconds: s.durationSeconds !== (before?.durationSeconds ?? null) ? s.durationSeconds : null };
+  });
+}
+
+/** The request that plans the remaining scenes, and the call that makes it. `asked` holds everything the answer depends on. */
+async function scenePlan(project: Project, screens: Screen[], scene1Prompt: string) {
+  const [first] = screens;
+  const skill = await loadSkill(project.skillVersion);
+  const edited = editedScenes(project, screens);
+  const script = edited ? screens.map((s) => s.dialogue.trim()).join(' ') : project.approvedScript ?? project.originalScript;
+  const fixed = edited?.map((s) => ({ ...s, durationSeconds: s.durationSeconds ?? (skill.managed ? skill.seconds(s.dialogue) : null) }));
+  const message =
+    `Using the UGC skill, re-read the whole script now that Scene 1 is approved, and plan every remaining scene in one answer.\n` +
+    `Scene 1 is fixed: do not repeat or change it. Preserve the dialogue word for word and cover the rest of the script completely.\n` +
+    `For each remaining scene give its dialogue, its duration (${skill.managed ? '3 to 15 seconds, by the character-count guide; prefer fewer, longer scenes' : '4, 6, 8 or 10 seconds, chosen as the skill says'}) and the full Google Flow prompt, self-contained.\n` +
+    (fixed ? `The split of the remaining scenes is final. Return exactly these scenes, in this order, with this dialogue, and with the duration where one is given:\n${JSON.stringify(fixed)}\n` : '') +
+    `Reply with JSON only: {"scenes":[{"dialogue":"...","durationSeconds":6,"prompt":"..."}]}\n\n` +
+    `Full script:\n${script}\n\nScene 1 dialogue (approved):\n${first.dialogue}\n\nScene 1 prompt (approved):\n${scene1Prompt}` +
+    (project.creatorDescription ? `\n\nCreator's character notes: ${project.creatorDescription}` : '');
+  const ask = async (): Promise<PlannedScene[]> => {
+    if (fixed && !fixed.length) return [];
+    const image = await encodeImageFromStorage(project.baseImagePath, process.env.SUPABASE_BUCKET_UPLOADS || 'uploads');
+    const answer = await callClaude(project.id, message, skill.text, { fresh: true, image, maxTokens: 32_000 });
+    const plan = parsePlan(answer, script, first.dialogue, skill.managed ? skill.seconds : undefined);
+    if (!fixed) return plan;
+    if (plan.length !== fixed.length || plan.some((s, i) => words(s.dialogue) !== words(fixed[i].dialogue))) throw new Error('The scene plan does not keep the edited scenes.');
+    return plan.map((s, i) => ({ ...s, dialogue: fixed[i].dialogue, durationSeconds: fixed[i].durationSeconds ?? s.durationSeconds }));
+  };
+  return { asked: [message, skill.text, project.baseImagePath], ask };
+}
+
+/**
+ * While a person reviews Scene 1: plans the remaining scenes and chooses B-roll for them, changing nothing. Every Scene 1 take has the same prompt, so it does
+ * not matter which one is approved. Only thinking is done here; nothing is generated before the approval.
+ */
+export async function prepareRemaining(projectId: number): Promise<{ prepared: boolean }> {
+  const [project] = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
+  const screens = await scenesOf(projectId);
+  const [first, ...rest] = screens;
+  if (!project || isDeletedProject(project) || !first || first.approvedGenerationId) return { prepared: false };
+  const [prompt] = await db.select({ text: screenPromptVersions.promptText }).from(screenPromptVersions).where(eq(screenPromptVersions.videoScreenId, first.id)).orderBy(desc(screenPromptVersions.version)).limit(1);
+  if (!prompt) return { prepared: false };
+  const { asked, ask } = await scenePlan(project, screens, prompt.text);
+  const plan = await prepare(projectId, 'plan', asked, ask);
+  let extra = Math.max(...screens.map((s) => s.screenNumber));
+  await prepareBroll(project, [
+    { sceneNumber: first.screenNumber, dialogue: first.dialogue, durationMs: (first.durationSeconds ?? 0) * 1000, context: prompt.text },
+    ...plan.map((s, i) => ({ sceneNumber: rest[i]?.screenNumber ?? ++extra, dialogue: s.dialogue, durationMs: s.durationSeconds * 1000, context: s.prompt })),
+  ]);
+  return { prepared: true };
+}
+
 export async function planRemaining(projectId: number): Promise<{ scenes: number; queued: number }> {
   const [project] = await db.select().from(videoProjects).where(eq(videoProjects.id, projectId)).limit(1);
   if (!project || isDeletedProject(project)) throw new Error('Project not found.');
   const screens = await scenesOf(projectId);
   const [first, ...rest] = screens;
   if (!first?.approvedGenerationId) throw new Error('Scene 1 has no approved take.');
-  const script = project.approvedScript ?? project.originalScript;
   const [approved] = await db.select({ prompt: screenPromptVersions.promptText }).from(videoGenerations).innerJoin(screenPromptVersions, eq(screenPromptVersions.id, videoGenerations.promptVersionId)).where(eq(videoGenerations.id, first.approvedGenerationId)).limit(1);
 
   const restIds = rest.map((s) => s.id);
@@ -111,17 +178,8 @@ export async function planRemaining(projectId: number): Promise<{ scenes: number
   const written = restIds.length ? await db.select({ id: screenPromptVersions.videoScreenId }).from(screenPromptVersions).where(inArray(screenPromptVersions.videoScreenId, restIds)) : [];
   // If a previous run already wrote the prompts (it was interrupted while queueing), finish the queueing without another model call.
   if (!(rest.length && written.length >= rest.length) && !started.length) {
-    const image = await encodeImageFromStorage(project.baseImagePath, process.env.SUPABASE_BUCKET_UPLOADS || 'uploads');
-    const skill = await loadSkill(project.skillVersion);
-    const answer = await callClaude(projectId,
-      `Using the UGC skill, re-read the whole script now that Scene 1 is approved, and plan every remaining scene in one answer.\n` +
-      `Scene 1 is fixed: do not repeat or change it. Preserve the dialogue word for word and cover the rest of the script completely.\n` +
-      `For each remaining scene give its dialogue, its duration (${skill.managed ? '3 to 15 seconds, by the character-count guide; prefer fewer, longer scenes' : '4, 6, 8 or 10 seconds, chosen as the skill says'}) and the full Google Flow prompt, self-contained.\n` +
-      `Reply with JSON only: {"scenes":[{"dialogue":"...","durationSeconds":6,"prompt":"..."}]}\n\n` +
-      `Full script:\n${script}\n\nScene 1 dialogue (approved):\n${first.dialogue}\n\nScene 1 prompt (approved):\n${approved?.prompt ?? ''}` +
-      (project.creatorDescription ? `\n\nCreator's character notes: ${project.creatorDescription}` : ''),
-      skill.text, { fresh: true, image, maxTokens: 32_000 });
-    const plan = parsePlan(answer, script, first.dialogue, skill.managed ? skill.seconds : undefined);
+    const { asked, ask } = await scenePlan(project, screens, approved?.prompt ?? '');
+    const plan = await usePrepared(projectId, 'plan', asked, ask);
     await db.transaction(async (tx) => {
       await tx.select({ id: videoProjects.id }).from(videoProjects).where(eq(videoProjects.id, projectId)).for('update');
       const now = Date.now();

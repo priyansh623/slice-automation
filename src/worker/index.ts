@@ -17,20 +17,21 @@ import {
   adminSettings,
   videoProjects,
 } from '../db/schema.pg';
-import { eq, lt, and } from 'drizzle-orm';
+import { eq, and } from 'drizzle-orm';
 import {
   extractAndStoreCreativeBrief,
   generateInitialScreenPrompt,
   queueSceneVideoOnce,
 } from '../services/video-workflow';
 import { runScriptAnalysis, runScriptReanalysis } from '../services/script-analysis';
-import { startScene1AfterAnalysis, runScene1Candidates, planRemaining, queueBrollChoice } from '../services/scene-production';
+import { startScene1AfterAnalysis, runScene1Candidates, planRemaining, prepareRemaining, queueBrollChoice, queuePreparation } from '../services/scene-production';
 import { defaultJobDeps, flowLimits, jobCounts, recoverVideoJobs, runVideoPass, type JobDeps } from '../services/video-jobs';
 import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits } from '../services/upscale-jobs';
 import { onUpscaleCompleted } from '../services/production-pipeline';
 import { v1Sweep } from '../services/first-cut';
 import { editSweep } from '../services/auto-edit';
 import { reportStatus } from './status';
+import { startHelper, stopHelpers, type HelperPart } from './helpers';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
 import { runCharacterTakePass, defaultBrollDeps } from '../services/broll-v1';
@@ -42,10 +43,9 @@ import { recommendBroll } from '../services/broll-v1';
 import { useapiProvider } from '../providers/useapi/provider';
 
 const POLL_INTERVAL_MS = 5_000;
-const PROMPT_TASK_LEASE_MS = 10 * 60 * 1000;   // 10 min — enough for a Claude call
 const HEARTBEAT_MS = 2 * 60 * 1000;              // renew lease every 2 min
 
-/** One worker process runs every loop. Size its machine for Whisper + FFmpeg together (8 GB). */
+/** The one worker. Video building and dialogue checking run in its helper processes. Size the machine for Whisper + FFmpeg together (8 GB). */
 export async function main(): Promise<void> {
   validateEnv();
   // During a deploy the old worker still holds the lock for a moment: wait for it rather than exit (an exit would leave no worker running).
@@ -72,18 +72,27 @@ export async function main(): Promise<void> {
   void runPromptLoop();
   void runVideoLoop();
   void runUpscaleLoop();
-  void runCompileLoop();
-  void runEditLoop();
+  startHelper('build', recoverStaleCompilations);
+  startHelper('check');
   void runBrollLoop();
   void guardedLoop('status', () => 60_000, reportStatus);
   await new Promise<void>(() => {});   // the loops run for the life of the process
 }
 
+/** A helper process: it ends with the main process, which holds the lock. */
+async function runPart(part: HelperPart): Promise<void> {
+  validateEnv();
+  process.on('disconnect', () => process.exit(0));
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => undefined);   // the main process decides when helpers end
+  if (part === 'build') await runCompileLoop();
+  else await Promise.all([runEditLoop(), runIngestLoop()]);
+}
+
 async function recoverStalePromptTasks(): Promise<void> {
   const now = Date.now();
-  // Prompt generation tasks claimed but not progressed past their lease go back to pending (a model call is safe to repeat; no provider job exists).
+  // This worker holds the lock, so a task still marked as running belonged to one that ended: it goes back in the queue (a model call is safe to repeat; no provider job exists).
   await db.update(promptGenerationTasks).set({ status: 'pending', claimedAt: null, updatedAt: now })
-    .where(and(eq(promptGenerationTasks.status, 'processing'), lt(promptGenerationTasks.claimedAt, now - PROMPT_TASK_LEASE_MS)));
+    .where(eq(promptGenerationTasks.status, 'processing'));
   // Video generations are NOT recovered here: they are never put back in the queue (that could submit a paid job twice). See recoverVideoJobs.
   console.log('[worker] Stale prompt task recovery complete.');
 }
@@ -100,7 +109,7 @@ const guardedLoop = async (name: string, everyMs: () => number, work: () => Prom
 };
 
 /** Prompt tasks (script breakdown, brief, scene prompts): model calls, a few at a time. */
-const runPromptLoop = () => guardedLoop('prompt', () => 2_000, () => processPromptTasks());
+const runPromptLoop = () => guardedLoop('prompt', () => 2_000, () => claimPromptTasks());
 /** Scene videos: submit, check and download run side by side within the provider limits (services/video-jobs.ts). Quiet passes sleep longer. */
 let videoBusy = false;
 const runVideoLoop = () => guardedLoop('video', () => (videoBusy ? 1_500 : POLL_INTERVAL_MS), async () => {
@@ -123,14 +132,21 @@ const runCompileLoop = () => guardedLoop('compile', () => POLL_INTERVAL_MS, asyn
   await processPendingCompilation();
 });
 
-/** Whisper-based dialogue checker. Runs alone so its ~400 MB model does not compete with FFmpeg or the video worker. */
-const runEditLoop = () => guardedLoop('edit', () => POLL_INTERVAL_MS * 6, async () => {
+/** Whisper-based dialogue checker. */
+const runEditLoop = () => guardedLoop('edit', () => POLL_INTERVAL_MS * 2, async () => {
   if (process.env.MOCK_USEAPI === 'true') return;
   await editSweep();
 });
 
+/** Library clips, prepared for the timeline. One after another while there are any. */
+let ingesting = false;
+const runIngestLoop = () => guardedLoop('library clips', () => (ingesting ? 500 : POLL_INTERVAL_MS), async () => {
+  ingesting = false;
+  if (process.env.MOCK_USEAPI !== 'true') ingesting = await processOverlayIngest();
+});
+
 /**
- * Library clips (prepared for the timeline) and Character B-roll videos (sent to the video model, polled, stored). They run on their own loop,
+ * Character B-roll videos (sent to the video model, polled, stored). They run on their own loop,
  * and each pass has a time limit, so one database call that never answers becomes a logged error and the next pass tries again.
  */
 async function runBrollLoop(): Promise<void> {
@@ -140,10 +156,9 @@ async function runBrollLoop(): Promise<void> {
     let reason = 'idle (nothing to do)';
     if (process.env.MOCK_USEAPI === 'true') { await sleep(POLL_INTERVAL_MS * 6); continue; }
     try {
-      const prepared = await withTimeout(processOverlayIngest(), 'preparing library clips', 120_000);
       const handled = await withTimeout(processCharacterClips(), 'the Character video pass', 120_000);
       await withTimeout(runCharacterTakePass(defaultBrollDeps(useapiProvider)), 'the Character take pass (Google Flow)', 600_000);
-      if (prepared || handled) reason = 'handled work';
+      if (handled) reason = 'handled work';
     } catch (err) {
       reason = `error: ${(err as Error).message}`;
       console.error('[worker] B-roll loop error (continuing):', (err as Error).message);
@@ -155,9 +170,17 @@ async function runBrollLoop(): Promise<void> {
   }
 }
 
-const PROMPT_CONCURRENCY = Math.max(1, parseInt(process.env.PROMPT_CONCURRENCY ?? '3', 10) || 3);
+const PROMPT_CONCURRENCY = Math.max(1, parseInt(process.env.PROMPT_CONCURRENCY ?? '6', 10) || 6);
+/** Slots planning ahead never takes, so it cannot hold up what someone is waiting for. */
+const isAhead = (type: string) => type === 'prepare_remaining';
+const AHEAD_LIMIT = Math.max(1, PROMPT_CONCURRENCY - 2);
+let promptsRunning = 0;
 
-export async function processPromptTasks(): Promise<void> {
+/** Starts what is waiting and finishes when it is done (tests). The worker's loop only starts it, so a long task never holds up the next. */
+export async function processPromptTasks(): Promise<void> { await Promise.all((await claimPromptTasks()) ?? []); }
+
+async function claimPromptTasks(): Promise<Array<Promise<void>> | undefined> {
+  if (promptsRunning >= PROMPT_CONCURRENCY) return;
   const allPending = await db
     .select()
     .from(promptGenerationTasks)
@@ -185,12 +208,14 @@ export async function processPromptTasks(): Promise<void> {
     i++;
   }
 
+  tasks.sort((a, b) => Number(isAhead(a.taskType)) - Number(isAhead(b.taskType)));
+
   // Prompt tasks run a few at a time (each is a model call), so "Generate all" writes the prompts of a whole project in parallel instead of one per tick.
   // A scene's prompt waits for the project's creative brief while one is being extracted.
   const isPrompt = (t: string) => t === 'generate_prompt' || t === 'generate_prompt_video';
   const runnable: typeof tasks = [];
   for (const task of tasks) {
-    if (runnable.length >= PROMPT_CONCURRENCY) break;
+    if (promptsRunning + runnable.length >= (isAhead(task.taskType) ? AHEAD_LIMIT : PROMPT_CONCURRENCY)) break;
     if (isPrompt(task.taskType)) {
       const blockedByExtract = await db
         .select()
@@ -205,7 +230,10 @@ export async function processPromptTasks(): Promise<void> {
       .where(and(eq(promptGenerationTasks.id, task.id), eq(promptGenerationTasks.status, 'pending'))).returning({ id: promptGenerationTasks.id });
     if (claimed.length) runnable.push(task);
   }
-  await Promise.all(runnable.map((task) => runPromptTask(task)));
+  return runnable.map((task) => {
+    promptsRunning++;
+    return runPromptTask(task).catch((err) => console.error(`[worker] prompt task ${task.id}:`, (err as Error).message)).finally(() => { promptsRunning--; });
+  });
 }
 
 async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): Promise<void> {
@@ -243,6 +271,11 @@ async function runPromptTask(task: typeof promptGenerationTasks.$inferSelect): P
     } else if (task.taskType === 'scene1_candidates') {
       const r = await runScene1Candidates(task.videoProjectId);
       console.log(`[worker] scene1_candidates task ${task.id} completed for project ${task.videoProjectId} (${r.generationIds.length} takes queued)`);
+      await queuePreparation(task.videoProjectId);
+    } else if (task.taskType === 'prepare_remaining') {
+      // Only saves time later: if it does not work out, the planning after approval does it all.
+      const r = await prepareRemaining(task.videoProjectId).catch((err: Error) => { console.warn(`[worker] planning ahead for project ${task.videoProjectId}:`, err.message); return { prepared: false }; });
+      console.log(`[worker] prepare_remaining task ${task.id} for project ${task.videoProjectId}: ${r.prepared ? 'ready' : 'not used'}`);
     } else if (task.taskType === 'plan_remaining') {
       const r = await planRemaining(task.videoProjectId);
       console.log(`[worker] plan_remaining task ${task.id} completed for project ${task.videoProjectId} (${r.scenes} scenes, ${r.queued} queued)`);
@@ -293,6 +326,7 @@ function sleep(ms: number): Promise<void> {
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`[worker] ${signal} received. Releasing lock and exiting.`);
+  await stopHelpers();
   await releaseLock();
   await closeLockConnection();
   process.exit(0);
@@ -300,7 +334,8 @@ async function shutdown(signal: string): Promise<void> {
 
 // Tests import this module to exercise the queue processing; they must not start the polling loop.
 if (!process.env.VITEST) {
-  main().catch((err) => {
+  const part = process.env.WORKER_PART as HelperPart | undefined;
+  (part ? runPart(part) : main()).catch((err) => {
     console.error('[worker] Fatal error:', err);
     process.exit(1);
   });
