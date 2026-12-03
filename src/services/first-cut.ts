@@ -97,7 +97,7 @@ async function selections(tx: Tx, projectId: number): Promise<Array<{ screenId: 
 }
 
 /** Whether a cut was made from the B-roll exactly as it is placed now. */
-async function sameBroll(tx: Tx, projectId: number, compilationId: number): Promise<boolean> {
+export async function sameBroll(tx: Pick<Tx, 'execute'>, projectId: number, compilationId: number): Promise<boolean> {
   if (!overlaysEnabled()) return true;
   const now = await tx.execute(sql`select concat_ws('|', id, anchor_screen_id, start_offset_ms, duration_ms, source_start_ms, asset_storage_path) as k from video_overlays where video_project_id = ${projectId} and status = 'ready' order by 1`);
   const then = await tx.execute(sql`select concat_ws('|', overlay_id, anchor_screen_id, start_offset_ms, duration_ms, source_start_ms, asset_storage_path) as k from video_compilation_overlays where compilation_id = ${compilationId} order by 1`);

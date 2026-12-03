@@ -32,7 +32,7 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
     ...state.scenes.filter((s) => s.pendingInVideo).map((s) => ({ key: `t${s.id}`, heading: `Scene ${s.number} · Take`, detail: 'A different take is chosen than the one in your video.' })),
     ...edits.map((e, i) => ({ key: `b${i}`, heading: `Scene ${e.scene} · B-roll`, detail: e.text })),
   ];
-  if (!changes.length && latest?.stale) changes.push({ key: 'stale', heading: 'Video', detail: 'Changes made earlier are not in your video yet.' });
+  if (!changes.length && !updating && (latest?.stale || state.latest?.brollChanged)) changes.push({ key: 'stale', heading: 'Video', detail: 'The B-roll on the timeline is not in your video yet.' });
   const approve = () => void v1.run(async () => {
     if (held.length) { await api.approvePending(id, held); setHeld([]); }
     await api.applyChanges(id);

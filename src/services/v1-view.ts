@@ -4,6 +4,7 @@ import { db } from '@/db';
 import { compilationSceneSelections, promptGenerationTasks, screenPromptVersions, videoCompilations, videoGenerations, videoProjects, videoScreens } from '@/db/schema.pg';
 import { getStorage } from '@/lib/object-store';
 import { publicError } from '@/lib/production-state';
+import { sameBroll } from '@/services/first-cut';
 import { queueSceneGeneration } from '@/services/video-jobs';
 
 export const SCRIPT_CHANGE_SOURCE = 'script_change';
@@ -42,7 +43,8 @@ export async function v1State(projectId: number) {
       };
     }),
     videos: videos.map((c) => ({ id: c.id, kind: c.kind, status: c.status, version: c.version, stale: !!c.staleAt, approvedAt: c.approvedAt, createdAt: c.createdAt, sceneCount: null as number | null, brollCount: 0, error: c.status === 'failed' ? c.errorMessage : null })),
-    latest: latestDone ? { id: latestDone.id, sceneCount: inCut.length, brollCount: Number((await db.select({ n: sql<number>`coalesce(max(overlay_count), 0)::int` }).from(videoCompilations).where(eq(videoCompilations.id, latestDone.id)))[0].n) } : null,
+    // B-roll can change without a click here: a finished character clip places itself, or the edit was made in another browser.
+    latest: latestDone ? { id: latestDone.id, brollChanged: !(await sameBroll(db, projectId, latestDone.id)), sceneCount: inCut.length, brollCount: Number((await db.select({ n: sql<number>`coalesce(max(overlay_count), 0)::int` }).from(videoCompilations).where(eq(videoCompilations.id, latestDone.id)))[0].n) } : null,
   };
 }
 export async function characterImageUrl(projectId: number): Promise<string | null> {
