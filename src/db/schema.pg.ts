@@ -9,6 +9,7 @@ import {
   text,
   unique,
   uuid,
+  doublePrecision,
 } from 'drizzle-orm/pg-core';
 
 // All Unix millisecond timestamps use BIGINT to avoid 2038 overflow.
@@ -761,5 +762,48 @@ export const mediaEditPlans = pgTable('media_edit_plans', {
   trimStartMs: integer('trim_start_ms').notNull().default(0),
   trimEndMs: integer('trim_end_ms').notNull().default(0),
   source: text('source').notNull(),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+});
+
+/** Prompt skills people edit in the app. `key` is what video_projects.skill_version holds. */
+export const skills = pgTable('skills', {
+  id: serial('id').primaryKey(),
+  key: text('key').notNull().unique(),
+  name: text('name').notNull(),
+  content: text('content').notNull(),
+  clipLengths: jsonb('clip_lengths').notNull(),
+  isDefault: boolean('is_default').notNull().default(false),
+  archivedAt: bigint('archived_at', { mode: 'number' }),
+  updatedBy: text('updated_by'),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+});
+
+/** What a skill said before each save. */
+export const skillRevisions = pgTable('skill_revisions', {
+  id: serial('id').primaryKey(),
+  skillId: integer('skill_id').notNull().references(() => skills.id),
+  name: text('name').notNull(),
+  content: text('content').notNull(),
+  clipLengths: jsonb('clip_lengths').notNull(),
+  savedBy: text('saved_by'),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+});
+
+/** The worker's latest findings for the Status page (worker, flow, claude), and the Claude balance a person entered (claude_balance). */
+export const serviceStatus = pgTable('service_status', {
+  key: text('key').primaryKey(),
+  data: jsonb('data').notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+});
+
+export const claudeUsage = pgTable('claude_usage', {
+  id: serial('id').primaryKey(),
+  videoProjectId: integer('video_project_id'),
+  model: text('model').notNull(),
+  inputTokens: integer('input_tokens').notNull().default(0),
+  outputTokens: integer('output_tokens').notNull().default(0),
+  costUsd: doublePrecision('cost_usd').notNull().default(0),
+  error: text('error'),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
 });

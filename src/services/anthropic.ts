@@ -4,6 +4,7 @@ import { getStorage, toLogicalBucket } from '@/lib/object-store';
 import { db } from '@/db';
 import { claudeConversations } from '@/db/schema.pg';
 import { and, eq, isNull } from 'drizzle-orm';
+import { recordClaude } from '@/services/claude-usage';
 import {
   hydrateConversationImages,
   makeImageRef,
@@ -230,7 +231,9 @@ export async function callClaude(
     messages,
   };
   // A long answer is streamed, so the request does not time out while it is being written.
-  const response = maxTokens ? await getClient().messages.stream(request).finalMessage() : await getClient().messages.create(request);
+  const response = await (maxTokens ? getClient().messages.stream(request).finalMessage() : getClient().messages.create(request))
+    .catch((error) => { recordClaude(request.model, { error }, videoProjectId); throw error; });
+  recordClaude(request.model, { usage: response.usage }, videoProjectId);
   if (maxTokens && response.stop_reason === 'max_tokens') throw new Error('The answer was too long and was cut off. Split the script or raise the limit.');
 
   const assistantText = response.content

@@ -3,6 +3,7 @@
  * owner's Slice-first skill. The skill says to measure durations with a program, never by eye: Claude cannot run one from here, so the application does.
  */
 import { getSkillContent } from '@/lib/ugc-skill';
+import { CLIP_SECONDS, type ClipLengths } from './lengths';
 import { SKILL_V4 } from './ugc-v4';
 
 export const V1_SKILL_VERSION = 'v4';
@@ -12,6 +13,18 @@ export const getSkill = (version: string): string => (version === 'v4' ? SKILL_V
 export function v4Seconds(dialogue: string): number {
   const n = dialogue.trim().length;
   return n <= 58 ? 4 : n <= 83 ? 6 : n <= 107 ? 8 : n <= 131 ? 10 : n <= 160 ? 12 : 15;
+}
+
+export { CLIP_SECONDS, type ClipLengths };
+export function secondsFor(dialogue: string, lengths: ClipLengths): number {
+  const n = dialogue.trim().length;
+  return Number(CLIP_SECONDS.find((s) => n <= lengths[s]) ?? 15);
+}
+
+/** Only what goes to the video model: a skill may put the prompt in a code block, with headings, a split table or reminders around it. */
+export function scenePromptOnly(answer: string): string {
+  const blocks = [...answer.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1].trim());
+  return blocks.find((b) => /^[*#\s]*Character/i.test(b)) ?? answer;
 }
 
 /** v4: the recommended length, two seconds less and two more, kept within 3 to 15. At an end of the range two lengths coincide and one take is made for both. */
@@ -32,8 +45,8 @@ export function oneTakePrompt(answer: string): string {
   return (start >= 0 ? text.slice(start) : text).replace(/(\n\s*---\s*)+\s*$/, '').trim();
 }
 
-/** The breakdown for v4 follows the skill's own splitting rules; only the answer's shape is asked for here. */
-export const v4BreakdownPrompt = (): string => `${SKILL_V4}
+/** The breakdown follows the skill's own splitting rules; only the answer's shape is asked for here. */
+export const breakdownPrompt = (skillText: string): string => `${skillText}
 
 ---
 

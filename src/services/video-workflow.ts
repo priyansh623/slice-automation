@@ -17,7 +17,8 @@ import { isActiveStatus, queueSceneGeneration } from '@/services/video-jobs';
 import { and, desc, eq, gt, inArray, isNull, max, sql } from 'drizzle-orm';
 import { callClaude, encodeImageFromStorage, loadConversation } from './anthropic';
 import { storeGeneratedVideo as uploadVideoToStorage } from '../lib/object-store/generated-video';
-import { getSkill, oneTakePrompt, v4BreakdownPrompt, v4Seconds } from '@/lib/skills';
+import { breakdownPrompt, oneTakePrompt, scenePromptOnly } from '@/lib/skills';
+import { loadSkill } from '@/lib/skills/store';
 import { useapiProvider } from '@/providers/useapi/provider';
 import type { VideoGenerationProvider } from '@/providers/useapi/interface';
 import { RateLimitError } from '@/providers/useapi/errors';
@@ -29,7 +30,7 @@ export function stripLeadingNote(text: string): string {
 }
 
 function stripNotesSection(input: string): string {
-  const text = stripLeadingNote(input);
+  const text = stripLeadingNote(scenePromptOnly(input));
   // Remove any trailing "**Notes:**", "**Note:**", "Notes:", "Note:" section and everything after it
   return text.replace(/\n+\*{0,2}Notes?\*{0,2}:[\s\S]*/i, '').trimEnd();
 }
@@ -192,8 +193,8 @@ export async function analyzeScript(videoProjectId: number): Promise<{
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
   const userMessage = `Script:\n${project.approvedScript ?? project.originalScript}`;
-  const v4 = project.skillVersion === 'v4';
-  const response = await callClaude(videoProjectId, userMessage, v4 ? v4BreakdownPrompt() : ANALYSIS_SYSTEM_PROMPT, {
+  const skill = await loadSkill(project.skillVersion);
+  const response = await callClaude(videoProjectId, userMessage, skill.managed ? breakdownPrompt(skill.text) : ANALYSIS_SYSTEM_PROMPT, {
     fresh: true,
     model: 'claude-sonnet-5-5',
     thinking: false,
@@ -208,8 +209,8 @@ export async function analyzeScript(videoProjectId: number): Promise<{
   };
 
   return {
-    // v4 lengths come from counting characters, not from the model's estimate.
-    screens: v4 ? parsed.screens.map((x) => ({ ...x, durationSeconds: v4Seconds(x.dialogue), durationNote: `${x.dialogue.trim().length} characters` })) : parsed.screens,
+    // Lengths come from counting characters, not from the model's estimate.
+    screens: skill.managed ? parsed.screens.map((x) => ({ ...x, durationSeconds: skill.seconds(x.dialogue), durationNote: `${x.dialogue.trim().length} characters` })) : parsed.screens,
     possibleTypos: parsed.possibleTypos ?? [],
   };
 }
@@ -407,7 +408,8 @@ export async function generateScreen1Prompt(
   if (!screen) throw new Error(`Screen ${videoScreenId} not found`);
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkill(project.skillVersion);
+  const skill = await loadSkill(project.skillVersion);
+  const skillContent = skill.text;
   const brief = parseBrief(project.creativeBrief);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());
 
@@ -466,8 +468,8 @@ export async function generateScreen1Prompt(
       `\n\n${hookText}`;
   }
 
-  const answer = await callClaude(videoProjectId, project.skillVersion === 'v4' ? `${userMessage}\n\nWrite one prompt only, for the target duration. No other takes and no remarks.` : userMessage, skillContent, { videoScreenId, image });
-  const promptText = stripNotesSection(project.skillVersion === 'v4' ? oneTakePrompt(answer) : answer);
+  const answer = await callClaude(videoProjectId, skill.managed ? `${userMessage}\n\nWrite one prompt only, for the target duration. No other takes and no remarks.` : userMessage, skillContent, { videoScreenId, image });
+  const promptText = stripNotesSection(skill.managed ? oneTakePrompt(answer) : answer);
   const version = await insertPromptVersion(videoScreenId, promptText, 'claude', nlFeedback, feedbackScope);
   const validation = validatePrompt(promptText, screen.dialogue, screen.durationSeconds, brief);
 
@@ -487,7 +489,8 @@ export async function generateInitialScreenPrompt(
   if (!screen) throw new Error(`Screen ${videoScreenId} not found`);
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkill(project.skillVersion);
+  const skill = await loadSkill(project.skillVersion);
+  const skillContent = skill.text;
   const brief = parseBrief(project.creativeBrief);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());
   const screen1Info = await getScreen1ApprovedPromptInfo(videoProjectId);
@@ -530,7 +533,8 @@ export async function generateRemainingPrompts(
   const project = projectRows[0];
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkill(project.skillVersion);
+  const skill = await loadSkill(project.skillVersion);
+  const skillContent = skill.text;
   const brief = parseBrief(project.creativeBrief);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());
   const screen1Info = await getScreen1ApprovedPromptInfo(videoProjectId);
@@ -581,7 +585,8 @@ export async function revisePrompt(
   if (!screen) throw new Error(`Screen ${videoScreenId} not found`);
   if (!project) throw new Error(`Video project ${videoProjectId} not found`);
 
-  const skillContent = getSkill(project.skillVersion);
+  const skill = await loadSkill(project.skillVersion);
+  const skillContent = skill.text;
   const brief = parseBrief(project.creativeBrief);
   const feedbackScope = detectFeedbackScope(nlFeedback);
   const image = await encodeImageFromStorage(project.baseImagePath, UPLOADS_BUCKET());

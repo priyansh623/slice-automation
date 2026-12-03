@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { db } from '@/db';
-import { adminSettings, videoProjects, videoScreens } from '@/db/schema.pg';
+import { adminSettings, skills, videoProjects } from '@/db/schema.pg';
 import { notDeleted } from '@/lib/project-deletion';
 import { V1_IN_PRODUCTION, V1_NEEDS_ATTENTION, v1ReadyScenes, v1Status, type V1ListStatus } from '@/lib/v1/project-list';
 import { createClient } from '@/lib/supabase/server';
 import { getStorage } from '@/lib/object-store';
 import { locate } from '@/lib/object-store/registry';
-import { and, desc, eq, ilike, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, ilike, isNull, sql, type SQL } from 'drizzle-orm';
 import { ensureThumbnail, thumbnailKeyFor } from '@/lib/project-thumbnail';
 import { queueScriptAnalysis } from '@/services/script-analysis';
 
@@ -155,6 +155,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const settingsRows = await db.select().from(adminSettings).where(eq(adminSettings.id, 1)).limit(1);
     const scene1HookSnapshot = settingsRows[0]?.scene1HookInstruction ?? null;
 
+    // The chosen skill, else the default one.
+    const choices = await db.select({ key: skills.key, isDefault: skills.isDefault }).from(skills).where(isNull(skills.archivedAt));
+    const skill = choices.find((s) => s.key === body.skillVersion) ?? choices.find((s) => s.isDefault);
+
     const now = Date.now();
     const inserted = await db
       .insert(videoProjects)
@@ -163,7 +167,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         name: body.name,
         baseImagePath: body.baseImagePath,
         originalScript: body.originalScript,
-        skillVersion: body.skillVersion ?? 'v3',
+        skillVersion: skill?.key ?? 'v4',
         creatorDescription: body.creatorDescription?.trim() || null,
         scene1HookSnapshot,
         workflow: 'v1',

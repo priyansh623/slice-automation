@@ -5,6 +5,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import sharp from 'sharp';
 import { getStorage } from '@/lib/object-store';
+import { recordClaude } from '@/services/claude-usage';
 import { findLookalikes } from './lookalike';
 import { loadBrollCatalogue, type BrollCatalogue } from './catalogue';
 import { FRAME_POINTS, libraryMedia, type BrollMedia } from './media';
@@ -24,6 +25,7 @@ const RECORD: Anthropic.Tool = { name: 'record_broll', description: 'The B-roll 
 
 async function ask(client: ClaudeLike, tool: Anthropic.Tool, content: Anthropic.ContentBlockParam[]): Promise<Record<string, unknown>> {
   const res = await client.messages.stream({ model: model(), max_tokens: 16000, system: BROLL_SKILL, tools: [tool], messages: [{ role: 'user', content }] }).finalMessage();
+  if (res.usage) recordClaude(model(), { usage: res.usage });
   if (res.stop_reason === 'max_tokens' || res.stop_reason === 'refusal') throw new Error(`The B-roll skill did not finish (${res.stop_reason}).`);
   const call = res.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use' && b.name === tool.name);
   if (!call) throw new Error('The B-roll skill did not return a structured answer.');

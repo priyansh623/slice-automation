@@ -30,6 +30,7 @@ import { defaultUpscaleDeps, recoverUpscaleJobs, runUpscalePass, upscaleLimits }
 import { onUpscaleCompleted } from '../services/production-pipeline';
 import { v1Sweep } from '../services/first-cut';
 import { editSweep } from '../services/auto-edit';
+import { reportStatus } from './status';
 import { processOverlayIngest } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
 import { runCharacterTakePass, defaultBrollDeps } from '../services/broll-v1';
@@ -74,6 +75,7 @@ export async function main(): Promise<void> {
   void runCompileLoop();
   void runEditLoop();
   void runBrollLoop();
+  void guardedLoop('status', () => 60_000, reportStatus);
   await new Promise<void>(() => {});   // the loops run for the life of the process
 }
 

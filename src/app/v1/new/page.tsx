@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, uploadImage } from '@/lib/v1/client';
 import { Icon, Shimmer, Stage } from '@/app/v1/kit';
@@ -19,6 +19,9 @@ export default function NewVideoProjectPage() {
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [skills, setSkills] = useState<Array<{ key: string; name: string; isDefault: boolean }>>([]);
+  const [skill, setSkill] = useState('');
+  useEffect(() => { api.skillNames().then((r) => { setSkills(r.skills); setSkill(r.skills.find((s) => s.isDefault)?.key ?? ''); }).catch(() => {}); }, []);
 
   async function choose(file: File | undefined) {
     if (!file) return;
@@ -32,7 +35,7 @@ export default function NewVideoProjectPage() {
   async function submit() {
     setSaving(true); setError('');
     try {
-      const { id } = await api.createProject({ name: name.trim(), originalScript: script, baseImagePath: image!.path, creatorDescription: description.trim() || undefined });
+      const { id } = await api.createProject({ name: name.trim(), originalScript: script, baseImagePath: image!.path, creatorDescription: description.trim() || undefined, skillVersion: skill || undefined });
       router.push(`/v1/${id}/scene1`);
     } catch (e) { setError(e instanceof Error ? e.message : 'The project could not be created.'); setSaving(false); }
   }
@@ -50,10 +53,16 @@ export default function NewVideoProjectPage() {
           <label htmlFor="np-name" style={label(26)}>Project name</label>
           <input id="np-name" value={name} onChange={(e) => setName(e.target.value)} style={{ ...field, height: 45, padding: '0 16px', font: '400 15px/1 Satoshi' }} />
           <label htmlFor="np-script" style={label(22)}>Script</label>
-          <textarea id="np-script" value={script} onChange={(e) => setScript(e.target.value)} style={{ ...field, height: 230, resize: 'vertical', padding: '14px 16px', font: '400 15px/1.7 Satoshi' }} />
+          <textarea id="np-script" value={script} onChange={(e) => setScript(e.target.value)} style={{ ...field, height: 190, resize: 'vertical', padding: '14px 16px', font: '400 15px/1.7 Satoshi' }} />
           <div style={{ font: '400 12.5px/1 Satoshi', color: '#71717A', marginTop: 8 }}>{words} {words === 1 ? 'word' : 'words'}</div>
           <label htmlFor="np-desc" style={label(18)}>Character description <span style={{ color: '#A1A1AA' }}>Optional</span></label>
           <textarea id="np-desc" value={description} onChange={(e) => setDescription(e.target.value)} style={{ ...field, height: 83, resize: 'vertical', padding: '12px 16px', font: '400 15px/1.55 Satoshi' }} />
+          {skills.length > 0 && <>
+            <label htmlFor="np-skill" style={label(18)}>Prompt skill</label>
+            <select id="np-skill" value={skill} onChange={(e) => setSkill(e.target.value)} style={{ ...field, height: 45, padding: '0 12px', font: '400 15px/1 Satoshi' }}>
+              {skills.map((s) => <option key={s.key} value={s.key}>{s.name}{s.isDefault ? ' (default)' : ''}</option>)}
+            </select>
+          </>}
         </div>
         <div style={{ width: 316, flexShrink: 0 }}>
           <div style={{ font: '500 14px/1 Satoshi', marginBottom: 12 }}>Character reference <span style={{ color: '#C0392B' }}>*</span></div>
