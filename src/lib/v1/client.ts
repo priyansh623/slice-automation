@@ -62,7 +62,7 @@ export const api = {
   addOverlay: (id: string, brollClipId: number, anchorScreenId: number, startOffsetMs: number, durationMs: number) => call(`${p(id)}/overlays`, 'POST', { brollClipId, anchorScreenId, startOffsetMs, durationMs }),
   editOverlay: (id: string, oid: number, patch: Record<string, number>) => call(`${p(id)}/overlays/${oid}`, 'PATCH', patch),
   removeOverlay: (id: string, oid: number) => call(`${p(id)}/overlays/${oid}`, 'DELETE'),
-  recommendations: (id: string) => call<{ characterAvailable: boolean; recommendations: Recommendation[] }>(`${p(id)}/broll-takes`),
+  recommendations: (id: string) => call<{ recommendations: Recommendation[] }>(`${p(id)}/broll-takes`),
   characterTakeUrl: (id: string, takeId: number) => call<{ url: string }>(`${p(id)}/broll-takes?take=${takeId}`),
   chooseCharacterTake: (id: string, takeId: number) => call(`${p(id)}/broll-takes`, 'POST', { select: takeId }),
   moreCharacterTakes: (id: string, recommendationId: number) => call(`${p(id)}/broll-takes`, 'POST', { more: recommendationId }),

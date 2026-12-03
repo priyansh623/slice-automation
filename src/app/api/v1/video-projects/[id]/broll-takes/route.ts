@@ -34,7 +34,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   const assets = wantedIds.length ? await db.select({ id: studioAssets.id, key: studioAssets.thumbKey }).from(studioAssets).where(inArray(studioAssets.id, wantedIds)) : [];
   const thumbs = new Map(await Promise.all(assets.map(async (a) => [a.id, a.key ? await getStorage().signedReadUrl('uploads', a.key, 3600) : null] as const)));
   const images = (id: number) => (proposed.get(id) ?? []).filter((a) => thumbs.has(a)).map((a) => ({ id: a, thumbUrl: thumbs.get(a) ?? null }));
-  return NextResponse.json({ characterAvailable: process.env.IDENTITY_PROVIDER === 'useapi-nano-banana-pro', recommendations: recs.map((r) => ({ id: r.id, sceneId: r.videoScreenId, kind: r.kind, status: r.status, note: r.note, selectedTakeId: r.selectedTakeId, startMs: r.startOffsetMs, durationMs: r.durationMs, reason: (r.details as { reason?: string } | null)?.reason ?? null, images: images(r.id), takes: takes.filter((t) => t.recommendationId === r.id).map((t) => ({ id: t.id, number: t.takeNumber, status: t.status, durationSeconds: t.durationSeconds })) })) });
+  return NextResponse.json({ recommendations: recs.map((r) => ({ id: r.id, sceneId: r.videoScreenId, kind: r.kind, status: r.status, note: r.note, selectedTakeId: r.selectedTakeId, startMs: r.startOffsetMs, durationMs: r.durationMs, reason: (r.details as { reason?: string } | null)?.reason ?? null, images: images(r.id), takes: takes.filter((t) => t.recommendationId === r.id).map((t) => ({ id: t.id, number: t.takeNumber, status: t.status, durationSeconds: t.durationSeconds })) })) });
 }
 
 /** { select: takeId } puts that take on the timeline; { more: recommendationId } asks for three more. */

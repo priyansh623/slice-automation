@@ -9,19 +9,20 @@ import { db } from '@/db';
 import { brollCategories, brollClipCategories, brollClips, videoScreens } from '@/db/schema.pg';
 import { activeBrollLibraryCondition } from '@/lib/broll-visibility';
 import { loadClipBrands } from '@/lib/broll-brands';
-import { currentSignedUrl } from '@/lib/broll-signed-url';
+import { BROLL_URL_TTL_S } from '@/lib/broll-signed-url';
+import { getStorage } from '@/lib/object-store';
 import { recommendClips } from '@/lib/broll-recommend';
 import { searchClips, type SearchCategory, type SearchClip } from '@/lib/broll-search';
 
 export const PICKER_PAGE_SIZE = 20;
-interface PickClip extends SearchClip { durationSeconds: number | null; storagePath: string; signedUrl: string | null; signedUrlExpiresAt: number | null; createdAt: number }
+interface PickClip extends SearchClip { durationSeconds: number | null; storagePath: string; createdAt: number }
 
 export interface PickerQuery { page: number; pageSize: number; q: string; categoryId: number | null; screenId: number | null }
 
 export async function pickerPage(projectId: number, query: PickerQuery) {
   const rows = await db.select({
     id: brollClips.id, title: brollClips.title, description: brollClips.description, subject: brollClips.subject, activity: brollClips.activity, setting: brollClips.setting, brand: brollClips.brand,
-    userTags: brollClips.userTags, durationSeconds: brollClips.durationSeconds, createdAt: brollClips.createdAt, storagePath: brollClips.storagePath, signedUrl: brollClips.signedUrl, signedUrlExpiresAt: brollClips.signedUrlExpiresAt,
+    userTags: brollClips.userTags, durationSeconds: brollClips.durationSeconds, createdAt: brollClips.createdAt, storagePath: brollClips.storagePath,
   }).from(brollClips).where(activeBrollLibraryCondition()).orderBy(desc(brollClips.createdAt), desc(brollClips.id));
   const ids = rows.map((r) => r.id);
   const [links, cats, brands, scenes] = await Promise.all([
@@ -55,9 +56,10 @@ export async function pickerPage(projectId: number, query: PickerQuery) {
   }
   const total = ordered.length;
   const slice = ordered.slice((query.page - 1) * query.pageSize, query.page * query.pageSize);
-  const urls = await Promise.all(slice.map((e) => currentSignedUrl(e.clip)));
+  // One batch for the page, without asking storage about each file first.
+  const urls = await getStorage().signedReadUrls('uploads', slice.map((e) => e.clip.storagePath), BROLL_URL_TTL_S, { check: false });
   return {
-    clips: slice.map((e, i) => ({ id: e.clip.id, title: e.clip.title, durationSeconds: e.clip.durationSeconds, userTags: e.clip.userTags ?? null, subject: e.clip.subject ?? null, activity: e.clip.activity ?? null, setting: e.clip.setting ?? null, categoryIds: e.clip.categoryIds ?? [], signedUrl: urls[i], ...(e.note ? { note: e.note, scenes: e.scenes } : {}) })),
+    clips: slice.map((e) => ({ id: e.clip.id, title: e.clip.title, durationSeconds: e.clip.durationSeconds, userTags: e.clip.userTags ?? null, subject: e.clip.subject ?? null, activity: e.clip.activity ?? null, setting: e.clip.setting ?? null, categoryIds: e.clip.categoryIds ?? [], signedUrl: urls.get(e.clip.storagePath) ?? null, ...(e.note ? { note: e.note, scenes: e.scenes } : {}) })),
     page: query.page, pageSize: query.pageSize, total, hasMore: query.page * query.pageSize < total,
     recommendedCategoryIds: [...recCats.keys()],
     // The categories that have clips, with how many each holds (its sub-categories included), for the filter.

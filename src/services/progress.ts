@@ -79,5 +79,5 @@ export async function projectProgress(projectId: number): Promise<{ active: bool
   const firstCutDue = !!project.productionStartedAt && !video && !tasks.some((t) => (t.row === 'script' || t.row === 'scenes') && (t.state === 'failed' || t.state === 'needs_confirmation'));
   return { ...(notices.length ? { notices } : {}), active: firstCutDue || tasks.some((t) => ['queued', 'generating', 'saving'].includes(t.state) && t.row !== 'broll') || takes.some((t) => ['submitting', 'pending'].includes(t.status))
     // Character B-roll waiting for its image or videos will arrive by itself once a provider is connected: keep asking.
-    || (!!process.env.IDENTITY_PROVIDER && recs.some((r) => r.kind === 'character' && r.status === 'generating')), tasks };
+    || recs.some((r) => r.kind === 'character' && r.status === 'generating'), tasks };
 }

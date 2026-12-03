@@ -83,9 +83,10 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const [filter, setFilter] = useState<Filter>('Recommended');
   const [clips, setClips] = useState<LibraryClip[]>([]);
   const [page, setPage] = useState(1);
+  const [library, setLibrary] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [attempt, setAttempt] = useState(0);
   const [more, setMore] = useState(false);
   const [recs, setRecs] = useState<Recommendation[]>([]);
-  const [available, setAvailable] = useState(false);
   const [referencePage, setReferencePage] = useState(0);   // 0 = no more to load
   const [references, setReferences] = useState<Reference[] | null>(null);
   // Generic is filtered by library category, Character by Scene Pack.
@@ -107,10 +108,11 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
   const wanted = filter === 'Generic' ? libraryCategory : null;
   useEffect(() => {
     let current = true;                                   // only the newest choice's answer is used
-    api.library(id, scene.screenId, '', page, wanted).then((r) => { if (!current) return; setClips((c) => (page === 1 ? r.clips : [...c, ...r.clips])); setMore(r.hasMore); if (r.categories) setLibraryCategories(r.categories); }).catch((e) => setMessage(e.message));
+    setLibrary('loading');
+    api.library(id, scene.screenId, '', page, wanted).then((r) => { if (!current) return; setClips((c) => (page === 1 ? r.clips : [...c, ...r.clips])); setMore(r.hasMore); if (r.categories) setLibraryCategories(r.categories); setLibrary('ready'); }).catch(() => { if (current) setLibrary('failed'); });
     return () => { current = false; };
-  }, [id, scene.screenId, page, wanted]);
-  useEffect(() => { api.recommendations(id).then((r) => { setRecs(r.recommendations); setAvailable(r.characterAvailable); }).catch(() => {}); }, [id]);
+  }, [id, scene.screenId, page, wanted, attempt]);
+  useEffect(() => { api.recommendations(id).then((r) => { setRecs(r.recommendations); }).catch(() => setMessage('The character B-roll of this scene could not be loaded.')); }, [id, attempt]);
 
   const mine = recs.filter((r) => r.kind === 'character' && r.sceneId === scene.screenId);
   // Character takes made for this script fill a place of their own; they cannot replace another clip.
@@ -138,7 +140,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
     catch (e) { setMessage(e instanceof Error ? e.message : 'The video could not be uploaded.'); }
     finally { setUploading(false); }
   };
-  const loadReferences = (n: number, packId = pack) => api.characterLibrary(id, n, packId).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); if (r.packs) setPacks(r.packs); }).catch((e) => setMessage(e.message));
+  const loadReferences = (n: number, packId = pack) => api.characterLibrary(id, n, packId).then((r) => { setReferences((old) => (n === 1 ? r.assets : [...(old ?? []), ...r.assets])); setReferencePage(r.hasMore ? n + 1 : 0); if (r.packs) setPacks(r.packs); setMessage(''); }).catch(() => { setReferencePage(n); setMessage('The scene images could not be loaded. Press Load more to try again.'); });
   useEffect(() => { if (filter === 'Character' && !references) void loadReferences(1); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
   const seconds = Math.min(15, Math.max(3, Math.round(picking.durationMs / 1000)));
   const total = count * scenesPicked.length;
@@ -163,7 +165,7 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
     setChosen(on ? null : { reference: a });
   };
   const pickCategory = (next: number | null) => { setLibraryCategory(next); setPage(1); setClips([]); setChosen(null); };
-  const pickPack = (next: number | null) => { setPack(next); setReferences([]); setReferencePage(0); setChosen(null); void loadReferences(1, next); };
+  const pickPack = (next: number | null) => { setPack(next); setReferences(null); setReferencePage(0); setChosen(null); void loadReferences(1, next); };
   const chosenCategory = libraryCategories.find((c) => c.id === libraryCategory);
   const top = chosenCategory?.parentId ?? chosenCategory?.id ?? null;
   // One row of the side list: name on the left, how many on the right. Sub-categories sit indented under their parent.
@@ -243,8 +245,11 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
               <div style={{ font: '500 12px/1.4 Satoshi', marginTop: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</div><div style={{ font: '400 11.5px/1.4 Satoshi', color: c.note ? '#5B3DF5' : '#71717A' }}>{c.note ? 'Generic · Recommended' : 'Generic'}</div>
             </button>
           ))}
-          {filter !== 'Character' && !character.length && !generic.length && !suggested.length && <div style={{ gridColumn: '1 / -1', ...hint }}>{filter === 'Recommended' ? 'Nothing recommended for this scene. Look under Generic or Character.' : 'No clips yet. Upload your own.'}</div>}
-          {more && filter !== 'Character' && <button className="secondary" onClick={() => setPage((p) => p + 1)} style={{ ...small, gridColumn: '1 / -1' }}>Load more</button>}
+          {filter === 'Character' && !references && referencePage === 0 && <div style={{ gridColumn: '1 / -1', ...hint }}>Loading…</div>}
+          {filter !== 'Character' && library === 'failed' && <div role="alert" style={{ gridColumn: '1 / -1', ...hint, color: '#B42318' }}>The library could not be loaded. <button className="secondary" onClick={() => { setMessage(''); setAttempt((n) => n + 1); }} style={{ ...small, marginLeft: 8 }}>Try again</button></div>}
+          {filter !== 'Character' && library === 'loading' && <div style={{ gridColumn: '1 / -1', ...hint }}>Loading…</div>}
+          {filter !== 'Character' && library === 'ready' && !character.length && !generic.length && !suggested.length && <div style={{ gridColumn: '1 / -1', ...hint }}>{filter === 'Recommended' ? 'Nothing recommended for this scene. Look under Generic or Character.' : 'No clips yet. Upload your own.'}</div>}
+          {more && filter !== 'Character' && library === 'ready' && <button className="secondary" onClick={() => setPage((p) => p + 1)} style={{ ...small, gridColumn: '1 / -1' }}>Load more</button>}
         </div>
         <div style={{ width: 230, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
           {reference?.thumbUrl ? <div style={{ width: 230, height: 300, background: `#ECECE8 url('${reference.thumbUrl}') center/contain no-repeat` }} /> : preview ? <Video key={preview} width={230} height={330} url={preview} /> : <div style={{ width: 230, height: 330, background: '#F4F4F1', display: 'grid', placeItems: 'center', padding: 20, boxSizing: 'border-box', textAlign: 'center', font: '400 13px/1.5 Satoshi', color: '#71717A' }}>Pick a clip to preview it in the scene.</div>}
@@ -260,8 +265,8 @@ export function Picker({ id, v1, picking, scene, onClose, onUse, onCharacter, }:
               </select>
             </label>
             <div style={{ font: '400 12.5px/1.3 Satoshi', color: '#71717A' }}>{scenesPicked.length ? `${scenesPicked.length} ${scenesPicked.length === 1 ? 'scene' : 'scenes'} picked · ${total} ${total === 1 ? 'video' : 'videos'}` : 'Pick one or more scene images.'}</div>
-            <button className="primary" disabled={v1.busy || !scenesPicked.length || !available || !!picking.replace} onClick={create} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>Make with my character</button>
-            {(picking.replace || !available) && <div style={{ ...hint, fontSize: 12.5, textAlign: 'center' }}>{picking.replace ? 'To add Character B-roll, use Add another or Add B-roll here.' : 'Character B-roll generation is not connected.'}</div>}
+            <button className="primary" disabled={v1.busy || !scenesPicked.length || !!picking.replace} onClick={create} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>Make with my character</button>
+            {picking.replace && <div style={{ ...hint, fontSize: 12.5, textAlign: 'center' }}>To add Character B-roll, use Add another or Add B-roll here.</div>}
           </> : <button className="primary" disabled={v1.busy || !chosen} onClick={() => { if (!chosen || 'reference' in chosen) return; if ('clip' in chosen) onUse(chosen.clip, scene); else onCharacter(chosen.takeId, scene); }} style={{ height: 44, borderRadius: 11, font: '500 14.5px/1 Satoshi' }}>{picking.replace ? 'Use this B-roll' : 'Add this B-roll'}</button>}
         </div>
       </div>
