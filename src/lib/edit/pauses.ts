@@ -60,7 +60,7 @@ export function snapEnd(startMs: number, plannedMs: number, maxMs: number, break
   return usable.length ? usable.reduce((best, b) => (Math.abs(b - wanted) < Math.abs(best - wanted) ? b : best)) : startMs + Math.min(plannedMs, maxMs);
 }
 
-export interface Insert { id: number; startMs: number; durationMs: number; /** longest this picture can be shown */ maxMs?: number; /** set by a person: never moved or resized to close a gap */ fixed?: boolean }
+export interface Insert { id: number; startMs: number; durationMs: number; /** longest this picture can be shown */ maxMs?: number; /** set by a person: never moved or resized to close a gap */ fixed?: boolean; /** it hides a scene change, so this much of it has to be shown */ leastMs?: number }
 
 /**
  * Final windows on the finished video's clock: inside the video, in order, never on top of each other, and never leaving the talking scene to flash
@@ -87,7 +87,7 @@ export function placeInserts<T extends Insert>(inserts: T[], totalMs: number): T
     let gap = edge - (o.startMs + o.durationMs);
     if (gap >= MIN_BETWEEN_MS || (!next && gap <= 0)) continue;
     // Joining must not hide the face for too long: past that, the face gets a proper return before the next insert.
-    if (next && !o.fixed && next.startMs + Math.min(next.durationMs, MIN_INSERT_MS) - runStart > MAX_RUN_MS) {
+    if (next && !o.fixed && next.startMs + Math.min(next.durationMs, next.leastMs ?? MIN_INSERT_MS) - runStart > MAX_RUN_MS) {
       const shorter = next.startMs - MIN_BETWEEN_MS - o.startMs;
       if (shorter >= MIN_INSERT_MS) o.durationMs = Math.min(o.durationMs, shorter);
       else if (!next.fixed) { out.splice(i + 1, 1); i--; }
@@ -99,4 +99,50 @@ export function placeInserts<T extends Insert>(inserts: T[], totalMs: number): T
     if (gap && next && !o.fixed) o.durationMs -= MIN_BETWEEN_MS - gap;
   }
   return out.filter((o) => o.durationMs >= 500);
+}
+
+/** A scene change is hidden when no face shows this long on either side of it. */
+export const CUT_MARGIN_MS = 300;
+const CUT_SIDE_MS = 400;
+const MAX_COVER_MS = 4000;
+/** The furthest a picture may be taken from the words it was chosen for. */
+const MAX_COVER_SHIFT_MS = 2000;
+
+export function coversCut(placed: Insert[], cutMs: number): boolean {
+  let seen = cutMs - CUT_MARGIN_MS;
+  for (const o of [...placed].sort((a, b) => a.startMs - b.startMs)) if (o.startMs <= seen + 1) seen = Math.max(seen, o.startMs + o.durationMs);
+  return seen >= cutMs + CUT_MARGIN_MS;
+}
+
+/**
+ * placeInserts, with B-roll over the scene changes so the jump between two takes is not seen. For each change the insert that stays closest to its words
+ * is stretched or moved across it, ending on a break in speech when its picture lasts that long. What a person placed is never moved, and a change with
+ * nothing suitable near it is left as it is.
+ */
+export function placeOverCuts<T extends Insert>(inserts: T[], totalMs: number, cuts: number[], breaks: number[]): T[] {
+  let current = inserts;
+  let placed = placeInserts(current, totalMs);
+  const hidden: number[] = [];
+  for (const cut of cuts) {
+    if (coversCut(placed, cut)) { hidden.push(cut); continue; }
+    const options = current.filter((o) => !o.fixed).flatMap((o) => {
+      const max = Math.min(o.maxMs ?? o.durationMs, MAX_COVER_MS);
+      const earliest = Math.max(HOOK_MS, cut + CUT_SIDE_MS - max);
+      const latest = cut - CUT_SIDE_MS;
+      if (earliest > latest) return [];
+      const startMs = Math.min(Math.max(o.startMs, earliest), latest);
+      const least = Math.min(startMs + max, Math.max(cut + CUT_SIDE_MS, o.startMs + CUT_SIDE_MS));
+      const endMs = breaks.filter((b) => b >= least && b <= startMs + max).sort((a, b) => a - b)[0] ?? least;
+      const away = Math.max(0, startMs - o.startMs, o.startMs + CUT_SIDE_MS - endMs);
+      return away > MAX_COVER_SHIFT_MS ? [] : [{ insert: { ...o, startMs, durationMs: endMs - startMs, leastMs: endMs - startMs }, cost: away + (endMs - startMs) / 10 }];
+    }).sort((a, b) => a.cost - b.cost);
+    for (const { insert } of options) {
+      const trial = current.map((o) => (o.id === insert.id ? insert : o));
+      const result = placeInserts(trial, totalMs);
+      if (result.length < placed.length || ![...hidden, cut].every((c) => coversCut(result, c))) continue;
+      current = trial; placed = result; hidden.push(cut);
+      break;
+    }
+  }
+  return placed;
 }

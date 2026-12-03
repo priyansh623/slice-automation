@@ -13,7 +13,7 @@ import { and, asc, eq, gt, inArray, isNull, or } from 'drizzle-orm';
 import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, videoCompilationOverlays, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { decodePcm, frameLevels, whisperTranscriber, type Transcriber, type Word } from '@/lib/edit/audio';
-import { HOOK_MS, keepSegments, keptMs, mapTime, MIN_INSERT_MS, placeInserts, snapEnd, type Segment } from '@/lib/edit/pauses';
+import { HOOK_MS, keepSegments, keptMs, coversCut, mapTime, MIN_INSERT_MS, placeOverCuts, snapEnd, type Segment } from '@/lib/edit/pauses';
 import { addBroll, checkFinal, joinScenes, renderScene, toWebPreview } from '@/lib/edit/render';
 import { clauseEnds, phraseStartMs, verifyDialogue, type Verification } from '@/lib/edit/verify';
 import { getStorage } from '@/lib/object-store';
@@ -218,7 +218,9 @@ export async function renderEdited(projectId: number, compilationId: number, crf
       }
       return [{ id: row.id, row, onPhrase: spoken !== null, startMs, durationMs, maxMs: auto ? maxMs : durationMs, fixed: !auto }];
     });
-    const placed = placeInserts(inserts, at);
+    const sceneChanges = scenes.slice(1).map((x) => x.startMs);
+    const speechBreaks = scenes.flatMap((x) => clauseEnds(x.line, x.check.words).map((ms) => x.startMs + mapTime(x.check.segments, ms)));
+    const placed = placeOverCuts(inserts, at, sceneChanges, speechBreaks);
     const composite = [] as Parameters<typeof addBroll>[2];
     for (const p of placed) {
       const file = path.join(dir, `broll-${p.id}.mp4`);
@@ -237,6 +239,7 @@ export async function renderEdited(projectId: number, compilationId: number, crf
       scenes: scenes.map((s) => ({ scene: s.number, verdict: s.check.verdict, issues: s.check.issues, heard: s.check.heard, regenerations: s.retries, originalMs: s.check.durationMs, editedMs: s.durationMs, startsAtMs: s.startMs, inputLufs: s.inputLufs })),
       broll: placed.map((p) => ({ overlayId: p.row.overlayId, kind: p.row.kind, startMs: p.startMs, durationMs: p.durationMs, followsPhrase: p.onPhrase })),
       brollLeftOut: inserts.filter((i) => !placed.some((p) => p.id === i.id)).map((i) => i.row.overlayId),
+      sceneChangesShown: sceneChanges.filter((c) => !coversCut(placed, c)),
       quality,
     };
     if (!quality.ok) {

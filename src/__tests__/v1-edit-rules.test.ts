@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { verifyDialogue, phraseStartMs, tokens } from '@/lib/edit/verify';
-import { keepSegments, keptMs, mapTime, placeInserts, snapEnd } from '@/lib/edit/pauses';
+import { coversCut, keepSegments, keptMs, mapTime, placeInserts, placeOverCuts, snapEnd } from '@/lib/edit/pauses';
 import type { Word } from '@/lib/edit/audio';
 
 const say = (text: string): Word[] => text.split(' ').map((t, i) => ({ text: t, startMs: 200 + i * 200, endMs: 380 + i * 200 }));
@@ -73,5 +73,21 @@ describe('no flashes, natural ends', () => {
       expect(run).toBeLessThanOrEqual(7000);
     }
     expect(out.length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('scene changes are hidden by B-roll', () => {
+  it('stretches a clip that ends at the change, and starts one early that comes just after it', () => {
+    const before = placeOverCuts([{ id: 1, startMs: 3000, durationMs: 2000, maxMs: 4500 }], 20_000, [5000], [5900]);
+    expect([before[0].startMs, before[0].startMs + before[0].durationMs]).toEqual([3000, 5900]);
+    const after = placeOverCuts([{ id: 1, startMs: 6200, durationMs: 1800, maxMs: 3000 }], 20_000, [5000], []);
+    expect(coversCut(after, 5000)).toBe(true);
+    expect(after[0].startMs + after[0].durationMs).toBeGreaterThan(6200);      // still there when its words are spoken
+  });
+  it('never moves a person\'s clip, reaches for a far one or loses an insert', () => {
+    const fixed = [{ id: 1, startMs: 3000, durationMs: 2000, maxMs: 4500, fixed: true }];
+    expect(placeOverCuts(fixed, 20_000, [5000], [])).toEqual(placeInserts(fixed, 20_000));
+    const far = [{ id: 1, startMs: 12_000, durationMs: 2000, maxMs: 4000 }];
+    expect(placeOverCuts(far, 20_000, [5000], [])).toEqual(placeInserts(far, 20_000));
   });
 });
