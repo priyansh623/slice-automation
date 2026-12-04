@@ -89,6 +89,15 @@ describe('scene production', () => {
       expect(await sceneRows(p.id)).toEqual([['One two three.', 6], ['Four five six. Seven', 4], ['eight nine.', 8]]);
     } finally { setBrollRecommender(null); }
   });
+  it('a script with labels nobody says (Hook -, Sub -) can be planned', async () => {
+    const { p, screens } = await project();
+    await analysed(p.id);
+    await db.update(schema.videoProjects).set({ originalScript: 'Hook - One two three.\nSub - Four five six.\nSeven eight nine.' }).where(eq(schema.videoProjects.id, p.id));
+    await approveScene1(p, screens[0].id);
+    holder.calls = []; holder.answers = [plan([['Four five six.', 4], ['Seven eight nine.', 4]])];
+    expect(await planRemaining(p.id)).toEqual({ scenes: 2, queued: 2 });
+    expect(holder.calls[0]).not.toContain('Hook -');
+  });
   it('an approval while the plan is still being written waits for it instead of paying twice', async () => {
     const { p, screens } = await project();
     await runScene1Candidates(p.id);

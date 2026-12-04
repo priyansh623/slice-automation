@@ -122,7 +122,8 @@ async function scenePlan(project: Project, screens: Screen[], scene1Prompt: stri
   const [first] = screens;
   const skill = await loadSkill(project.skillVersion);
   const edited = editedScenes(project, screens);
-  const script = edited ? screens.map((s) => s.dialogue.trim()).join(' ') : project.approvedScript ?? project.originalScript;
+  // The spoken words, from the breakdown the person saw. The script as pasted can also hold labels nobody says ("Hook -"), which no plan should contain.
+  const script = screens.map((s) => s.dialogue.trim()).join(' ');
   const fixed = edited?.map((s) => ({ ...s, durationSeconds: s.durationSeconds ?? (skill.managed ? skill.seconds(s.dialogue) : null) }));
   const message =
     `Using the UGC skill, re-read the whole script now that Scene 1 is approved, and plan every remaining scene in one answer.\n` +
