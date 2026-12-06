@@ -32,7 +32,7 @@ import { v1Sweep } from '../services/first-cut';
 import { editSweep } from '../services/auto-edit';
 import { reportStatus } from './status';
 import { startHelper, stopHelpers, type HelperPart } from './helpers';
-import { processOverlayIngest } from './overlay-ingest';
+import { processOverlayIngest, releaseClaimedClips } from './overlay-ingest';
 import { processCharacterClips } from './character-clips';
 import { runCharacterTakePass, defaultBrollDeps } from '../services/broll-v1';
 import { setIdentityReplacer } from '../lib/broll-v1/identity';
@@ -74,6 +74,7 @@ export async function main(): Promise<void> {
   void runUpscaleLoop();
   startHelper('build', recoverStaleCompilations);
   startHelper('check');
+  startHelper('clips');
   void runBrollLoop();
   void guardedLoop('status', () => 60_000, reportStatus);
   await new Promise<void>(() => {});   // the loops run for the life of the process
@@ -85,7 +86,8 @@ async function runPart(part: HelperPart): Promise<void> {
   process.on('disconnect', () => process.exit(0));
   for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => undefined);   // the main process decides when helpers end
   if (part === 'build') await runCompileLoop();
-  else await Promise.all([runEditLoop(), runIngestLoop()]);
+  else if (part === 'check') await runEditLoop();
+  else { await releaseClaimedClips().catch((err) => console.error('[worker] library clips:', (err as Error).message)); await runIngestLoop(); }
 }
 
 async function recoverStalePromptTasks(): Promise<void> {
@@ -97,13 +99,16 @@ async function recoverStalePromptTasks(): Promise<void> {
   console.log('[worker] Stale prompt task recovery complete.');
 }
 
-const guardedLoop = async (name: string, everyMs: () => number, work: () => Promise<unknown>): Promise<void> => {
+/** A pass that never ends would stop its work for good, so the process is started again (a helper by the main process, the main process by the host). */
+const HUNG_MS = 30 * 60_000;
+const guardedLoop = async (name: string, everyMs: () => number, work: () => Promise<unknown>, hungMs = HUNG_MS): Promise<void> => {
   console.log(`[worker] ${name} loop started.`);
   while (true) {
     const watchdog = setInterval(() => console.warn(`[worker] ${name}: pass still running after 20 s`), 20_000);
+    const hung = setTimeout(() => { console.error(`[worker] ${name}: no end after ${hungMs / 60_000} minutes. Restarting.`); process.exit(1); }, hungMs);
     try { await work(); }
     catch (err) { console.error(`[worker] ${name} error (continuing):`, (err as Error).message); }
-    finally { clearInterval(watchdog); }
+    finally { clearInterval(watchdog); clearTimeout(hung); }
     await sleep(everyMs());
   }
 };
@@ -143,7 +148,7 @@ let ingesting = false;
 const runIngestLoop = () => guardedLoop('library clips', () => (ingesting ? 500 : POLL_INTERVAL_MS), async () => {
   ingesting = false;
   if (process.env.MOCK_USEAPI !== 'true') ingesting = await processOverlayIngest();
-});
+}, 10 * 60_000);
 
 /**
  * Character B-roll videos (sent to the video model, polled, stored). They run on their own loop,

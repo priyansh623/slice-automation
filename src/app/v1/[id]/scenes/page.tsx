@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { api, type PendingChange, type Take, type V1State } from '@/lib/v1/client';
-import { Dialog, Icon, PlayGlyph, Shimmer, Stage, Video, card, tenths } from '../../kit';
+import { Dialog, DownloadScenes, Icon, PlayGlyph, Shimmer, Stage, Video, card, tenths } from '../../kit';
 import { ChangesMenu, ConfirmApply, type Change } from '../../changes';
 import { Loading, Notes, useV1, type V1 } from '../../ui';
 
@@ -66,6 +66,7 @@ function MakeChanges({ id, v1, state }: { id: string; v1: V1; state: V1State }) 
   return (
     <Stage width={1240} height={720} max={1.5} overlay={<Notes v1={v1} />}>
       <div style={{ width: 1080, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 12, height: 48 }}>
+        <DownloadScenes href={api.scenesHref(id)} ready={state.scenes.every((s) => !!s.selectedGenerationId)} style={{ height: 44, padding: '0 18px', borderRadius: 12, font: '500 15px/1 Satoshi' }} />
         <ChangesMenu changes={changes} empty="Nothing queued yet. Select a scene, then compare takes, edit the prompt or manage its B-roll." />
         <button className="primary" disabled={v1.busy} onClick={apply} style={{ height: 44, padding: '0 22px', borderRadius: 12, font: '500 15px/1 Satoshi' }}>Apply changes &amp; select B-rolls</button>
       </div>

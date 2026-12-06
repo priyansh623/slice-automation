@@ -4,7 +4,7 @@
  */
 import { fork, type ChildProcess } from 'node:child_process';
 
-export type HelperPart = 'build' | 'check';
+export type HelperPart = 'build' | 'check' | 'clips';
 const children = new Map<HelperPart, ChildProcess>();
 let stopping = false;
 

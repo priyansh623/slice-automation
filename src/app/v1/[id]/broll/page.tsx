@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api, type Composition, type PendingChange, type V1State } from '@/lib/v1/client';
-import { PlayGlyph, Icon, Stage, card, tenths } from '../../kit';
+import { Dialog, DownloadScenes, PlayGlyph, Icon, Stage, card, tenths } from '../../kit';
 import { ChangesMenu, ConfirmApply, type Change } from '../../changes';
 import { COLOR, MIN, Picker, useBroll, type Picking, type Segment } from '../../broll';
 import { Loading, Notes, useV1, type V1 } from '../../ui';
@@ -22,6 +22,7 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
   const [picking, setPicking] = useState<Picking | null>(null);
   const [held, setHeld] = useState<PendingChange[]>([]);
   const [confirm, setConfirm] = useState(false);
+  const [plain, setPlain] = useState(false);
   useEffect(() => { api.pending(id).then((r) => setHeld(r.changes)).catch(() => {}); }, [id, state]);
   const seg = segs.find((s) => s.key === key) ?? segs.find((s) => s.overlay) ?? segs[0];
 
@@ -37,6 +38,10 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
     if (held.length) { await api.approvePending(id, held); setHeld([]); }
     await api.applyChanges(id);
   }, true).then((ok) => { if (ok) { remember([]); router.push(`/v1/${id}/review`); } });
+
+  const placed = comp?.overlays.length ?? 0;
+  const exportPlain = () => void v1.run(async () => { await api.removeAllBroll(id); await api.applyChanges(id); }, true)
+    .then((ok) => { if (ok) { remember([]); router.push(`/v1/${id}/review?export=1`); } });
 
   const total = comp?.totalMs || segs.reduce((n, s) => n + s.durationMs, 0) || 1;
   const o = seg?.overlay;
@@ -106,12 +111,28 @@ function SelectBrolls({ id, v1, state }: { id: string; v1: V1; state: V1State })
                 </>}
               </div>
             )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
+              <DownloadScenes href={api.scenesHref(id)} ready={state.scenes.every((s) => !!s.selectedGenerationId)} style={{ height: 44, padding: '0 18px', borderRadius: 12, font: '500 15px/1 Satoshi' }} />
+              <button className="secondary" disabled={v1.busy || !comp} onClick={() => setPlain(true)} style={{ height: 44, padding: '0 18px', borderRadius: 12, font: '500 15px/1 Satoshi', whiteSpace: 'nowrap' }}>Export without B-roll</button>
+            </div>
           </div>
         </div>
       )}
       {picking && comp && <Picker id={id} v1={v1} picking={picking} scene={comp.scenes.find((s) => s.screenId === picking.sceneId)!} onClose={() => setPicking(null)}
         onUse={(clip, scene) => void broll.use(picking, clip, scene).then((ok) => { if (ok) setPicking(null); })}
         onCharacter={(takeId, scene) => void broll.useCharacter(takeId, scene).then((ok) => { if (ok) setPicking(null); })} />}
+      {plain && (
+        <Dialog title="Export without B-roll?" width={480} onClose={() => setPlain(false)}>
+          <div style={{ font: '400 14.5px/1.55 Satoshi', color: '#52525B' }}>
+            {placed ? `This removes all ${placed} B-roll ${placed === 1 ? 'clip' : 'clips'} from the timeline and` : 'This'} makes one video of just your scenes, ready to download in a minute or two. You can add B-roll again later.
+          </div>
+          {v1.error && <div role="alert" style={{ font: '400 13px/1.5 Satoshi', color: '#B42318', marginTop: 10 }}>{v1.error}</div>}
+          <div style={{ display: 'flex', gap: 12, marginTop: 20 }}>
+            <button className="secondary" onClick={() => setPlain(false)} style={{ flex: 1, height: 46, borderRadius: 12, font: '500 15px/1 Satoshi' }}>Keep B-roll</button>
+            <button className="primary" disabled={v1.busy} onClick={exportPlain} style={{ flex: 1, height: 46, borderRadius: 12, font: '500 15px/1 Satoshi' }}>{placed ? 'Remove and export' : 'Export'}</button>
+          </div>
+        </Dialog>
+      )}
       {confirm && <ConfirmApply changes={changes} busy={v1.busy} error={v1.error} onApprove={approve} onClose={() => setConfirm(false)} />}
     </Stage>
   );

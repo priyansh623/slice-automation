@@ -53,6 +53,7 @@ export const api = {
   applyChanges: (id: string) => call<{ compilationId: number | null; created: boolean; waiting?: boolean; waitingForScenes?: number[] }>(`${p(id)}/apply-changes`, 'POST'),
   videoUrl: (id: string, cid: number) => call<{ signedUrl: string }>(`${p(id)}/compilations/${cid}/video`),
   approveVideo: (id: string, cid: number) => call<{ exportId: number; status: string }>(`${p(id)}/compilations/${cid}/approve`, 'POST'),
+  scenesHref: (id: string) => `${p(id)}/scenes-download`,
   downloadHref: (id: string, cid: number) => `${p(id)}/compilations/${cid}/download`,
 
   composition: (id: string) => call<Composition>(`${p(id)}/composition`),
@@ -62,6 +63,7 @@ export const api = {
   swapOverlays: (id: string, a: { overlayId: number; brollClipId: number }, b: { overlayId: number; brollClipId: number }) => call(`${p(id)}/overlays/swap`, 'POST', { a, b }),
   addOverlay: (id: string, brollClipId: number, anchorScreenId: number, startOffsetMs: number, durationMs: number) => call(`${p(id)}/overlays`, 'POST', { brollClipId, anchorScreenId, startOffsetMs, durationMs }),
   editOverlay: (id: string, oid: number, patch: Record<string, number>) => call(`${p(id)}/overlays/${oid}`, 'PATCH', patch),
+  removeAllBroll: (id: string) => call<{ removed: number }>(`${p(id)}/overlays`, 'DELETE'),
   removeOverlay: (id: string, oid: number) => call(`${p(id)}/overlays/${oid}`, 'DELETE'),
   recommendations: (id: string) => call<{ recommendations: Recommendation[] }>(`${p(id)}/broll-takes`),
   characterTakeUrl: (id: string, takeId: number) => call<{ url: string }>(`${p(id)}/broll-takes?take=${takeId}`),

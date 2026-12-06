@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { api, type V1State } from '@/lib/v1/client';
-import { Icon, PlayGlyph, Stage, card, clock, muted, title } from '../../kit';
+import { DownloadScenes, Icon, PlayGlyph, Stage, card, clock, muted, title } from '../../kit';
 import { Loading, Notes, useV1, type V1 } from '../../ui';
 
 type Cut = V1State['videos'][number];
@@ -20,7 +20,7 @@ export default function Review() {
   const making = videos[0] && ['pending', 'processing'].includes(videos[0].status) ? videos[0] : undefined;
   const waiting = tasks.some((t) => t.key === 'video:waiting');
   const failed = videos[0]?.status === 'failed' ? videos[0] : undefined;
-  if (latest && (making || waiting || failed)) return <Preparing id={id} v1={v1} previous={latest} failed={failed} making={!!making} />;
+  if (making || waiting || failed) return <Preparing id={id} v1={v1} previous={latest} failed={failed} making={!!making} />;
   if (!latest) {
     return (
       <Stage width={640} height={240}>
@@ -34,7 +34,7 @@ export default function Review() {
   return <Ready key={latest.id} id={id} v1={v1} state={v1.state} cut={latest} />;
 }
 
-function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; previous: Cut; failed?: Cut; making: boolean }) {
+function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; previous?: Cut; failed?: Cut; making: boolean }) {
   const router = useRouter();
   const tasks = v1.progress?.tasks ?? [];
   const scenes = tasks.filter((t) => t.row === 'scenes');
@@ -49,7 +49,7 @@ function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; p
   return (
     <Stage width={880} height={620} overlay={<Notes v1={v1} />}>
       <div style={{ ...card, borderRadius: 20, width: 640, margin: '0 auto', padding: '34px 36px 36px' }}>
-        <h1 style={title(28)}>Preparing your updated video</h1>
+        <h1 style={title(28)}>{previous ? 'Preparing your updated video' : 'Preparing your video'}</h1>
         <div style={{ ...muted, marginTop: 8 }}>Soma is working on every change at the same time. This page moves on by itself, and the work carries on if you leave it.</div>
         <div style={{ marginTop: 28, display: 'flex', flexDirection: 'column', gap: 22 }}>
           {steps.map((s) => (
@@ -68,7 +68,7 @@ function Preparing({ id, v1, previous, failed, making }: { id: string; v1: V1; p
           ))}
         </div>
         {failed && <button className="primary" disabled={v1.busy} onClick={() => void v1.run(() => api.applyChanges(id))} style={{ marginTop: 24, height: 46, padding: '0 22px', borderRadius: 11, font: '500 15px/1 Satoshi' }}>Try again</button>}
-        <div style={{ font: '400 13px/1.5 Satoshi', color: '#71717A', marginTop: 26 }}>Your previous video stays available until the new one is ready. <a href={api.downloadHref(id, previous.id)} style={{ color: '#5B3DF5' }} hidden={!previous.approvedAt}>Download it</a></div>
+        {previous && <div style={{ font: '400 13px/1.5 Satoshi', color: '#71717A', marginTop: 26 }}>Your previous video stays available until the new one is ready. <a href={api.downloadHref(id, previous.id)} style={{ color: '#5B3DF5' }} hidden={!previous.approvedAt}>Download it</a></div>}
         <div style={{ display: 'flex', gap: 12, marginTop: 20 }}>
           <button className="secondary" onClick={() => router.push(`/v1/${id}/broll`)} style={{ flex: 1, height: 46, borderRadius: 11, font: '500 15px/1 Satoshi' }}>Back to B-rolls</button>
           <button className="primary" onClick={() => router.push('/v1/new')} style={{ flex: 1, height: 46, borderRadius: 11, font: '500 15px/1 Satoshi', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}><Icon name="plus" size={16} width={2.4} />Start another project</button>
@@ -99,6 +99,11 @@ function Ready({ id, v1, state, cut }: { id: string; v1: V1; state: V1State; cut
   const toggle = () => { const v = video.current; if (v) { if (v.paused) void v.play(); else v.pause(); } };
   const scrub = (e: React.MouseEvent<HTMLElement>) => { const r = e.currentTarget.getBoundingClientRect(); if (video.current && length) video.current.currentTime = ((e.clientX - r.left) / r.width) * length; };
   const approve = () => void v1.run(() => api.approveVideo(id, cut.id));
+
+  // "Export without B-roll" was already the decision, so the finished video is exported without asking again.
+  const wanted = useSearchParams().get('export') === '1' && !approved && !cut.stale && broll === 0 && !state.latest?.brollChanged;
+  const asked = useRef(false);
+  useEffect(() => { if (wanted && !asked.current) { asked.current = true; approve(); } });
 
   const player = (w: number, h: number, play: number, overlayBar: boolean) => (
     <div style={{ width: w, height: h, flexShrink: 0, position: 'relative', overflow: 'hidden', background: '#111', boxShadow: '0 8px 24px rgba(20,16,40,.14)' }}>
@@ -137,6 +142,7 @@ function Ready({ id, v1, state, cut }: { id: string; v1: V1; state: V1State; cut
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 32 }}>
               {approved ? download(56) : <button className="primary" disabled={v1.busy || stale} onClick={approve} style={{ height: 56, borderRadius: 14, font: '500 17px/1 Satoshi' }}>Approve and Export</button>}
               {more}
+              <DownloadScenes href={api.scenesHref(id)} ready={state.scenes.every((s) => !!s.selectedGenerationId)} style={{ height: 48, borderRadius: 14, font: '500 15px/1 Satoshi' }} />
             </div>
             <div style={{ font: '400 13px/1.5 Satoshi', color: '#71717A', marginTop: 16 }}>Making more changes keeps everything you selected.</div>
           </div>

@@ -74,6 +74,11 @@ export function Dialog({ title: heading, width, onClose, children, head }: { tit
   );
 }
 
+/** All scenes as separate files in one zip. Shown once every scene has a video. */
+export function DownloadScenes({ href, ready, style }: { href: string; ready: boolean; style: CSSProperties }) {
+  return ready ? <a className="secondary" href={href} download title="Each scene as its own file, for your editor" style={{ ...style, whiteSpace: 'nowrap' }}>Download scenes</a> : null;
+}
+
 export const Shimmer = () => <div style={{ position: 'absolute', inset: 0, zIndex: 3 }}><div style={{ position: 'absolute', inset: 0, background: 'rgba(255,255,255,.3)' }} /><div className="sw" /></div>;
 
 /** A square-cornered 9:16 picture that plays on click. Its link is asked for when it appears unless it is already known. */

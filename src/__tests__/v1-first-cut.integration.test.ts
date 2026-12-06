@@ -15,6 +15,7 @@ vi.mock('@/lib/object-store', () => ({ getStorage: () => ({ put: async () => und
 
 import { applyChanges, applySweep, approveCut, maybeFirstCut, onTakeCompleted, selectTake, settleExports, v1Sweep } from '@/services/first-cut';
 import { approveScene, evaluateApprovalGate, maybeAutoCompile } from '@/services/production-pipeline';
+import { removeAllBroll } from '@/lib/overlays/service';
 import { claimUpscalesForSubmit } from '@/services/upscale-jobs';
 import { processPendingCompilation, type CompileDeps } from '@/worker/compilation';
 
@@ -222,5 +223,72 @@ describe('upscale-takes export (not enabled)', () => {
     await approveCut(p.id, cut.id, USER);
     await selectTake(p.id, p.scenes[2].id, await take(p.scenes[2], 'c2'));
     expect(await applyChanges(p.id)).toMatchObject({ created: true });
+  });
+});
+
+describe('B-roll never holds the video back', () => {
+  const OLD = 60 * 60_000;
+  const overlay = async (p: { id: number; scenes: Array<{ id: number }> }, status: string, age = 0, scene = 0) => {
+    const at = Date.now() - age;
+    const [clip] = await db.insert(schema.brollClips).values({ userId: USER, title: 'c', storagePath: `k/${Math.random()}`, durationSeconds: 5, processingStatus: 'completed', reviewStatus: 'unreviewed', createdAt: at, updatedAt: at } as never).returning();
+    return (await db.insert(schema.videoOverlays).values({ videoProjectId: p.id, kind: 'generic', anchorScreenId: p.scenes[scene].id, startOffsetMs: 0, durationMs: 2000, brollClipId: clip.id, status, assetStoragePath: status === 'ready' ? 'a.mp4' : null, assetWidth: 720, assetHeight: 1280, assetDurationMs: 5000, createdBy: USER, createdAt: at, updatedAt: at } as never).returning())[0];
+  };
+  const left = async () => (await db.select().from(schema.videoOverlays)).map((o) => o.id);
+  const ready = async () => {
+    const p = await project();
+    await approveScene(p.id, p.scenes[0].id, await take(p.scenes[0], 'a1'));
+    await take(p.scenes[1], 'b1'); await take(p.scenes[2], 'c1');
+    return p;
+  };
+  beforeEach(async () => { vi.stubEnv('BROLL_OVERLAYS_ENABLED', 'true'); await pg.exec('truncate broll_recommendations, video_overlays, broll_clips restart identity cascade'); });
+  afterAll(() => vi.unstubAllEnvs());
+
+  it('makes the first cut without a clip that failed or never got ready, and says so', async () => {
+    const p = await ready();
+    const good = await overlay(p, 'ready');
+    const bad = await overlay(p, 'failed', 0, 1);
+    await db.insert(schema.brollRecommendations).values({ videoProjectId: p.id, videoScreenId: p.scenes[1].id, kind: 'generic', assetRef: 'x', startOffsetMs: 0, durationMs: 2000, status: 'applied', overlayId: bad.id, createdAt: 1, updatedAt: 1 });
+    await overlay(p, 'preparing', OLD, 2);
+    expect(await maybeFirstCut(p.id)).toMatchObject({ queued: true });
+    expect(await left()).toEqual([good.id]);
+    expect(await notices()).toContain('broll_failed');
+  });
+  it('waits for a clip that is being prepared now', async () => {
+    const p = await ready();
+    await overlay(p, 'preparing');
+    expect(await maybeFirstCut(p.id)).toMatchObject({ queued: false, reason: 'broll_blocked' });
+    expect(await left()).toHaveLength(1);
+  });
+  it('does not wait for a character video that stopped moving', async () => {
+    const p = await ready();
+    const rec = (at: number) => db.insert(schema.brollRecommendations).values({ videoProjectId: p.id, videoScreenId: p.scenes[1].id, kind: 'character', assetRef: 'x', startOffsetMs: 0, durationMs: 2000, status: 'generating', createdAt: at, updatedAt: at });
+    await rec(Date.now());
+    expect(await maybeFirstCut(p.id)).toMatchObject({ queued: false, reason: 'broll' });
+    await db.update(schema.brollRecommendations).set({ updatedAt: Date.now() - OLD });
+    expect(await maybeFirstCut(p.id)).toMatchObject({ queued: true });
+  });
+  it('removes all B-roll, does not pay for character videos not sent yet, and makes a video of the scenes alone', async () => {
+    const p = await ready();
+    const a = await overlay(p, 'ready'); await overlay(p, 'ready', 0, 1);
+    await maybeFirstCut(p.id);
+    await db.update(schema.videoCompilations).set({ status: 'completed', outputStoragePath: 'v.mp4' });
+    const now = Date.now();
+    await db.insert(schema.brollRecommendations).values({ videoProjectId: p.id, videoScreenId: p.scenes[0].id, kind: 'generic', assetRef: 'x', startOffsetMs: 0, durationMs: 2000, status: 'applied', overlayId: a.id, createdAt: now, updatedAt: now });
+    const [rec] = await db.insert(schema.brollRecommendations).values({ videoProjectId: p.id, videoScreenId: p.scenes[2].id, kind: 'character', assetRef: 'x', startOffsetMs: 0, durationMs: 2000, status: 'generating', identityStatus: 'queued', createdAt: now, updatedAt: now }).returning();
+    await db.insert(schema.characterBrollTakes).values({ recommendationId: rec.id, takeNumber: 1, durationSeconds: 4, status: 'queued', createdAt: now, updatedAt: now });
+    expect(await removeAllBroll(p.id)).toEqual({ removed: 2 });
+    expect((await db.select().from(schema.characterBrollTakes)).map((t) => t.status)).toEqual(['failed']);
+    const applied = await applyChanges(p.id);
+    expect(applied).toMatchObject({ created: true });
+    expect(await left()).toEqual([]);
+    expect((await db.select().from(schema.videoCompilationOverlays)).filter((o) => o.compilationId === applied.compilationId)).toEqual([]);
+  });
+  it('works before any first cut exists, and the automatic one is not made twice', async () => {
+    const p = await ready();
+    await overlay(p, 'failed');
+    await removeAllBroll(p.id);
+    expect(await applyChanges(p.id)).toMatchObject({ created: true });
+    await maybeFirstCut(p.id);
+    expect(await cuts()).toHaveLength(1);
   });
 });

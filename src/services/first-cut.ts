@@ -13,7 +13,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-or
 import { db } from '@/db';
 import { brollRecommendations, compilationSceneSelections, generationUpscales, promptGenerationTasks, notifications, videoCompilationOverlayCounts, videoCompilations, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { MAX_COMPILATION_CLIPS, MIN_COMPILATION_CLIPS } from '@/lib/compilation-versions';
-import { overlaysEnabled, snapshotOverlaysForCompilation } from '@/lib/overlays/service';
+import { dropBrokenOverlays, overlaysEnabled, snapshotOverlaysForCompilation } from '@/lib/overlays/service';
 import { isDeletedProject } from '@/lib/project-deletion';
 import { exportStrategy } from '@/lib/export-strategy';
 import { getSilenceEditSkill, planSilenceEdits, trimsFor } from '@/services/silence-edits';
@@ -22,6 +22,9 @@ import { buildSnapshot, markStaleCompilations } from '@/services/compilation-sna
 
 export class CutError extends Error { constructor(message: string, public readonly status = 409, public readonly code = 'not_ready') { super(message); } }
 
+/** Character B-roll normally takes a few minutes. One that has not moved for this long no longer holds the video; it stays an option when it arrives. */
+const BROLL_WAIT_MS = 20 * 60_000;
+
 /** Whether B-roll for the first cut is still on its way: the scenes are being planned (the skill runs then), or a character video is still generating. */
 async function brollStillComing(tx: Tx, projectId: number): Promise<boolean> {
   const planning = await tx.select({ id: promptGenerationTasks.id }).from(promptGenerationTasks)
@@ -29,7 +32,7 @@ async function brollStillComing(tx: Tx, projectId: number): Promise<boolean> {
   if (planning.length) return true;
   // Every character B-roll that was asked for, by the skill or by a person, until it has settled (completed or failed).
   const making = await tx.select({ id: brollRecommendations.id }).from(brollRecommendations)
-    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'))).limit(1);
+    .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'), gt(brollRecommendations.updatedAt, Date.now() - BROLL_WAIT_MS))).limit(1);
   return making.length > 0;
 }
 
@@ -106,6 +109,12 @@ export async function sameBroll(tx: Pick<Tx, 'execute'>, projectId: number, comp
   return keys(now) === keys(then);
 }
 
+/** B-roll that cannot be prepared is left out, and said so: it never keeps a video from being made. */
+async function leaveOutBroken(tx: Tx, projectId: number): Promise<void> {
+  const gone = overlaysEnabled() ? await dropBrokenOverlays(tx as never, projectId) : [];
+  if (gone.length) await notify(tx, projectId, 'broll_failed', gone[0], `${gone.length === 1 ? 'A B-roll clip' : `${gone.length} B-roll clips`} could not be prepared and ${gone.length === 1 ? 'was' : 'were'} left out. You can add B-roll on the B-roll screen.`);
+}
+
 async function insertCut(tx: Tx, projectId: number, sel: Array<{ screenId: number; generationId: number }>, kind: 'first_cut' | 'revision'): Promise<{ compilationId: number; created: boolean }> {
   if (sel.length < MIN_COMPILATION_CLIPS || sel.length > MAX_COMPILATION_CLIPS) throw new CutError(`A video needs ${MIN_COMPILATION_CLIPS} to ${MAX_COMPILATION_CLIPS} scenes (this one has ${sel.length}).`, 422, 'scene_count');
   // A cut is made from the 720p takes: nothing is upscaled before approval.
@@ -148,12 +157,17 @@ export async function maybeFirstCut(projectId: number): Promise<{ queued: boolea
       if ('missing' in sel) return { queued: false, reason: 'scene_videos' };
       if (autoEditEnabled() && !(await dialogueState(sel, tx)).ready) return { queued: false, reason: 'dialogue' };
       if (await brollStillComing(tx, projectId)) return { queued: false, reason: 'broll' };
+      await leaveOutBroken(tx, projectId);
       const cut = await insertCut(tx, projectId, sel, 'first_cut');
       await tx.update(videoProjects).set({ autoCompileQueuedAt: Date.now() }).where(eq(videoProjects.id, projectId));
       return { queued: cut.created, compilationId: cut.compilationId };
     });
   } catch (err) {
-    if (err instanceof CutError) return { queued: false, reason: err.code };
+    if (err instanceof CutError) {
+      // Waiting will not change this, so the person is told instead of left watching.
+      if (err.code === 'scene_count') await notify(db, projectId, 'cut_failed', -projectId, err.message);
+      return { queued: false, reason: err.code };
+    }
     throw err;
   }
 }
@@ -195,6 +209,7 @@ export async function applyChanges(projectId: number): Promise<ApplyResult> {
     const [take] = await tx.select({ id: videoGenerations.id }).from(videoGenerations).innerJoin(videoScreens, eq(videoScreens.id, videoGenerations.videoScreenId))
       .where(and(eq(videoScreens.videoProjectId, projectId), sql`${videoGenerations.params}->>'adopt' = 'pending'`)).limit(1);
     if (take || await brollStillComing(tx, projectId)) return remember([]);
+    await leaveOutBroken(tx, projectId);
     try { return await done(await insertCut(tx, projectId, sel, 'revision')); }
     catch (err) {
       // Both of these resolve by themselves. (insertCut refuses before writing anything, except for B-roll, which is checked first below.)

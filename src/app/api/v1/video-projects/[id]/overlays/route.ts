@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createGenericOverlay, listOverlays } from '@/lib/overlays/service';
+import { createGenericOverlay, listOverlays, removeAllBroll } from '@/lib/overlays/service';
 import { intOrUndef, overlayErrorResponse, overlayGuard } from '@/lib/overlays/route-helpers';
 
 // The project's B-roll overlays with the Flow scene layout they sit on.
@@ -7,6 +7,13 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
   const g = await overlayGuard(params);
   if (g instanceof NextResponse) return g;
   return NextResponse.json(await listOverlays(g.projectId));
+}
+
+// Removes all B-roll from the timeline.
+export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }): Promise<NextResponse> {
+  const g = await overlayGuard(params);
+  if (g instanceof NextResponse) return g;
+  try { return NextResponse.json(await removeAllBroll(g.projectId)); } catch (err) { return overlayErrorResponse(err); }
 }
 
 // Adds a library clip as an overlay. Character B-roll overlays are created by the Character B-roll flow when its clip is ready.

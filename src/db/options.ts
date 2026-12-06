@@ -22,11 +22,11 @@ export function connectionOptions(connectionString: string) {
 /**
  * The web app uses DATABASE_URL (transaction pooler). The long-running worker uses DATABASE_DIRECT_URL (session mode) when it is set:
  * through the transaction pooler its queries were answered by the server but never reached the worker, which stopped its loops.
- * The session pooler allows few clients, so the worker and its two helper processes
- * keep small pools: 6 + 3 + 3, and one for the lock, of 15.
+ * The session pooler allows few clients, so the worker and its three helper processes
+ * keep small pools: 6 + 2 + 2 + 2, and one for the lock, of 15.
  */
 export function databaseTarget(env: Record<string, string | undefined>, entry: string | undefined): { url: string; max?: number } {
   const isWorker = /[\\/]worker[\\/]index\.[cm]?[jt]s$/.test(entry ?? '');
-  if (isWorker && env.DATABASE_DIRECT_URL) return { url: env.DATABASE_DIRECT_URL, max: env.WORKER_PART ? 3 : 6 };
+  if (isWorker && env.DATABASE_DIRECT_URL) return { url: env.DATABASE_DIRECT_URL, max: env.WORKER_PART ? 2 : 6 };
   return { url: env.DATABASE_URL! };
 }

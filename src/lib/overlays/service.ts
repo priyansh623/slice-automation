@@ -5,7 +5,7 @@
  */
 import { and, asc, desc, eq, gt, inArray } from 'drizzle-orm';
 import { db } from '@/db';
-import { brollClips, characterBrollItems, videoCompilationOverlays, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
+import { brollClips, brollRecommendations, characterBrollItems, characterBrollTakes, promptGenerationTasks, videoCompilationOverlays, videoGenerations, videoOverlays, videoProjects, videoScreens } from '@/db/schema.pg';
 import { buildSceneSpans, checkPlacement, firstFreePlacement, resolveOverlays, type OverlayTiming, type SceneSpan, type TimelineProblem } from './timeline';
 
 export const overlaysEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => ['1', 'true', 'on', 'yes'].includes((env.BROLL_OVERLAYS_ENABLED ?? '').toLowerCase());
@@ -164,6 +164,48 @@ export async function retryOverlay(projectId: number, overlayId: number): Promis
     .where(and(eq(videoOverlays.id, overlayId), eq(videoOverlays.videoProjectId, projectId), eq(videoOverlays.status, 'failed'), eq(videoOverlays.kind, 'generic'))).returning();
   if (!row) throw new OverlayError(409, 'not_retryable', 'Only a failed library clip can be retried.');
   return row;
+}
+
+/** A clip that is still being prepared after this long is not coming (one that nobody has started on yet is given longer). */
+const PREPARING_LIMIT_MS = 20 * 60_000;
+
+/** Takes B-roll that can never be in the video off the timeline (it failed to prepare, or its scene is gone), so it cannot hold the video back. */
+export async function dropBrokenOverlays(tx: Tx, projectId: number): Promise<number[]> {
+  const rows = await tx.select().from(videoOverlays).where(eq(videoOverlays.videoProjectId, projectId));
+  if (!rows.length) return [];
+  const active = new Set((await planningSpans(tx, projectId)).spans.map((s) => s.screenId));
+  const broken = rows.filter((o) => !active.has(o.anchorScreenId) || o.status === 'failed' || (o.status === 'preparing' && o.updatedAt < Date.now() - PREPARING_LIMIT_MS * (o.claimedAt ? 1 : 2))).map((o) => o.id);
+  await removeOverlays(tx, broken);
+  return broken;
+}
+
+async function removeOverlays(tx: Tx, ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  await tx.update(videoCompilationOverlays).set({ overlayId: null }).where(inArray(videoCompilationOverlays.overlayId, ids));
+  await tx.delete(videoOverlays).where(inArray(videoOverlays.id, ids));
+}
+
+/**
+ * Removes all B-roll from the timeline. Character B-roll that has not been sent yet is not made (nothing is paid for); one already being made is kept as an
+ * option and no longer placed by itself.
+ */
+export async function removeAllBroll(projectId: number): Promise<{ removed: number }> {
+  return db.transaction(async (tx) => {
+    await lockProject(tx, projectId);
+    const choosing = await tx.select({ id: promptGenerationTasks.id }).from(promptGenerationTasks)
+      .where(and(eq(promptGenerationTasks.videoProjectId, projectId), inArray(promptGenerationTasks.taskType, ['plan_remaining', 'recommend_broll']), inArray(promptGenerationTasks.status, ['pending', 'processing']))).limit(1);
+    if (choosing.length) throw new OverlayError(409, 'choosing', 'B-roll is still being chosen for this video. Try again in a minute.');
+    const rows = await tx.select({ id: videoOverlays.id }).from(videoOverlays).where(eq(videoOverlays.videoProjectId, projectId));
+    await removeOverlays(tx, rows.map((r) => r.id));
+    const now = Date.now();
+    const making = (await tx.update(brollRecommendations).set({ status: 'unplaced', note: 'All B-roll was removed.', updatedAt: now })
+      .where(and(eq(brollRecommendations.videoProjectId, projectId), eq(brollRecommendations.status, 'generating'))).returning({ id: brollRecommendations.id })).map((r) => r.id);
+    if (making.length) {
+      await tx.update(brollRecommendations).set({ identityStatus: null }).where(and(inArray(brollRecommendations.id, making), eq(brollRecommendations.identityStatus, 'queued')));
+      await tx.update(characterBrollTakes).set({ status: 'failed', errorMessage: 'All B-roll was removed.', updatedAt: now }).where(and(inArray(characterBrollTakes.recommendationId, making), eq(characterBrollTakes.status, 'queued')));
+    }
+    return { removed: rows.length };
+  });
 }
 
 /**
